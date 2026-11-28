@@ -1,0 +1,16 @@
+FROM postgres:15@sha256:724292da1f2e50bdccfc3302ce75bbba7f4a6076701b588cc795fcac65683550
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv openssl ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv /opt/seed
+COPY scripts/shadow-v2/requirements.txt /tmp/requirements.txt
+RUN /opt/seed/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+WORKDIR /app
+COPY scripts/shadow-v2 scripts/shadow-v2
+COPY scripts/dev scripts/dev
+COPY crates/tn12-indexer-db/migrations crates/tn12-indexer-db/migrations
+COPY crates/tn12-indexer-db/shadow-migrations crates/tn12-indexer-db/shadow-migrations
+COPY decoder-compatibility.txt .
+ARG SOURCE_REVISION
+RUN test -n "$SOURCE_REVISION"
+LABEL org.opencontainers.image.source="https://github.com/KASPACOM/Markets-indexer" org.opencontainers.image.revision=$SOURCE_REVISION
+USER 999:999
+ENTRYPOINT ["/opt/seed/bin/python", "/app/scripts/shadow-v2/adopt_clone.py"]
