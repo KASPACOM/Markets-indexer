@@ -34,11 +34,11 @@ sized for the database, WAL, growth and seed workspace. The logical exporter
 also performs full evidence digest queries, so do not start its large sorts on
 the live writer as a routine smoke test.
 
-Choose either a temporary full-size DEV copy or a reviewed compact dependency
-closure. The choice is pending. No new database or seed has been provisioned by
-this preparation change. An EBS clone alone would not satisfy the current V2
-seed-import contract; it needs a reviewed adoption path or a validated logical
-export/import from the frozen copy.
+The subsequent [physical seed plan](physical-dev-seed.md) selects a temporary
+full-size copy with no source-writer pause. The [adoption procedure](../physical-seed-operations.md)
+qualifies that copy before activation. An EBS clone alone does not satisfy the V2
+seed contract. This preparation document records the earlier preflight, not a
+deployment or parity result.
 
 ## Execution gates
 
