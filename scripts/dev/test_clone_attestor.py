@@ -1,6 +1,9 @@
 """Control-plane evidence must establish lineage before signing is possible."""
 import copy
 import json
+from pathlib import Path
+import subprocess
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -33,7 +36,7 @@ class Attestor(unittest.TestCase):
             ('pv', 'copy-pv', None): {'metadata': {'uid': 'volume-uid', 'name': 'copy-pv'},
                                     'spec': {'csi': {'driver': 'ebs.csi.aws.com', 'volumeHandle': 'vol-copy'}}},
             ('node', 'copy-node', None): {'metadata': {'name': 'copy-node'}, 'spec': {'providerID': 'aws:///zone/i-copy'}},
-            ('pod', 'tn10-canonical-standby-0', 'graph-node'): {'spec': {'volumes': [
+            ('pod', 'tn10-canonical-standby-0', 'graph-node'): {'metadata': {'uid': 'source-pod'}, 'spec': {'volumes': [
                 {'name': 'postgres-storage', 'persistentVolumeClaim': {'claimName': 'source'}}]}},
             ('pvc', 'source', 'graph-node'): {'spec': {'volumeName': 'source-pv'}},
             ('pv', 'source-pv', None): {'spec': {'csi': {'volumeHandle': attestor.SOURCE_VOLUME}}},
@@ -43,7 +46,7 @@ class Attestor(unittest.TestCase):
                 'bootstrap_clone.sh': (attestor.ROOT / 'scripts/dev/bootstrap_clone.sh').read_text()}},
         }
 
-    def collect(self, compatibility=0):
+    def collect(self, compatibility=0, capture=None):
         results = {'describe-volumes': {'Volumes': [self.volume]},
                    'describe-snapshots': {'Snapshots': [self.snapshot]},
                    'describe-instances': {'Reservations': [{'Instances': [self.instance]}]},
@@ -58,8 +61,23 @@ class Attestor(unittest.TestCase):
                 patch.object(attestor, 'aws', side_effect=lambda action, *args: results[action]), \
                 patch.object(attestor, 'pg', side_effect=pg), \
                 patch.object(attestor, 'run', return_value=json.dumps({'items': [self.watcher]})), \
-                patch.object(attestor.subprocess, 'run', return_value=SimpleNamespace(returncode=compatibility)):
-            return attestor.collect('markets-indexer-dev', 'markets-postgres-0')
+                patch.object(attestor.subprocess, 'run', return_value=SimpleNamespace(returncode=compatibility)), \
+                patch.object(attestor.time, 'time', return_value=attestor.timestamp('2026-11-28T20:00:00Z')):
+            return attestor.collect('markets-indexer-dev', 'markets-postgres-0', capture)
+
+    def captured(self):
+        return {'sha256': 'record-digest', 'record': {
+            'format': 'markets-snapshot-capture-confirmation/1',
+            'observed_at': '2026-11-28T19:01:00Z',
+            'source_image': self.source_image, 'source_watcher_uid': 'watcher-uid',
+            'source_watcher_started': '2026-11-28T18:00:00Z',
+            'capture': {'format': 'markets-snapshot-capture/1',
+                'observed_at': '2026-11-28T18:59:59Z', 'after_observed_at': '2026-11-28T19:00:01Z',
+                'snapshot': copy.deepcopy(self.snapshot), 'source_image': self.source_image,
+                'watcher_uid': 'watcher-uid', 'watcher_started': '2026-11-28T18:00:00Z',
+                'decoder_revision': 'decoder-sha', 'source_pod_uid': 'source-pod',
+                'postgres': {'system_id': 'system-id', 'started': '2026-11-28T18:00:00Z',
+                             'replica': True, 'receive_lsn': '1/AB', 'replay_lsn': '1/AB'}}}}
 
     def test_complete_control_plane_chain_collected(self):
         record = self.collect()
@@ -104,6 +122,143 @@ class Attestor(unittest.TestCase):
         self.objects['configmap', 'markets-clone-bootstrap', 'markets-indexer-dev']['data']['bootstrap_clone.sh'] += '\n# altered\n'
         with self.assertRaisesRegex(ValueError, 'unreviewed bootstrap'):
             self.collect()
+
+    def test_capture_allows_later_runtime_without_changing_historical_identity(self):
+        captured = self.captured()
+        self.objects['deployment', 'tn10-indexer-wrpc-watch', 'graph-node']['spec']['template']['spec']['containers'][0]['image'] = 'registry/indexer:new-sha'
+        with self.assertRaisesRegex(ValueError, 'runtime changed'):
+            self.collect()
+        result = self.collect(capture=captured)
+        self.assertEqual(result['evidence']['source_image'], self.source_image)
+        self.assertEqual(result['evidence']['runtime_evidence'], 'signed_capture')
+        self.assertEqual(result['evidence']['capture_confirmation'], captured)
+
+    def test_capture_rejects_wrong_lineage_and_time(self):
+        for key, value in [('SnapshotId', 'other'), ('VolumeId', 'other'), ('OwnerId', 'other'),
+                           ('Encrypted', False), ('StartTime', '2026-11-28T18:00:00Z')]:
+            with self.subTest(key=key):
+                captured = self.captured()
+                captured['record']['capture']['snapshot'][key] = value
+                with self.assertRaisesRegex(ValueError, 'snapshot'):
+                    self.collect(capture=captured)
+
+    def test_capture_rejects_watcher_and_decoder_mismatch(self):
+        for scope, key, value in [('record', 'source_image', 'other'),
+                                  ('record', 'source_watcher_uid', 'other'),
+                                  ('record', 'source_watcher_started', '2026-11-28T18:01:00Z'),
+                                  ('capture', 'decoder_revision', 'other'),
+                                  ('capture', 'source_image', 'registry/indexer:other')]:
+            with self.subTest(scope=scope, key=key):
+                captured = self.captured()
+                target = captured['record'] if scope == 'record' else captured['record']['capture']
+                target[key] = value
+                with self.assertRaises(ValueError):
+                    self.collect(capture=captured)
+
+    def test_capture_rejects_invalid_observation_windows(self):
+        for scope, key, value in [('record', 'observed_at', '2026-11-28T20:01:00Z'),
+                                  ('record', 'observed_at', '2026-11-28T18:59:59Z'),
+                                  ('capture', 'observed_at', '2026-11-28T19:00:01Z'),
+                                  ('capture', 'observed_at', '2026-11-20T18:00:00Z'),
+                                  ('capture', 'after_observed_at', '2026-11-28T18:59:59Z'),
+                                  ('capture', 'after_observed_at', '2026-11-28T19:02:00Z'),
+                                  ('capture', 'observed_at', '2026-11-28T18:59:59')]:
+            with self.subTest(scope=scope, key=key):
+                captured = self.captured()
+                target = captured['record'] if scope == 'record' else captured['record']['capture']
+                target[key] = value
+                with self.assertRaises(ValueError):
+                    self.collect(capture=captured)
+
+    def test_capture_rejects_changed_postgres_or_uncaught_standby(self):
+        for key, value in [('system_id', 'other'), ('started', '2026-11-28T17:00:00Z'),
+                           ('replica', False), ('replay_lsn', '1/AC'), ('receive_lsn', None)]:
+            with self.subTest(key=key):
+                captured = self.captured()
+                captured['record']['capture']['postgres'][key] = value
+                with self.assertRaises(ValueError):
+                    self.collect(capture=captured)
+        captured = self.captured()
+        captured['record']['capture']['source_pod_uid'] = 'replaced'
+        with self.assertRaisesRegex(ValueError, 'PostgreSQL continuity'):
+            self.collect(capture=captured)
+
+    def test_capture_does_not_bypass_live_security_or_compatibility(self):
+        captured = self.captured()
+        with self.assertRaisesRegex(ValueError, 'compatibility'):
+            self.collect(compatibility=1, capture=captured)
+        self.instance['SecurityGroups'].append({'GroupId': 'unexpected'})
+        with self.assertRaisesRegex(ValueError, 'unreviewed node'):
+            self.collect(capture=captured)
+        self.instance['SecurityGroups'].pop()
+        self.volume['Attachments'] = []
+        with self.assertRaisesRegex(ValueError, 'not attached'):
+            self.collect(capture=captured)
+
+
+class CaptureSignature(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        root = Path(self.directory.name)
+        self.key, self.pub, self.record, self.sig = (root / n for n in ('key', 'pub', 'record', 'sig'))
+        subprocess.run(['openssl', 'genpkey', '-algorithm', 'ED25519', '-out', str(self.key)], check=True, capture_output=True)
+        subprocess.run(['openssl', 'pkey', '-in', str(self.key), '-pubout', '-out', str(self.pub)], check=True, capture_output=True)
+        self.patch = patch.object(attestor, 'TRUSTED_KEY', self.pub)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def sign(self, data=b'{"test":"original"}'):
+        self.record.write_bytes(data)
+        subprocess.run(['openssl', 'pkeyutl', '-sign', '-inkey', str(self.key), '-rawin', '-in', str(self.record), '-out', str(self.sig)], check=True, capture_output=True)
+
+    def test_real_signature_verified(self):
+        self.sign()
+        self.assertEqual(attestor.load_capture(self.record, self.sig)['record'], {'test': 'original'})
+
+    def test_changed_bytes_and_wrong_signature_rejected(self):
+        self.sign()
+        self.record.write_text('{"test":"changed"}')
+        with self.assertRaisesRegex(ValueError, 'untrusted'):
+            attestor.load_capture(self.record, self.sig)
+        self.sign()
+        self.sig.write_bytes(b'x' * 64)
+        with self.assertRaisesRegex(ValueError, 'untrusted'):
+            attestor.load_capture(self.record, self.sig)
+
+    def test_duplicate_nonfinite_and_nonobject_json_rejected(self):
+        for data in (b'{"x":1,"x":2}', b'{"x":NaN}', b'{"x":Infinity}', b'[]'):
+            with self.subTest(data=data):
+                self.sign(data)
+                with self.assertRaises(ValueError):
+                    attestor.load_capture(self.record, self.sig)
+
+    def test_oversized_artifacts_and_symlinks_rejected(self):
+        self.sign()
+        self.record.write_bytes(b'x' * 65537)
+        with self.assertRaisesRegex(ValueError, 'size'):
+            attestor.load_capture(self.record, self.sig)
+        self.sign()
+        self.sig.write_bytes(b'x' * 65)
+        with self.assertRaisesRegex(ValueError, 'size'):
+            attestor.load_capture(self.record, self.sig)
+        self.sign()
+        link = self.record.with_name('link')
+        link.symlink_to(self.record)
+        with self.assertRaises(OSError):
+            attestor.load_capture(link, self.sig)
+        with self.assertRaisesRegex(ValueError, 'regular file'):
+            attestor.read_regular(self.record.parent, 65536)
+
+    def test_path_replacement_cannot_change_verified_or_parsed_bytes(self):
+        self.sign()
+        original_run = subprocess.run
+        def replace_then_verify(*args, **kwargs):
+            self.record.write_text('{"test":"replacement"}')
+            self.sig.write_bytes(b'x' * 64)
+            return original_run(*args, **kwargs)
+        with patch.object(attestor.subprocess, 'run', side_effect=replace_then_verify):
+            self.assertEqual(attestor.load_capture(self.record, self.sig)['record'], {'test': 'original'})
 
 
 if __name__ == '__main__':
