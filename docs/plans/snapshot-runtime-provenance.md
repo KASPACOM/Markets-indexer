@@ -43,3 +43,28 @@ Preserve every existing attachment/isolation/compatibility test in both modes.
 Land the plan, attestor implementation and tests as a stack. Run the PostgreSQL
 15/16 qualification workflow and independent review before using the new path.
 No database mutation or permission expansion is part of this change.
+
+## Exact checkpoint header supplementation
+
+Live inspection found a clean committed cursor with no retained block header at
+that score. The node still serves that exact canonical header and its selected
+parent is retained in the copy. Support an explicit, separate clone-only import
+after provenance verification, before the retained-row baseline is hashed.
+
+Fetch the exact cursor's canonical entry and full header twice from the pinned
+TN10 HTTPS endpoint, rejecting redirects, oversized responses, timeouts or
+changing evidence. Require TN10 identity and matching score/hash/timestamp,
+canonical flag, selected parent and valid header fields. The selected parent's
+hash, score and timestamp must match a canonical row already in the snapshot.
+Never substitute a nearby stored block or the node tip for the cursor.
+
+Verify fresh signed clone provenance and current control-plane identity before
+opening a mutation transaction. Under the seed lock, recheck bootstrap identity,
+unchanged exact cursor, no existing adoption and no stored state at or above the
+new header. Insert only that header and its complete evidence, atomically. Do
+not advance the cursor or modify UTXOs, transactions, acceptances or balances.
+Repeated imports reject rather than overwrite. Subsequent normal qualification
+must still pass every recovery, migration and retained-row check.
+
+Test wrong network, changing evidence, mismatched parent/header/cursor, already
+adopted copies and transaction rollback against disposable PostgreSQL 15/16.
