@@ -50,8 +50,9 @@ printf '%s\n' 'local all all trust' 'host all all 127.0.0.1/32 scram-sha-256' > 
 socket_dir="$PGDATA/markets-bootstrap-socket"
 mkdir -p "$socket_dir"
 chmod 700 "$socket_dir"
-stop_bootstrap() { pg_ctl -D "$PGDATA" -m fast -w stop > /dev/null 2>&1 || true; }
-trap stop_bootstrap EXIT
+stop_bootstrap() { pg_ctl -D "$PGDATA" -m fast -w stop > /dev/null; }
+# Cleanup is best-effort; the normal stop below must succeed before completion.
+trap 'stop_bootstrap > /dev/null 2>&1 || true' EXIT
 pg_ctl -D "$PGDATA" -o "-c listen_addresses='' -c unix_socket_directories=$socket_dir -c log_min_error_statement=panic" -l "$PGDATA/markets-bootstrap-server.log" -w start > /dev/null
 export CLONE_ADMIN_PASSWORD="$password"
 unset password
