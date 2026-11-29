@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import time
 import unittest
 import uuid
 from unittest.mock import patch
@@ -60,6 +61,20 @@ class Evidence(unittest.TestCase):
     def test_numbers_reject_boolean_negative_and_overflow(self):
         for n in (True, -1, '-1', 2**63, 1.5, 'NaN'):
             with self.subTest(n=n), self.assertRaises(ValueError): s.number(n)
+
+    def test_changed_observations_never_open_mutation_connection(self):
+        signed = {'format': 'markets-clone-attestation/1', 'account': s.attestor.ACCOUNT,
+                  'observed_at': time.time(), 'identity': {'database': 'markets_v2_dev',
+                  'network': 'testnet-10', 'genesis_hash': s.GENESIS},
+                  'postgres_system_id': 'system', 'pod_uid': 'pod', 'evidence': {}}
+        with patch.object(s.attestor, 'load_capture', return_value={'record': signed}), \
+                patch.object(s.attestor, 'collect', return_value=signed), \
+                patch.object(s.attestor, 'pg', return_value='{"blue_score":10}'), \
+                patch.object(s, 'observe', side_effect=[{'hash': H}, {'hash': P}]), \
+                patch.object(s.subprocess, 'run') as mutation, \
+                patch.object(s.sys, 'argv', ['tool', '--attestation', 'record', '--signature', 'sig', '--apply']):
+            with self.assertRaisesRegex(ValueError, 'evidence changed'): s.main()
+            mutation.assert_not_called()
 
 
 @unittest.skipUnless(os.environ.get('SHADOW_TEST_ADMIN_DSN'), 'requires disposable PostgreSQL fixture')
