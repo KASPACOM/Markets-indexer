@@ -67,6 +67,23 @@ bootstrap bytes and schema/decoder checks still apply. See the
 [capture contract](plans/snapshot-runtime-provenance.md). This option does not
 relax checkpoint or recovery qualification.
 
+If the exact committed cursor header is absent, the VPS tool can import it only
+when two stable node observations agree and its selected parent matches an
+existing canonical row in the copy. First review the dry-run evidence:
+
+```bash
+python3 scripts/dev/supplement_clone_checkpoint.py \
+  --attestation /private/new-clone-attestation/attestation.json \
+  --signature /private/new-clone-attestation/attestation.sig > /private/checkpoint-proof.json
+# After reviewing the exact score/hash/parent evidence, repeat with --apply.
+```
+
+The apply path repeats provenance and node verification and rechecks identity,
+cursor and retained parent under database locks. It inserts one header plus an
+audit record in `seed_bootstrap.checkpoint_supplements`; the cursor and token
+state remain unchanged. Keep the complete audit record with recovery artifacts.
+Absent parent evidence, conflicting stored state or repeat imports reject.
+
 Inside the seed-tools container, with `/proof/work` already created:
 
 ```bash
@@ -78,8 +95,8 @@ Inside the seed-tools container, with `/proof/work` already created:
 
 The image entrypoint already supplies Python and the script. Inspection refuses
 to overwrite a manifest. Missing exact checkpoint headers reject the attempt;
-independent node-header supplementation is not implemented. Never substitute the
-latest stored block or current tip. Pending recovery/decode work, migration drift,
+use only the checked supplementation path above. Never substitute the latest
+stored block or current tip. Pending recovery/decode work, migration drift,
 state ahead of the cursor and changed proofs also reject adoption.
 
 Inspection hashes every retained public table and all active UTXOs. Adoption
