@@ -50,6 +50,7 @@ jobs:
           mkdir -p evidence
           python scripts/shadow-v2/test_clone_provenance.py -v 2>&1 | tee evidence/provenance.txt
           python scripts/dev/test_clone_attestor.py -v 2>&1 | tee evidence/attestor.txt
+          python scripts/dev/test_checkpoint_supplement.py -v 2>&1 | tee evidence/checkpoint.txt
           python scripts/shadow-v2/test_clone_adoption.py -v 2>&1 | tee evidence/adoption.txt
           python scripts/dev/test_clone_bootstrap.py -v 2>&1 | tee evidence/bootstrap.txt
       - name: Record exact revision
