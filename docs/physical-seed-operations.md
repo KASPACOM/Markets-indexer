@@ -49,6 +49,24 @@ generated identity, attestation and signature read-only in the seed container.
 Set `SHADOW_CLONE_ATTESTATION` and `SHADOW_CLONE_SIGNATURE` to their mounted paths.
 The signed record expires after 24 hours. Never edit its timestamp.
 
+If the source watcher deployed after capture, the default continuity check rejects
+it. An existing signed snapshot confirmation can establish the captured runtime:
+
+```bash
+python3 scripts/dev/attest_clone.py --pod markets-postgres-0 \
+  --output /private/new-clone-attestation --signing-key /private/seed-attestor.key \
+  --capture-confirmation /private/snapshot-confirmation.json \
+  --capture-signature /private/snapshot-confirmation.sig
+```
+
+Both files are required and the pinned public key must verify the exact bytes.
+The confirmation must preserve the original before/after capture observations;
+do not manufacture historical observations after a rollout. Capture evidence is
+limited to seven days. Source PostgreSQL continuity, live attachment/isolation,
+bootstrap bytes and schema/decoder checks still apply. See the
+[capture contract](plans/snapshot-runtime-provenance.md). This option does not
+relax checkpoint or recovery qualification.
+
 Inside the seed-tools container, with `/proof/work` already created:
 
 ```bash
