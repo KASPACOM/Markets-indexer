@@ -39,7 +39,7 @@ def fetch(path):
 
 
 def fetch_child(path):
-    require(re.fullmatch(r'/info/network|/virtual-chain\?blueScoreGte=\d+&limit=1&resolveInputs=false|/blocks/[0-9a-f]{64}\?includeTransactions=false', path), 'unexpected node path')
+    require(re.fullmatch(r'/info/network|/virtual-chain\?blueScoreGte=\d+&limit=10&resolveInputs=false|/blocks/[0-9a-f]{64}\?includeTransactions=false', path), 'unexpected node path')
     class NoRedirect(HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             raise ValueError('node redirect rejected')
@@ -56,9 +56,14 @@ def fetch_child(path):
 
 def observe(score):
     require(fetch('/info/network')['networkName'] == 'kaspa-testnet-10', 'wrong node network')
-    rows = fetch(f'/virtual-chain?blueScoreGte={score}&limit=1&resolveInputs=false')
-    require(isinstance(rows, list) and len(rows) == 1, 'exact canonical cursor unavailable')
-    row = rows[0]
+    start = score // 10 * 10
+    rows = fetch(f'/virtual-chain?blueScoreGte={start}&limit=10&resolveInputs=false')
+    require(isinstance(rows, list) and 0 < len(rows) <= 10
+            and all(start <= number(r['blue_score']) < start + 10 for r in rows)
+            and len({number(r['blue_score']) for r in rows}) == len(rows), 'invalid canonical page')
+    matches = [r for r in rows if number(r['blue_score']) == score]
+    require(len(matches) == 1, 'exact canonical cursor unavailable')
+    row = matches[0]
     require(number(row['blue_score']) == score, 'node cursor mismatch')
     hash_value = block_hash(row['hash'])
     raw = fetch(f'/blocks/{hash_value}?includeTransactions=false')
