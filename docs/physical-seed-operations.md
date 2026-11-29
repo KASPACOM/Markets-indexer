@@ -49,6 +49,41 @@ generated identity, attestation and signature read-only in the seed container.
 Set `SHADOW_CLONE_ATTESTATION` and `SHADOW_CLONE_SIGNATURE` to their mounted paths.
 The signed record expires after 24 hours. Never edit its timestamp.
 
+If the source watcher deployed after capture, the default continuity check rejects
+it. An existing signed snapshot confirmation can establish the captured runtime:
+
+```bash
+python3 scripts/dev/attest_clone.py --pod markets-postgres-0 \
+  --output /private/new-clone-attestation --signing-key /private/seed-attestor.key \
+  --capture-confirmation /private/snapshot-confirmation.json \
+  --capture-signature /private/snapshot-confirmation.sig
+```
+
+Both files are required and the pinned public key must verify the exact bytes.
+The confirmation must preserve the original before/after capture observations;
+do not manufacture historical observations after a rollout. Capture evidence is
+limited to seven days. Source PostgreSQL continuity, live attachment/isolation,
+bootstrap bytes and schema/decoder checks still apply. See the
+[capture contract](plans/snapshot-runtime-provenance.md). This option does not
+relax checkpoint or recovery qualification.
+
+If the exact committed cursor header is absent, the VPS tool can import it only
+when two stable node observations agree and its selected parent matches an
+existing canonical row in the copy. First review the dry-run evidence:
+
+```bash
+python3 scripts/dev/supplement_clone_checkpoint.py \
+  --attestation /private/new-clone-attestation/attestation.json \
+  --signature /private/new-clone-attestation/attestation.sig > /private/checkpoint-proof.json
+# After reviewing the exact score/hash/parent evidence, repeat with --apply.
+```
+
+The apply path repeats provenance and node verification and rechecks identity,
+cursor and retained parent under database locks. It inserts one header plus an
+audit record in `seed_bootstrap.checkpoint_supplements`; the cursor and token
+state remain unchanged. Keep the complete audit record with recovery artifacts.
+Absent parent evidence, conflicting stored state or repeat imports reject.
+
 Inside the seed-tools container, with `/proof/work` already created:
 
 ```bash
@@ -60,8 +95,8 @@ Inside the seed-tools container, with `/proof/work` already created:
 
 The image entrypoint already supplies Python and the script. Inspection refuses
 to overwrite a manifest. Missing exact checkpoint headers reject the attempt;
-independent node-header supplementation is not implemented. Never substitute the
-latest stored block or current tip. Pending recovery/decode work, migration drift,
+use only the checked supplementation path above. Never substitute the latest
+stored block or current tip. Pending recovery/decode work, migration drift,
 state ahead of the cursor and changed proofs also reject adoption.
 
 Inspection hashes every retained public table and all active UTXOs. Adoption

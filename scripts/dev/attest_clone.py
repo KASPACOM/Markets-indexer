@@ -4,8 +4,11 @@ import argparse
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -13,6 +16,7 @@ ACCOUNT = '009160070963'
 REGION = 'eu-central-1'
 SOURCE_VOLUME = 'vol-0b99bebf1b3d206a2'
 ISOLATION_GROUP = 'sg-059089fa4d908ff96'
+TRUSTED_KEY = ROOT / 'scripts/dev/seed-attestor.pub'
 
 
 def run(args):
@@ -40,10 +44,83 @@ def require(ok, message):
 
 
 def timestamp(value):
-    return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+    parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    require(parsed.utcoffset() is not None, 'timestamp must include timezone')
+    return parsed.timestamp()
 
 
-def collect(namespace, pod_name):
+def read_regular(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), 'capture must be a regular file')
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            data = stream.read(limit + 1)
+        require(len(data) <= limit, 'capture size exceeded')
+        return data
+    finally:
+        os.close(fd)
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, 'duplicate capture key')
+        result[key] = value
+    return result
+
+
+def load_capture(path, signature_path):
+    data = read_regular(path, 65536)
+    signature = read_regular(signature_path, 64)
+    require(len(signature) == 64, 'invalid capture signature size')
+    with tempfile.TemporaryFile() as record, tempfile.TemporaryFile() as sig:
+        record.write(data); record.flush(); record.seek(0)
+        sig.write(signature); sig.flush(); sig.seek(0)
+        result = subprocess.run(['openssl', 'pkeyutl', '-verify', '-pubin', '-inkey', str(TRUSTED_KEY),
+                                 '-rawin', '-in', '/proc/self/fd/' + str(record.fileno()),
+                                 '-sigfile', '/proc/self/fd/' + str(sig.fileno())],
+                                pass_fds=(record.fileno(), sig.fileno()), capture_output=True, timeout=10)
+    require(result.returncode == 0, 'untrusted capture signature')
+    def invalid_constant(value):
+        raise ValueError('non-finite capture value: ' + value)
+    record = json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    require(isinstance(record, dict), 'capture must be an object')
+    return {'record': record, 'sha256': hashlib.sha256(data).hexdigest()}
+
+
+def capture_runtime(verified, snapshot, identity, source_pod, src, target_id):
+    record = verified['record']
+    require(record.get('format') == 'markets-snapshot-capture-confirmation/1', 'wrong confirmation format')
+    capture = record['capture']
+    require(capture.get('format') == 'markets-snapshot-capture/1', 'wrong capture format')
+    saved = capture['snapshot']
+    for key in ('SnapshotId', 'VolumeId', 'OwnerId', 'Encrypted'):
+        require(saved.get(key) == snapshot[key], 'capture snapshot mismatch: ' + key)
+    start = timestamp(snapshot['StartTime'])
+    require(timestamp(saved['StartTime']) == start, 'capture snapshot timestamp mismatch')
+    before, after, confirmed = (timestamp(capture['observed_at']),
+                                timestamp(capture['after_observed_at']), timestamp(record['observed_at']))
+    require(before <= start <= after <= confirmed <= time.time()
+            and after - before <= 60 and time.time() - before <= 7 * 86400,
+            'capture observation order or freshness mismatch')
+    require(bool(capture['watcher_uid']) and record['source_watcher_uid'] == capture['watcher_uid']
+            and record['source_watcher_started'] == capture['watcher_started']
+            and timestamp(capture['watcher_started']) < before,
+            'capture watcher continuity mismatch')
+    image = capture['source_image']
+    require(image == record['source_image'] and image.endswith(':' + identity['source_revision'])
+            and capture['decoder_revision'] == identity['decoder_revision'], 'capture runtime identity mismatch')
+    postgres = capture['postgres']
+    require(source_pod['metadata']['uid'] == capture['source_pod_uid']
+            and postgres['system_id'] == src['id'] == target_id
+            and timestamp(postgres['started']) == timestamp(src['started']) < before,
+            'capture PostgreSQL continuity mismatch')
+    require(postgres['replica'] is True and bool(postgres['receive_lsn'])
+            and postgres['receive_lsn'] == postgres['replay_lsn'], 'capture standby was not caught up')
+    return image, capture['watcher_uid']
+
+
+def collect(namespace, pod_name, capture=None):
     require(namespace == 'markets-indexer-dev', 'wrong target namespace')
     pod = kube('pod', pod_name, namespace)
     claims = [v['persistentVolumeClaim']['claimName'] for v in pod['spec']['volumes'] if 'persistentVolumeClaim' in v]
@@ -78,16 +155,20 @@ def collect(namespace, pod_name):
     require(timestamp(src['started']) < timestamp(snapshot['StartTime']), 'source restarted since capture; provenance requires review')
     target_id = pg(namespace, pod_name, 'markets_seed_admin', 'markets_v2_dev', 'SELECT system_identifier::text FROM pg_control_system()')
     require(src['id'] == target_id, 'PostgreSQL system differs from source')
-    deploy = kube('deployment', 'tn10-indexer-wrpc-watch', 'graph-node')
-    source_image = deploy['spec']['template']['spec']['containers'][0]['image']
-    require(source_image.endswith(':' + identity['source_revision']), 'source runtime changed since capture')
-    selector = ','.join(k + '=' + v for k, v in deploy['spec']['selector']['matchLabels'].items())
-    watchers = json.loads(run(['kubectl', '--context', 'dev', '-n', 'graph-node', 'get', 'pods', '-l', selector, '-o', 'json']))['items']
-    require(len(watchers) == 1, 'source rolling or ambiguous during provenance check')
-    watcher = watchers[0]
-    require(watcher['spec']['containers'][0]['image'] == source_image
-            and timestamp(watcher['status']['containerStatuses'][0]['state']['running']['startedAt']) < timestamp(snapshot['StartTime']),
-            'cannot establish source runtime continuity through capture')
+    if capture is not None:
+        source_image, watcher_uid = capture_runtime(capture, snapshot, identity, source_pod, src, target_id)
+    else:
+        deploy = kube('deployment', 'tn10-indexer-wrpc-watch', 'graph-node')
+        source_image = deploy['spec']['template']['spec']['containers'][0]['image']
+        require(source_image.endswith(':' + identity['source_revision']), 'source runtime changed since capture')
+        selector = ','.join(k + '=' + v for k, v in deploy['spec']['selector']['matchLabels'].items())
+        watchers = json.loads(run(['kubectl', '--context', 'dev', '-n', 'graph-node', 'get', 'pods', '-l', selector, '-o', 'json']))['items']
+        require(len(watchers) == 1, 'source rolling or ambiguous during provenance check')
+        watcher = watchers[0]
+        require(watcher['spec']['containers'][0]['image'] == source_image
+                and timestamp(watcher['status']['containerStatuses'][0]['state']['running']['startedAt']) < timestamp(snapshot['StartTime']),
+                'cannot establish source runtime continuity through capture')
+        watcher_uid = watcher['metadata']['uid']
     compatibility = subprocess.run(['git', '-C', '/root/work/tn10-shadow-v2-20261125', 'diff', '--quiet',
                                     identity['decoder_revision'], identity['source_revision'], '--',
                                     'crates/tn12-indexer-decoder', 'wallet-lab/vendor', 'crates/tn12-indexer-db/migrations'],
@@ -102,7 +183,9 @@ def collect(namespace, pod_name):
                          'pvc_uid': pvc['metadata']['uid'], 'pvc_name': pvc['metadata']['name'],
                          'pv_name': pv['metadata']['name'], 'node_name': node['metadata']['name'], 'node_instance': instance,
                          'source_image': source_image, 'source_postmaster_started': src['started'],
-                         'source_watcher_uid': watcher['metadata']['uid'],
+                         'source_watcher_uid': watcher_uid,
+                         'runtime_evidence': 'signed_capture' if capture is not None else 'live_continuity',
+                         'capture_confirmation': capture,
                          'bootstrap_sha256': hashlib.sha256(script.encode()).hexdigest()}}
 
 
@@ -111,8 +194,13 @@ def main():
     parser.add_argument('--pod', default='markets-postgres-0')
     parser.add_argument('--output', required=True)
     parser.add_argument('--signing-key', required=True)
+    parser.add_argument('--capture-confirmation')
+    parser.add_argument('--capture-signature')
     args = parser.parse_args()
-    record = collect('markets-indexer-dev', args.pod)
+    if bool(args.capture_confirmation) != bool(args.capture_signature):
+        parser.error('capture confirmation and signature must be supplied together')
+    capture = load_capture(args.capture_confirmation, args.capture_signature) if args.capture_confirmation else None
+    record = collect('markets-indexer-dev', args.pod, capture)
     directory = Path(args.output)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     artifact = directory / 'attestation.json'
