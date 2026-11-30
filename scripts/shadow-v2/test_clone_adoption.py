@@ -100,6 +100,43 @@ class Adoption(unittest.TestCase):
   self.assertEqual(one,a.table_proof(self.c,'fixture',self.work))
   self.c.execute('DELETE FROM fixture WHERE ctid=(SELECT ctid FROM fixture WHERE n=1 LIMIT 1)');self.c.commit()
   self.assertNotEqual(one,a.table_proof(self.c,'fixture',self.work))
+ def large_audit_row(self):
+  proof,old,txid,target=(bytes([n])*32 for n in (2,3,4,5))
+  self.c.execute('INSERT INTO historical_acceptance_map_sources VALUES(%s,%s)',(old,proof))
+  self.c.execute('INSERT INTO historical_acceptance_map_entries VALUES(%s,%s,%s,%s,100,1000)',(proof,old,txid,target))
+  self.c.execute("INSERT INTO historical_acceptance_maps(proof_hash,source_tip,window_start,window_end,cohort_digest,window_digest,window_evidence,cohort_evidence,evidence) VALUES(%s,2000,0,1000,%s,%s,convert_to(repeat('x',15*1024*1024),'UTF8'),decode('01','hex'),'{}')",(proof,proof,proof))
+  self.c.commit()
+ def test_large_grouped_audit_row_preserves_exact_digest(self):
+  import hashlib
+  self.large_audit_row()
+  expected=self.c.execute("SELECT encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex') FROM historical_acceptance_maps t").fetchone()[0]
+  self.assertEqual(a.table_proof(self.c,'historical_acceptance_maps',self.work)['sha256'],hashlib.sha256((expected+'\n').encode()).hexdigest())
+ def test_grouped_audit_row_still_has_hard_bound(self):
+  self.large_audit_row()
+  with patch.dict(a.TABLE_ROW_LIMITS,{'historical_acceptance_maps':16*1024*1024}):
+   with self.assertRaisesRegex(ValueError,r'table=historical_acceptance_maps row=1 bytes=.* limit=16777216'):
+    a.table_proof(self.c,'historical_acceptance_maps',self.work)
+ def test_other_tables_keep_eight_mib_bound(self):
+  self.c.execute("CREATE TABLE oversized_fixture(payload bytea); INSERT INTO oversized_fixture VALUES(convert_to(repeat('x',5*1024*1024),'UTF8'))");self.c.commit()
+  with self.assertRaisesRegex(ValueError,r'table=oversized_fixture.*limit=8388608'):
+   a.table_proof(self.c,'oversized_fixture',self.work)
+ def test_small_tables_proved_before_large_tables(self):
+  self.c.execute('CREATE TABLE small_fixture(n int); INSERT INTO small_fixture VALUES(1); CREATE TABLE large_fixture(n int); INSERT INTO large_fixture SELECT generate_series(1,100000)');self.c.commit()
+  calls=[]
+  def proof(c,table,work,active=False):calls.append((table,active));return {'fixture':True}
+  with patch.object(a,'table_proof',side_effect=proof):state,active=a.proofs(self.c,self.work)
+  self.assertLess(calls.index(('small_fixture',False)),calls.index(('large_fixture',False)))
+  self.assertEqual(set(state),set(a.tables(self.c)))
+  self.assertEqual(calls[-1],('covenant_utxos',True))
+ def test_progress_logs_metadata_without_row_payload(self):
+  import io,contextlib
+  self.c.execute("CREATE TABLE log_fixture(value text); INSERT INTO log_fixture VALUES('private_fixture_payload')");self.c.commit()
+  logs=io.StringIO()
+  with contextlib.redirect_stderr(logs):a.table_proof(self.c,'log_fixture',self.work)
+  events=[json.loads(x) for x in logs.getvalue().splitlines()]
+  self.assertEqual([x['event'] for x in events],['proof_started','proof_complete'])
+  self.assertEqual(events[-1]['rows'],1)
+  self.assertNotIn('private_fixture_payload',logs.getvalue())
  def test_forged_provenance_rejected(self):
   record=json.loads(self.record.read_text());record['identity']['snapshot_id']='snap-forged';self.record.write_text(json.dumps(record))
   with self.assertRaisesRegex(ValueError,'signature'):self.inspect()
