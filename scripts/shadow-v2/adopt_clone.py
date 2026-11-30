@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+import sys
+import time
 
 import psycopg
 from psycopg import sql
@@ -19,6 +21,10 @@ ROOT = Path(__file__).resolve().parents[2]
 FORMAT = 'markets-physical-seed/1'
 TN10_GENESIS = 'f896a3034873be1739fc4359236899fd3d65d2bc94f9780df0d0da3eb1cc4370'
 MAX_ROW_BYTES = 8 * 1024 * 1024
+# This table stores grouped window/cohort evidence (64 + 16 MiB of BYTEA,
+# represented as up to 160 MiB of hex in row JSON), not one transaction.
+# Keep the transaction/default proof bound unchanged.
+TABLE_ROW_LIMITS = {'historical_acceptance_maps': 192 * 1024 * 1024}
 MAX_HASH_BYTES = 32 * 1024**3
 
 
@@ -106,28 +112,40 @@ def table_proof(c, table, work, active=False):
         raw, ordered = directory / 'rows.hex', directory / 'sorted.hex'
         # Hash in PostgreSQL so large evidence payloads never cross the client
         # boundary. Fetch batches contain only a length and a fixed-size digest.
-        query = sql.SQL("SELECT octet_length(to_jsonb(t)::text), CASE WHEN octet_length(to_jsonb(t)::text)<=%s THEN encode(pg_catalog.sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex') END FROM public.{} t").format(sql.Identifier(table))
+        row_limit = TABLE_ROW_LIMITS.get(table, MAX_ROW_BYTES)
+        # OFFSET 0 keeps PostgreSQL from flattening the subquery and rebuilding
+        # large row JSON for the size check and digest independently.
+        source = sql.SQL("SELECT to_jsonb(t)::text AS row_json FROM public.{} t").format(sql.Identifier(table))
         if active:
-            query += sql.SQL(" WHERE status='active'")
+            source += sql.SQL(" WHERE status='active'")
+        query = sql.SQL("SELECT octet_length(row_json), CASE WHEN octet_length(row_json)<=%s THEN encode(pg_catalog.sha256(convert_to(row_json,'UTF8')),'hex') END FROM ({} OFFSET 0) serialized").format(source)
+        started = time.monotonic()
+        def progress(event):
+            print(json.dumps({'event': event, 'table': table, 'active': active,
+                  'rows': count, 'elapsed_seconds': round(time.monotonic()-started, 1)}), file=sys.stderr, flush=True)
         count = 0
+        progress('proof_started')
         with raw.open('xb') as f, c.cursor(name='proof_' + uuid.uuid4().hex) as cur:
             cur.itersize = 4096
-            cur.execute(query, (MAX_ROW_BYTES,))
+            cur.execute(query, (row_limit,))
             for size, row_digest in cur:
-                if size > MAX_ROW_BYTES or row_digest is None:
-                    raise ValueError('proof row byte quota exceeded')
+                if size > row_limit or row_digest is None:
+                    raise ValueError(f'proof row byte quota exceeded: table={table} row={count+1} bytes={size} limit={row_limit}')
                 count += 1
                 if count * 65 > MAX_HASH_BYTES:
                     raise ValueError('proof disk quota exceeded')
                 if count % 100_000 == 0 and shutil.disk_usage(directory).free < count * 130 + 1024**3:
                     raise ValueError('insufficient proof workspace quota')
                 f.write(row_digest.encode() + b'\n')
+                if count % 1_000_000 == 0:
+                    progress('proof_progress')
         subprocess.run(['sort', '--buffer-size=64M', '--parallel=1', '--temporary-directory', str(directory),
                         '--output', str(ordered), str(raw)], env={**os.environ, 'LC_ALL': 'C'}, check=True)
         digest = hashlib.sha256()
         with ordered.open('rb') as f:
             for chunk in iter(lambda: f.read(1024 * 1024), b''):
                 digest.update(chunk)
+        progress('proof_complete')
         return {'rows': count, 'sha256': digest.hexdigest(), 'columns': shape(c, table)}
 
 
@@ -142,7 +160,9 @@ def lock_copy(c):
 
 def proofs(c, work):
     result = {}
-    for table in tables(c):
+    # Small metadata/evidence tables fail quickly before the billion-row scans.
+    ordered = c.execute("SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename<>'_sqlx_migrations' ORDER BY pg_table_size(format('%I.%I',schemaname,tablename)::regclass),tablename").fetchall()
+    for (table,) in ordered:
         result[table] = table_proof(c, table, work)
     return result, table_proof(c, 'covenant_utxos', work, active=True)
 
