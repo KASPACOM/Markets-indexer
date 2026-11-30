@@ -117,3 +117,17 @@ supported routes. Record lag, memory, WAL, disk growth and V2 restart/reconnect
 behavior. Changing source reads and errors do not pass parity. Keep V1 running.
 No consumer cutover is included. Scale temporary workloads down after evidence
 collection and retain owned artifacts for seven days.
+
+### Large grouped audit records
+
+The proof reader permits up to 192 MiB of canonical row JSON only for
+`historical_acceptance_maps`, whose grouped BYTEA evidence expands when encoded
+as JSON. Every other table keeps the 8 MiB limit. Neither setting changes the
+runtime's transaction or RPC budgets. See the [proof correction](plans/large-clone-proof.md).
+
+Small tables run first. Stderr emits `proof_started`, `proof_progress` and
+`proof_complete` records with table, row count and elapsed time. A quota failure
+includes table, row ordinal, actual bytes and the bound, but never row contents.
+A failed inspection must be rerun; completed-table log lines are progress
+observations, not reusable receipts. Generate fresh signed provenance before a
+long retry and keep all three full verification passes.
