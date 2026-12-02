@@ -48,7 +48,7 @@ def main():
                  '--network-alias', 'pg', '--network-alias', 'wrong-host',
                  '--memory', '256m', '--cpus', '1', '-v', f'{tmp}:/fixture:ro',
                  '-e', 'POSTGRES_PASSWORD=tls_fixture_only', '--entrypoint', 'bash',
-                 os.environ.get('TLS_POSTGRES_IMAGE', 'postgres:16-bookworm'), '-ceu',
+                 os.environ.get('TLS_POSTGRES_IMAGE', 'postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37'), '-ceu',
                  'install -o postgres -g postgres -m 600 /fixture/server.key /tmp/server.key; '
                  'exec docker-entrypoint.sh postgres -c ssl=on '
                  '-c ssl_cert_file=/fixture/server.crt -c ssl_key_file=/tmp/server.key'])
@@ -77,7 +77,9 @@ def main():
                     if valid:
                         if 'shadow database identity mismatch' not in output:
                             raise AssertionError(f'{binary}: verified TLS did not reach identity validation: {output[-1500:]}')
-                    elif ('TLS connection' not in output or 'shadow database identity mismatch' in output
+                    elif ('invalid peer certificate' not in output
+                          or ('UnknownIssuer' if ca == 'other' else 'NotValidForName') not in output
+                          or 'shadow database identity mismatch' in output
                           or 'built without TLS support' in output):
                         raise AssertionError(f'{binary}: expected certificate rejection: {output[-1500:]}')
                     print(f'PASS {binary}: ' + ('TLS authentication reached identity validation' if valid else f'rejected {host}/{ca}'))
