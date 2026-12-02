@@ -46,7 +46,7 @@ class Attestor(unittest.TestCase):
                 'bootstrap_clone.sh': (attestor.ROOT / 'scripts/dev/bootstrap_clone.sh').read_text()}},
         }
 
-    def collect(self, compatibility=0, capture=None):
+    def collect(self, compatibility=0, capture=None, retired_source=False):
         results = {'describe-volumes': {'Volumes': [self.volume]},
                    'describe-snapshots': {'Snapshots': [self.snapshot]},
                    'describe-instances': {'Reservations': [{'Instances': [self.instance]}]},
@@ -60,10 +60,10 @@ class Attestor(unittest.TestCase):
         with patch.object(attestor, 'kube', side_effect=lambda k, n, ns=None: self.objects[k, n, ns]), \
                 patch.object(attestor, 'aws', side_effect=lambda action, *args: results[action]), \
                 patch.object(attestor, 'pg', side_effect=pg), \
-                patch.object(attestor, 'run', return_value=json.dumps({'items': [self.watcher]})), \
+                patch.object(attestor, 'run', return_value=json.dumps({'items': getattr(self, 'retired_pods', []) if retired_source else [self.watcher]})), \
                 patch.object(attestor.subprocess, 'run', return_value=SimpleNamespace(returncode=compatibility)), \
                 patch.object(attestor.time, 'time', return_value=attestor.timestamp('2026-11-28T20:00:00Z')):
-            return attestor.collect('markets-indexer-dev', 'markets-postgres-0', capture)
+            return attestor.collect('markets-indexer-dev', 'markets-postgres-0', capture, retired_source)
 
     def captured(self):
         return {'sha256': 'record-digest', 'record': {
@@ -194,6 +194,69 @@ class Attestor(unittest.TestCase):
         self.volume['Attachments'] = []
         with self.assertRaisesRegex(ValueError, 'not attached'):
             self.collect(capture=captured)
+
+    def retire(self):
+        self.objects['statefulset', 'tn10-canonical-standby', 'graph-node'] = {
+            'metadata': {'uid': 'retired-sts', 'generation': 4},
+            'spec': {'replicas': 0, 'selector': {'matchLabels': {'app': 'tn10-canonical-standby'}}},
+            'status': {'observedGeneration': 4, 'replicas': 0}}
+        for key in [('pod', 'tn10-canonical-standby-0', 'graph-node'),
+                    ('pvc', 'source', 'graph-node'), ('pv', 'source-pv', None)]:
+            del self.objects[key]
+
+    def test_retired_source_uses_signed_history_and_live_clone_checks(self):
+        self.retire()
+        record = self.collect(capture=self.captured(), retired_source=True)
+        self.assertEqual(record['evidence']['runtime_evidence'], 'signed_capture_retired_source')
+        self.assertEqual(record['evidence']['source_retirement']['statefulset_uid'], 'retired-sts')
+        self.assertEqual(record['postgres_system_id'], 'system-id')
+
+    def test_retired_source_requires_capture_and_explicit_mode(self):
+        self.retire()
+        with self.assertRaisesRegex(ValueError, 'requires signed capture'):
+            self.collect(retired_source=True)
+        with self.assertRaises(KeyError):
+            self.collect(capture=self.captured())  # no automatic fallback on missing source
+
+    def test_retirement_must_be_reconciled_without_pods(self):
+        self.retire()
+        sts = self.objects['statefulset', 'tn10-canonical-standby', 'graph-node']
+        for section, key, value in [('spec', 'replicas', 1), ('status', 'replicas', 1),
+                                    ('status', 'observedGeneration', 3),
+                                    ('spec', 'selector', {'matchLabels': {'app': 'other'}})]:
+            with self.subTest(section=section, key=key):
+                original = copy.deepcopy(sts[section][key]); sts[section][key] = value
+                with self.assertRaises(ValueError):
+                    self.collect(capture=self.captured(), retired_source=True)
+                sts[section][key] = original
+        self.retired_pods = [{'metadata': {'deletionTimestamp': 'now'}}]
+        with self.assertRaisesRegex(ValueError, 'pods still present'):
+            self.collect(capture=self.captured(), retired_source=True)
+
+    def test_retired_source_rejects_bad_history(self):
+        self.retire()
+        for section, key, value in [('postgres', 'system_id', 'other'), ('postgres', 'replica', False),
+                                    ('postgres', 'replay_lsn', '1/AC'),
+                                    ('postgres', 'started', '2026-11-28T20:00:00Z'),
+                                    ('snapshot', 'SnapshotId', 'other')]:
+            with self.subTest(key=key):
+                capture = self.captured(); capture['record']['capture'][section][key] = value
+                with self.assertRaises(ValueError):
+                    self.collect(capture=capture, retired_source=True)
+        capture = self.captured(); capture['record']['capture']['observed_at'] = '2026-11-20T18:00:00Z'
+        with self.assertRaises(ValueError):
+            self.collect(capture=capture, retired_source=True)
+
+    def test_retired_source_cannot_bypass_clone_security(self):
+        self.retire()
+        with self.assertRaisesRegex(ValueError, 'compatibility'):
+            self.collect(compatibility=1, capture=self.captured(), retired_source=True)
+        self.instance['SecurityGroups'].append({'GroupId': 'unexpected'})
+        with self.assertRaisesRegex(ValueError, 'unreviewed node'):
+            self.collect(capture=self.captured(), retired_source=True)
+        self.instance['SecurityGroups'].pop(); self.volume['Attachments'] = []
+        with self.assertRaisesRegex(ValueError, 'not attached'):
+            self.collect(capture=self.captured(), retired_source=True)
 
 
 class CaptureSignature(unittest.TestCase):
