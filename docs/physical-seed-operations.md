@@ -131,3 +131,25 @@ includes table, row ordinal, actual bytes and the bound, but never row contents.
 A failed inspection must be rerun; completed-table log lines are progress
 observations, not reusable receipts. Generate fresh signed provenance before a
 long retry and keep all three full verification passes.
+
+### Retired source standby
+
+If the source standby was deliberately retired after snapshot capture, use
+`--retired-source` together with `--capture-confirmation` and `--capture-signature`.
+This mode requires the trusted signed capture, a completed encrypted AWS snapshot
+with the original source volume identity, and a restored PostgreSQL system ID
+matching the capture. The signed capture must still pass its seven-day freshness,
+runtime identity, timing and caught-up standby checks.
+
+The attestor checks that the standby StatefulSet has reconciled to zero replicas
+and no matching pods remain. It does not silently switch modes when a source query
+fails. Missing or active standby control-plane state rejects this mode. The source
+volume may have been deleted after retirement; the completed snapshot supplies its
+immutable lineage. Evidence records the retired StatefulSet UID/generation and
+marks runtime evidence as `signed_capture_retired_source`, rather than claiming a
+live source query succeeded.
+
+Live clone attachment, security-group isolation, bootstrap bytes, schema/decoder
+compatibility and workload identity remain mandatory. This mode only establishes
+provenance for inspection/adoption; it does not mark the seed source-validated,
+advance a checkpoint, establish historical completeness or authorize API serving.

@@ -88,7 +88,7 @@ def load_capture(path, signature_path):
     return {'record': record, 'sha256': hashlib.sha256(data).hexdigest()}
 
 
-def capture_runtime(verified, snapshot, identity, source_pod, src, target_id):
+def capture_runtime(verified, snapshot, identity, source_pod, src, target_id, retired_source=False):
     record = verified['record']
     require(record.get('format') == 'markets-snapshot-capture-confirmation/1', 'wrong confirmation format')
     capture = record['capture']
@@ -111,17 +111,21 @@ def capture_runtime(verified, snapshot, identity, source_pod, src, target_id):
     require(image == record['source_image'] and image.endswith(':' + identity['source_revision'])
             and capture['decoder_revision'] == identity['decoder_revision'], 'capture runtime identity mismatch')
     postgres = capture['postgres']
-    require(source_pod['metadata']['uid'] == capture['source_pod_uid']
-            and postgres['system_id'] == src['id'] == target_id
-            and timestamp(postgres['started']) == timestamp(src['started']) < before,
-            'capture PostgreSQL continuity mismatch')
+    require(bool(capture['source_pod_uid']) and postgres['system_id'] == target_id
+            and timestamp(postgres['started']) < before, 'capture PostgreSQL identity mismatch')
+    if not retired_source:
+        require(source_pod['metadata']['uid'] == capture['source_pod_uid']
+                and postgres['system_id'] == src['id']
+                and timestamp(postgres['started']) == timestamp(src['started']),
+                'capture PostgreSQL continuity mismatch')
     require(postgres['replica'] is True and bool(postgres['receive_lsn'])
             and postgres['receive_lsn'] == postgres['replay_lsn'], 'capture standby was not caught up')
     return image, capture['watcher_uid']
 
 
-def collect(namespace, pod_name, capture=None):
+def collect(namespace, pod_name, capture=None, retired_source=False):
     require(namespace == 'markets-indexer-dev', 'wrong target namespace')
+    require(not retired_source or capture is not None, 'retired source requires signed capture')
     pod = kube('pod', pod_name, namespace)
     claims = [v['persistentVolumeClaim']['claimName'] for v in pod['spec']['volumes'] if 'persistentVolumeClaim' in v]
     require(len(claims) == 1, 'ambiguous clone PVC')
@@ -146,17 +150,32 @@ def collect(namespace, pod_name, capture=None):
     identity = json.loads(pg(namespace, pod_name, 'markets_seed_admin', 'markets_v2_dev', 'SELECT metadata FROM seed_bootstrap.identity'))
     require(identity['clone_volume'] == volume['VolumeId'] and identity['source_volume'] == snapshot['VolumeId']
             and identity['snapshot_id'] == snapshot['SnapshotId'], 'bootstrap lineage differs from AWS')
-    source_pod = kube('pod', 'tn10-canonical-standby-0', 'graph-node')
-    source_claim = next(v['persistentVolumeClaim']['claimName'] for v in source_pod['spec']['volumes'] if v['name'] == 'postgres-storage')
-    source_pv = kube('pv', kube('pvc', source_claim, 'graph-node')['spec']['volumeName'])
-    require(source_pv['spec']['csi']['volumeHandle'] == SOURCE_VOLUME, 'source volume changed')
-    src = json.loads(pg('graph-node', 'tn10-canonical-standby-0', 'postgres', 'tn10_indexer_dev',
-                       "SELECT json_build_object('id',system_identifier::text,'started',pg_postmaster_start_time()) FROM pg_control_system()"))
-    require(timestamp(src['started']) < timestamp(snapshot['StartTime']), 'source restarted since capture; provenance requires review')
     target_id = pg(namespace, pod_name, 'markets_seed_admin', 'markets_v2_dev', 'SELECT system_identifier::text FROM pg_control_system()')
-    require(src['id'] == target_id, 'PostgreSQL system differs from source')
+    retirement = None
+    if retired_source:
+        standby = kube('statefulset', 'tn10-canonical-standby', 'graph-node')
+        require(standby['spec'].get('replicas') == 0
+                and standby['status'].get('observedGeneration') == standby['metadata']['generation']
+                and standby['status'].get('replicas', 0) == 0, 'standby retirement not reconciled')
+        selector = standby['spec']['selector']
+        require(selector == {'matchLabels': {'app': 'tn10-canonical-standby'}}, 'unexpected standby selector')
+        pods = json.loads(run(['kubectl', '--context', 'dev', '-n', 'graph-node', 'get', 'pods',
+                              '-l', 'app=tn10-canonical-standby', '-o', 'json']))['items']
+        require(not pods, 'standby pods still present')
+        retirement = {'statefulset_uid': standby['metadata']['uid'],
+                      'generation': standby['metadata']['generation'], 'replicas': 0, 'pods': 0}
+        source_pod = src = None
+    else:
+        source_pod = kube('pod', 'tn10-canonical-standby-0', 'graph-node')
+        source_claim = next(v['persistentVolumeClaim']['claimName'] for v in source_pod['spec']['volumes'] if v['name'] == 'postgres-storage')
+        source_pv = kube('pv', kube('pvc', source_claim, 'graph-node')['spec']['volumeName'])
+        require(source_pv['spec']['csi']['volumeHandle'] == SOURCE_VOLUME, 'source volume changed')
+        src = json.loads(pg('graph-node', 'tn10-canonical-standby-0', 'postgres', 'tn10_indexer_dev',
+                           "SELECT json_build_object('id',system_identifier::text,'started',pg_postmaster_start_time()) FROM pg_control_system()"))
+        require(timestamp(src['started']) < timestamp(snapshot['StartTime']), 'source restarted since capture; provenance requires review')
+        require(src['id'] == target_id, 'PostgreSQL system differs from source')
     if capture is not None:
-        source_image, watcher_uid = capture_runtime(capture, snapshot, identity, source_pod, src, target_id)
+        source_image, watcher_uid = capture_runtime(capture, snapshot, identity, source_pod, src, target_id, retired_source)
     else:
         deploy = kube('deployment', 'tn10-indexer-wrpc-watch', 'graph-node')
         source_image = deploy['spec']['template']['spec']['containers'][0]['image']
@@ -182,9 +201,13 @@ def collect(namespace, pod_name, capture=None):
             'evidence': {'snapshot': snapshot, 'volume': volume, 'pv_uid': pv['metadata']['uid'],
                          'pvc_uid': pvc['metadata']['uid'], 'pvc_name': pvc['metadata']['name'],
                          'pv_name': pv['metadata']['name'], 'node_name': node['metadata']['name'], 'node_instance': instance,
-                         'source_image': source_image, 'source_postmaster_started': src['started'],
+                         'source_image': source_image,
+                         'source_postmaster_started': (capture['record']['capture']['postgres']['started']
+                                                       if retired_source else src['started']),
+                         'source_retirement': retirement,
                          'source_watcher_uid': watcher_uid,
-                         'runtime_evidence': 'signed_capture' if capture is not None else 'live_continuity',
+                         'runtime_evidence': ('signed_capture_retired_source' if retired_source else
+                                              'signed_capture' if capture is not None else 'live_continuity'),
                          'capture_confirmation': capture,
                          'bootstrap_sha256': hashlib.sha256(script.encode()).hexdigest()}}
 
@@ -196,11 +219,13 @@ def main():
     parser.add_argument('--signing-key', required=True)
     parser.add_argument('--capture-confirmation')
     parser.add_argument('--capture-signature')
+    parser.add_argument('--retired-source', action='store_true',
+                        help='require reconciled standby retirement and verified signed capture')
     args = parser.parse_args()
     if bool(args.capture_confirmation) != bool(args.capture_signature):
         parser.error('capture confirmation and signature must be supplied together')
     capture = load_capture(args.capture_confirmation, args.capture_signature) if args.capture_confirmation else None
-    record = collect('markets-indexer-dev', args.pod, capture)
+    record = collect('markets-indexer-dev', args.pod, capture, args.retired_source)
     directory = Path(args.output)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     artifact = directory / 'attestation.json'
