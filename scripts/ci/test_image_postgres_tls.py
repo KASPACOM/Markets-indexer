@@ -78,7 +78,7 @@ def main():
                         if 'shadow database identity mismatch' not in output:
                             raise AssertionError(f'{binary}: verified TLS did not reach identity validation: {output[-1500:]}')
                     elif ('invalid peer certificate' not in output
-                          or ('UnknownIssuer' if ca == 'other' else 'NotValidForName') not in output
+                          or ('UnknownIssuer' if ca == 'other' else 'certificate not valid for name') not in output
                           or 'shadow database identity mismatch' in output
                           or 'built without TLS support' in output):
                         raise AssertionError(f'{binary}: expected certificate rejection: {output[-1500:]}')
