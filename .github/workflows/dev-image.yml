@@ -28,6 +28,8 @@ jobs:
             SHADOW_DECODER_REVISION=${{ env.SHADOW_DECODER_REVISION }}
           cache-from: type=gha,scope=markets-indexer
           cache-to: type=gha,mode=max,scope=markets-indexer
+      - name: Verify PostgreSQL TLS in both shipped binaries
+        run: python3 scripts/ci/test_image_postgres_tls.py markets-indexer:dev-candidate
       - name: Smoke and export immutable candidate
         run: |
           set -euo pipefail

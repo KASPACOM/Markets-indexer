@@ -42,3 +42,14 @@ The decoder compatibility pin must be reviewed separately when decoder behavior 
 Offline tests use synthetic state, mock nodes and retained historical fixtures.
 Real seed inventory, live parity/load, full API coverage, compact retention,
 DEV deployment and consumer cutover are separate gates.
+
+The runtime image must connect to PostgreSQL with `sslmode=verify-full` and a
+private CA. `python3 scripts/ci/test_image_postgres_tls.py IMAGE` runs both shipped
+binaries against an isolated TLS PostgreSQL fixture. It requires authenticated
+SQL to reach the deliberately invalid shadow-identity check, then checks that an
+untrusted CA and a wrong DNS name fail during TLS verification. The fixture uses
+an internal Docker network, publishes no ports and removes its own container and
+network. Both image workflows run it before accepting or exporting an image.
+
+SQLx enables `tls-rustls-ring` explicitly; runtime-tokio alone provides no TLS
+backend. The decoder compatibility pin and migration bytes remain unchanged.
