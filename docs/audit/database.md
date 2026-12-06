@@ -83,3 +83,68 @@ must not accidentally remove an active output or its covenant evidence. Review
 index redundancy, JSONB/preimage growth, trigger write amplification, vacuum and
 migration lock behavior. Synthetic data can expose correctness and query-plan
 issues; hardware sizing and sustained throughput require representative workloads.
+
+## Evidence-budget exhaustion procedure
+
+This is an operator procedure for a reviewed, dedicated V2 database. Audit tests
+exercise it only on disposable databases. It is not permission to change DEV.
+
+1. Stop the V2 writer and retain its error, instance identity, active plan, cursor,
+   checkpoint, revision, retained bytes and configured maximum. Use
+   `tn10-shadow-indexer status` and the read-only query below. Do not reset counters,
+   mark readiness manually or delete plan/undo/evidence rows.
+2. Distinguish the logical budget CHECK failure from a disk/WAL capacity failure,
+   an oversized row/plan, and unrelated constraint violations. Increasing the
+   total budget cannot resolve the latter cases. Check physical free space and
+   restore capacity separately; logical headroom does not reserve disk space.
+3. If an operator approves more capacity, set an explicit larger maximum using
+   the guarded transaction below. The writer must remain stopped. Preserve the
+   epoch, cursor, revision, checkpoint and evidence. If capacity is unavailable,
+   stay paused; preparing a verified replacement seed is a separate operation.
+4. Restart the pinned writer only after operational approval. A takeover must
+   respect the existing lease and resume the same active plan. Verify that no
+   partial failed batch committed, projections finish, and readiness returns only
+   through normal seal/release. If plan creation failed before there was an active
+   plan, retry from the unchanged committed checkpoint instead.
+
+Read-only inspection, using an operator-supplied DSN:
+
+```sql
+SELECT i.network, i.instance_id, c.epoch, c.active_plan, c.completed_plan,
+       c.revision, c.ready, c.checkpoint_score,
+       encode(c.checkpoint_hash, 'hex') AS checkpoint_hash,
+       c.retained_bytes, c.max_retained_bytes,
+       c.max_retained_bytes - c.retained_bytes AS logical_headroom_bytes,
+       p.cursor, p.step_count, p.status,
+       pg_database_size(current_database()) AS database_bytes
+FROM shadow_v2.control c
+JOIN shadow_v2.identity i USING (singleton)
+LEFT JOIN shadow_v2.plans p ON p.id = c.active_plan;
+```
+
+In `psql`, supply `expected_instance_id`, `expected_max_bytes` and
+`approved_max_bytes` explicitly; there is no recommended production value.
+Run with `ON_ERROR_STOP=1`. Exactly one updated row is required. Zero rows means
+the identity or previous limit changed: roll back and re-inspect.
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
+SELECT singleton FROM shadow_v2.control FOR UPDATE;
+UPDATE shadow_v2.control c
+SET max_retained_bytes = :'approved_max_bytes'::bigint
+FROM shadow_v2.identity i
+WHERE i.singleton = c.singleton
+  AND i.instance_id = :'expected_instance_id'::uuid
+  AND c.max_retained_bytes = :'expected_max_bytes'::bigint
+  AND :'approved_max_bytes'::bigint > c.max_retained_bytes
+RETURNING c.max_retained_bytes, c.retained_bytes, c.active_plan, c.revision;
+-- COMMIT only after the returned row matches the reviewed instance and limit.
+-- Otherwise ROLLBACK. No readiness, evidence or progress fields are changed.
+```
+
+Archive export alone does not reclaim the retained-byte budget. A tested deletion
+and accounting protocol is still unfinished. Valid canonical rollback may remove
+outputs created on a removed path; that is distinct from age-based retention,
+which must preserve every currently active output and its required evidence.

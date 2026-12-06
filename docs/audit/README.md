@@ -74,6 +74,17 @@ handling of untrusted node/archive input are in scope.
 - Archive data and restored state must be verified before use, including actual
   evidence bytes and the decoder needed to interpret them.
 
+## Evidence labels
+
+Use `documented`, `source-reviewed`, `reproduced`, or `live-validated` for each
+claim. A review of these documents alone cannot mark runtime correctness or
+supply-chain security as passed. Existing CI is evidence for its recorded revision
+and executed cases only. Keep known design limits separate from demonstrated bugs.
+
+The implementation names are `control.active_plan`, `control.completed_plan` and
+`control.ready`. Earlier discussion names such as `completed_plan_id` and
+`recovery_mode` are not columns in this V2 schema.
+
 ## Requested report
 
 For each finding record severity, affected commit and file/function, prerequisites,
