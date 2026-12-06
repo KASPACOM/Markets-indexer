@@ -22,8 +22,9 @@ bash scripts/verify.sh
 ```
 
 This builds a PostgreSQL 16 Python test runner, creates a uniquely named Compose
-project, runs the 25 coordination/snapshot/archive tests, and removes only that
-project's containers, network and volumes. No live database or node is used.
+project, runs the 31 coordination/snapshot/archive/database-safety tests, and
+removes only that project's containers, network and volumes. No live database
+or node is used.
 
 For the full Rust suite as well, install Rust 1.95.0, pkg-config, OpenSSL headers
 and PostgreSQL client tools, then run `bash scripts/verify.sh full`. This builds
