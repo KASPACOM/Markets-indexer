@@ -168,25 +168,35 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
             "historyStartBlueScore":start,"historyStartMs":start_ms,
             "reason":"route requires historical coverage not certified by the current-state seed"}))).into_response();
     }
-    if let Some(txid) = path.strip_prefix("/tx/").and_then(|s| s.split('/').next()) {
-        if txid.len() == 64 {
-            let covered = match hex::decode(txid) {
-                Ok(id) => sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events WHERE txid=$1)",
-                )
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await
-                .unwrap_or(false),
-                Err(_) => false,
-            };
-            if !covered {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({"error":"transaction_outside_verified_coverage"})),
-                )
-                    .into_response();
-            }
+    if transaction_lookup {
+        // Axum decodes Path parameters after this middleware. Require a plain
+        // 32-byte hex ID here so encoded or malformed paths cannot skip the
+        // evidence check and resolve to an unverified transaction downstream.
+        let id = if parts[1].len() == 64 {
+            hex::decode(parts[1]).ok()
+        } else {
+            None
+        };
+        let Some(id) = id else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid_transaction_id"})),
+            )
+                .into_response();
+        };
+        let covered = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events WHERE txid=$1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(false);
+        if !covered {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"transaction_outside_verified_coverage"})),
+            )
+                .into_response();
         }
     }
     let mut response = next.run(request).await;

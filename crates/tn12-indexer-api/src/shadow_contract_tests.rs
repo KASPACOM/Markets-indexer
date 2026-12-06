@@ -212,3 +212,266 @@ async fn shadow_current_read_contracts_bound_admission_and_release_timed_out_fen
     transaction.rollback().await.unwrap();
     small.close().await;
 }
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn shadow_current_read_contracts_transaction_paths_cannot_skip_evidence(pool: PgPool) {
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,checkpoint_hash=$1,history_start_ms=1000")
+        .bind(vec![0u8;32]).execute(&pool).await.unwrap();
+    // Typed Path uses the same percent decoding as events_by_txid. A sentinel
+    // isolates middleware admission from the handler's database/JSON behavior.
+    async fn echo(axum::extract::Path(txid): axum::extract::Path<String>) -> String {
+        txid
+    }
+    let app = Router::new()
+        .route("/tx/{txid}", get(echo))
+        .route("/tx/{txid}/context", get(echo))
+        .layer(middleware::from_fn_with_state(
+            shadow::ShadowApi::new(pool.clone()).unwrap(),
+            shadow::fence,
+        ));
+    let txid = "ab".repeat(32);
+    let encoded = format!("%61{}", &txid[1..]);
+    let fully_encoded = txid
+        .bytes()
+        .map(|b| format!("%{b:02x}"))
+        .collect::<String>();
+    let malformed = [
+        encoded,
+        fully_encoded,
+        "ab".repeat(31),
+        "ab".repeat(33),
+        "g".repeat(64),
+        "%zz".to_owned(),
+        "%2f".to_owned(),
+        "%2561".to_owned(),
+    ];
+    for suffix in ["", "/context"] {
+        for id in &malformed {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/tx/{id}{suffix}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{id}{suffix}");
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], "invalid_transaction_id");
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/tx/{txid}{suffix}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "transaction_outside_verified_coverage");
+    }
+    let plan: i64 = sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],1,0) RETURNING id")
+        .bind(vec![0u8;32]).fetch_one(&pool).await.unwrap();
+    sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) VALUES($1,0,'accepted',$2,$3)")
+        .bind(plan).bind(hex::decode(&txid).unwrap()).bind(vec![0u8;32]).execute(&pool).await.unwrap();
+    for suffix in ["", "/context"] {
+        for id in [&txid, &txid.to_uppercase()] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/tx/{id}{suffix}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-shadow-generation"], "0");
+            assert_eq!(
+                to_bytes(response.into_body(), 1024).await.unwrap().as_ref(),
+                id.as_bytes()
+            );
+        }
+    }
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn shadow_current_read_contracts_route_families_fail_closed(pool: PgPool) {
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,checkpoint_hash=$1,history_start_ms=1000")
+        .bind(vec![0u8;32]).execute(&pool).await.unwrap();
+    // A permissive handler must never be reached for unverified route families.
+    let app = Router::new()
+        .fallback(|| async { StatusCode::NO_CONTENT })
+        .layer(middleware::from_fn_with_state(
+            shadow::ShadowApi::new(pool.clone()).unwrap(),
+            shadow::fence,
+        ));
+    let current = [
+        "/utxos",
+        "/covenant-templates",
+        "/addresses/a/utxos",
+        "/covenants/a/utxos",
+        "/covenants/by-id/a/utxos",
+        "/kcc20/a/utxos",
+    ];
+    for method in ["GET", "HEAD"] {
+        for path in current {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{method} {path}");
+        }
+    }
+    for path in ["/kcc20/a/activity", "/kcc20/a/candles"] {
+        for (query, expected) in [
+            ("", StatusCode::CONFLICT),
+            ("?from=999", StatusCode::CONFLICT),
+            ("?from=bad", StatusCode::CONFLICT),
+            ("?from=", StatusCode::CONFLICT),
+            ("?%66rom=999", StatusCode::CONFLICT),
+            ("?from=1000", StatusCode::NO_CONTENT),
+            ("?%66rom=1000", StatusCode::NO_CONTENT),
+            ("?from=1001", StatusCode::NO_CONTENT),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{path}{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{path}{query}");
+        }
+    }
+    let denied = [
+        "/events",
+        "/addresses/a/events",
+        "/covenants",
+        "/covenants/a",
+        "/covenants/a/actions",
+        "/covenants/by-id/a",
+        "/covenants/by-id/a/actions",
+        "/addresses/a/covenants",
+        "/explorer/summary",
+        "/explorer/search",
+        "/snapshot",
+        "/swagger",
+        "/docs",
+        "/payments/pricing",
+        "/payments/metrics",
+        "/payments/debug",
+        "/payments/direct-proofs/a",
+        "/payments/receipts/a",
+        "/payments/channels/a",
+        "/payments/settlements/a",
+        "/payments/proof/kcc20-discovery",
+        "/kcom/campaigns/a",
+        "/kcom/campaigns/a/participants/b",
+        "/fomo/rounds",
+        "/fomo/rounds/a",
+        "/kcc20/wrappers",
+        "/kcc20/wrappers/by-canonical/a",
+        "/kcc20/fee-markets/by-canonical/a",
+        "/kcc20/fee-markets/a/receipts",
+        "/kcc20/snapshot/controllers/a/claims/b",
+        "/kcc20/a/summary",
+        "/kcc20/a/holders",
+        "/kcc20/freshness",
+        "/kcc20/markets",
+        "/kcc20/discovery",
+        "/kcc20/market-snapshots",
+        "/kcc20/a/orderbook",
+        "/kcc20/a/stats",
+        "/kcc20/a/quote",
+        "/kcc20/a/orders/b",
+        "/kcc20/a/listings",
+        "/kcc20/a/bids",
+        "/kcc20/listings",
+        "/kcc20/bids",
+        "/kcc20/a/trades",
+        "/addresses/a/kcc20/orders",
+        "/addresses/a/kcc20/balances",
+        "/addresses/a/kcc20/portfolio",
+        "/addresses/a/kcc20/portfolio-assets",
+        "/addresses/a/kcc20/trades",
+        "/addresses/a/kcc20/actions",
+        "/tx/a/settlement-status",
+        "/utxos/extra",
+        "/future-unreviewed-route",
+    ];
+    for path in denied {
+        for query in ["", "?from=1000"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{path}{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{path}{query}");
+            let body = to_bytes(response.into_body(), 2048).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], "history_outside_coverage");
+        }
+    }
+    for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/utxos")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+    sqlx::query("UPDATE shadow_v2.control SET ready=false")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for path in current.into_iter().chain([
+        "/kcc20/a/activity?from=1000",
+        "/kcc20/a/candles?from=1000",
+        "/events",
+    ]) {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+    }
+}
