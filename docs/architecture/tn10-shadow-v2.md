@@ -35,6 +35,9 @@ change state while a handler reads multiple pooled connections. Recovery reads
 return 503. POST routes are disabled. Existing read handlers retain their response
 shapes, with generation and history-coverage headers. Explicit `from` requests
 before the seed boundary and unverified transaction lookups return 409.
+Transaction lookup paths require exactly 64 plain hexadecimal characters
+(uppercase or lowercase). Percent-encoded or malformed IDs return 400 before
+handler dispatch, so URL decoding cannot bypass the acceptance-evidence check.
 The initial current-state route allowlist covers active UTXO reads and template
 metadata. KCC20 activity/candles require an explicit `from` within coverage.
 Other historical or mixed aggregate routes return 409, including unbounded
