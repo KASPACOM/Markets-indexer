@@ -7,7 +7,7 @@ PostgreSQL client. Both modes clean up their own Compose resources on exit.
 
 Hosted verification has these jobs:
 
-- PostgreSQL 15 and 16: 12 coordination, 9 snapshot, 4 archive tests.
+- PostgreSQL 15 and 16: 12 coordination, 9 snapshot, 4 archive and 6 database-safety tests.
 - Targeted Rust: actual persistence/reorg, bounded intake, source admission and
   identity, restart/replay, supported HTTP parity and rejected coverage,
   API concurrency admission and deadline release.
@@ -53,3 +53,13 @@ network. Both image workflows run it before accepting or exporting an image.
 
 SQLx enables `tls-rustls-ring` explicitly; runtime-tokio alone provides no TLS
 backend. The decoder compatibility pin and migration bytes remain unchanged.
+
+The database-safety suite applies all public migrations in a new disposable database
+per test. It checks the reviewed foreign-key effect inventory, guard installation,
+unfenced deletion, cascade preimages/rollback, and total evidence-budget failure
+before and during a plan. The recovery case resumes the committed cursor under a
+new epoch after an explicit capacity increase; it does not prune evidence.
+The fixture `scripts/shadow-v2/fixtures/public-cascades.json` records all public
+foreign keys with cascading, null-setting or default-setting effects at the audit
+baseline. A changed inventory requires review, not automatic regeneration.
+These synthetic checks are not a proof of compact-retention dependency closure.

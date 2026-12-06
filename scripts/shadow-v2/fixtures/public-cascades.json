@@ -1,0 +1,188 @@
+[
+  [
+    "api_payment_channel_close_requests",
+    "api_payment_channel_close_requests_channel_id_fkey",
+    "api_payment_channels",
+    "FOREIGN KEY (channel_id) REFERENCES api_payment_channels(channel_id) ON UPDATE CASCADE ON DELETE CASCADE"
+  ],
+  [
+    "api_payment_settlement_authorizations",
+    "api_payment_settlement_authorizations_channel_id_fkey",
+    "api_payment_channels",
+    "FOREIGN KEY (channel_id) REFERENCES api_payment_channels(channel_id) ON UPDATE CASCADE ON DELETE CASCADE"
+  ],
+  [
+    "api_payment_settlements",
+    "api_payment_settlements_channel_id_fkey",
+    "api_payment_channels",
+    "FOREIGN KEY (channel_id) REFERENCES api_payment_channels(channel_id) ON UPDATE CASCADE ON DELETE CASCADE"
+  ],
+  [
+    "api_payment_usage_events",
+    "api_payment_usage_events_channel_id_fkey",
+    "api_payment_channels",
+    "FOREIGN KEY (channel_id) REFERENCES api_payment_channels(channel_id) ON UPDATE CASCADE ON DELETE SET NULL"
+  ],
+  [
+    "api_payment_vouchers",
+    "api_payment_vouchers_channel_id_fkey",
+    "api_payment_channels",
+    "FOREIGN KEY (channel_id) REFERENCES api_payment_channels(channel_id) ON UPDATE CASCADE ON DELETE CASCADE"
+  ],
+  [
+    "covenant_action_summaries",
+    "covenant_action_summaries_covenant_id_fkey",
+    "covenants",
+    "FOREIGN KEY (covenant_id) REFERENCES covenants(covenant_id) ON UPDATE CASCADE ON DELETE CASCADE"
+  ],
+  [
+    "covenant_actions",
+    "covenant_actions_block_hash_fkey",
+    "blocks",
+    "FOREIGN KEY (block_hash) REFERENCES blocks(hash) ON DELETE CASCADE"
+  ],
+  [
+    "covenant_actions",
+    "covenant_actions_covenant_id_fkey",
+    "covenants",
+    "FOREIGN KEY (covenant_id) REFERENCES covenants(covenant_id) ON DELETE CASCADE"
+  ],
+  [
+    "covenant_active_output_order",
+    "covenant_active_output_order_covenant_id_fkey",
+    "covenants",
+    "FOREIGN KEY (covenant_id) REFERENCES covenants(covenant_id) ON DELETE CASCADE"
+  ],
+  [
+    "covenant_active_output_order",
+    "covenant_active_output_order_created_block_fkey",
+    "blocks",
+    "FOREIGN KEY (created_block) REFERENCES blocks(hash) ON DELETE CASCADE"
+  ],
+  [
+    "covenant_active_output_order",
+    "covenant_active_output_order_txid_vout_fkey",
+    "covenant_utxos",
+    "FOREIGN KEY (txid, vout) REFERENCES covenant_utxos(txid, vout) ON UPDATE CASCADE ON DELETE CASCADE"
+  ],
+  [
+    "covenant_participants",
+    "covenant_participants_covenant_id_fkey",
+    "covenants",
+    "FOREIGN KEY (covenant_id) REFERENCES covenants(covenant_id) ON UPDATE CASCADE ON DELETE CASCADE"
+  ],
+  [
+    "covenant_summaries",
+    "covenant_summaries_covenant_id_fkey",
+    "covenants",
+    "FOREIGN KEY (covenant_id) REFERENCES covenants(covenant_id) ON UPDATE CASCADE ON DELETE CASCADE"
+  ],
+  [
+    "covenant_utxos",
+    "covenant_utxos_covenant_id_fkey",
+    "covenants",
+    "FOREIGN KEY (covenant_id) REFERENCES covenants(covenant_id) ON DELETE CASCADE"
+  ],
+  [
+    "covenant_utxos",
+    "covenant_utxos_created_block_fkey",
+    "blocks",
+    "FOREIGN KEY (created_block) REFERENCES blocks(hash) ON DELETE CASCADE"
+  ],
+  [
+    "covenant_utxos",
+    "covenant_utxos_spent_block_fkey",
+    "blocks",
+    "FOREIGN KEY (spent_block) REFERENCES blocks(hash) ON DELETE CASCADE"
+  ],
+  [
+    "covenants",
+    "covenants_genesis_block_fkey",
+    "blocks",
+    "FOREIGN KEY (genesis_block) REFERENCES blocks(hash) ON DELETE CASCADE"
+  ],
+  [
+    "kcc20_fee_owner_trades",
+    "kcc20_fee_owner_trades_source_action_id_fkey",
+    "covenant_actions",
+    "FOREIGN KEY (source_action_id) REFERENCES covenant_actions(id) ON DELETE CASCADE"
+  ],
+  [
+    "kcc20_owner_action_covenant_state",
+    "kcc20_owner_action_covenant_state_covenant_id_fkey",
+    "covenants",
+    "FOREIGN KEY (covenant_id) REFERENCES covenants(covenant_id) ON DELETE CASCADE"
+  ],
+  [
+    "kcc20_owner_action_history",
+    "kcc20_owner_action_history_action_id_fkey",
+    "covenant_actions",
+    "FOREIGN KEY (action_id) REFERENCES covenant_actions(id) ON DELETE CASCADE"
+  ],
+  [
+    "settled_repair_members",
+    "settled_repair_members_cursor_key_fkey",
+    "settled_repair_jobs",
+    "FOREIGN KEY (cursor_key) REFERENCES settled_repair_jobs(cursor_key) ON UPDATE CASCADE ON DELETE CASCADE"
+  ],
+  [
+    "tn10_live_event_fences",
+    "tn10_live_event_fences_intent_key_fkey",
+    "indexer_state",
+    "FOREIGN KEY (intent_key) REFERENCES indexer_state(key) ON DELETE CASCADE"
+  ],
+  [
+    "tn10_live_recovery_block_items",
+    "tn10_live_recovery_block_items_intent_key_block_hash_fkey",
+    "tn10_live_recovery_blocks",
+    "FOREIGN KEY (intent_key, block_hash) REFERENCES tn10_live_recovery_blocks(intent_key, block_hash) ON DELETE CASCADE"
+  ],
+  [
+    "tn10_live_recovery_blocks",
+    "tn10_live_recovery_blocks_intent_key_fkey",
+    "tn10_live_recovery_plans",
+    "FOREIGN KEY (intent_key) REFERENCES tn10_live_recovery_plans(intent_key) ON DELETE CASCADE"
+  ],
+  [
+    "tn10_live_recovery_frontier",
+    "tn10_live_recovery_frontier_intent_key_fkey",
+    "tn10_live_recovery_plans",
+    "FOREIGN KEY (intent_key) REFERENCES tn10_live_recovery_plans(intent_key) ON DELETE CASCADE"
+  ],
+  [
+    "tn10_live_recovery_transactions",
+    "tn10_live_recovery_transactions_intent_key_fkey",
+    "tn10_live_recovery_plans",
+    "FOREIGN KEY (intent_key) REFERENCES tn10_live_recovery_plans(intent_key) ON DELETE CASCADE"
+  ],
+  [
+    "tn10_live_recovery_tx_frontier",
+    "tn10_live_recovery_tx_frontier_intent_key_fkey",
+    "tn10_live_recovery_plans",
+    "FOREIGN KEY (intent_key) REFERENCES tn10_live_recovery_plans(intent_key) ON DELETE CASCADE"
+  ],
+  [
+    "tn10_recovery_replay_edges",
+    "tn10_recovery_replay_edges_intent_key_child_txid_fkey",
+    "tn10_live_recovery_transactions",
+    "FOREIGN KEY (intent_key, child_txid) REFERENCES tn10_live_recovery_transactions(intent_key, txid) ON DELETE CASCADE"
+  ],
+  [
+    "tn10_recovery_replay_releases",
+    "tn10_recovery_replay_releases_intent_key_fkey",
+    "tn10_live_recovery_plans",
+    "FOREIGN KEY (intent_key) REFERENCES tn10_live_recovery_plans(intent_key) ON DELETE CASCADE"
+  ],
+  [
+    "tn10_recovery_summary_pages",
+    "tn10_recovery_summary_pages_covenant_id_fkey",
+    "covenants",
+    "FOREIGN KEY (covenant_id) REFERENCES covenants(covenant_id) ON DELETE CASCADE"
+  ],
+  [
+    "tn10_recovery_summary_pages",
+    "tn10_recovery_summary_pages_intent_key_fkey",
+    "tn10_live_recovery_plans",
+    "FOREIGN KEY (intent_key) REFERENCES tn10_live_recovery_plans(intent_key) ON DELETE CASCADE"
+  ]
+]

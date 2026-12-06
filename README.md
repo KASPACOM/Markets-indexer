@@ -4,6 +4,15 @@ Independent Kaspa TN10 covenant and KCC20 V2 indexer. This repository owns the
 six Rust crates, PostgreSQL migrations, decoder assets and snapshot/archive tools.
 The extraction preserves the reviewed runtime behavior and API coverage limits.
 
+## External audit
+
+Start with the [audit handoff](docs/audit/README.md): scope, source map,
+[database structure](docs/audit/database.md), [verification](docs/audit/verification.md)
+and [known gaps](docs/audit/known-gaps.md).
+The implementation is on `develop`; `main` currently contains only the bootstrap.
+Use the pinned implementation revision in the handoff for a reproducible review.
+This package prepares the code for review; it is not an external audit report.
+
 ## Verify locally
 
 Install Docker Engine with Compose, then run:
@@ -13,8 +22,9 @@ bash scripts/verify.sh
 ```
 
 This builds a PostgreSQL 16 Python test runner, creates a uniquely named Compose
-project, runs the 25 coordination/snapshot/archive tests, and removes only that
-project's containers, network and volumes. No live database or node is used.
+project, runs the 31 coordination/snapshot/archive/database-safety tests, and
+removes only that project's containers, network and volumes. No live database
+or node is used.
 
 For the full Rust suite as well, install Rust 1.95.0, pkg-config, OpenSSL headers
 and PostgreSQL client tools, then run `bash scripts/verify.sh full`. This builds
