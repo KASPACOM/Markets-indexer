@@ -4,6 +4,15 @@ Independent Kaspa TN10 covenant and KCC20 V2 indexer. This repository owns the
 six Rust crates, PostgreSQL migrations, decoder assets and snapshot/archive tools.
 The extraction preserves the reviewed runtime behavior and API coverage limits.
 
+## External audit
+
+Start with the [audit handoff](docs/audit/README.md): scope, source map,
+[database structure](docs/audit/database.md), [verification](docs/audit/verification.md)
+and [known gaps](docs/audit/known-gaps.md).
+The implementation is on `develop`; `main` currently contains only the bootstrap.
+Use the pinned implementation revision in the handoff for a reproducible review.
+This package prepares the code for review; it is not an external audit report.
+
 ## Verify locally
 
 Install Docker Engine with Compose, then run:
