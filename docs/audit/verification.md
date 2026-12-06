@@ -19,6 +19,15 @@ The pinned commit predates these audit documents. Keep the handoff alongside the
 checkout and record both revisions. The import verifier checks 508 imported files,
 reviewed overrides, embedded assets and the decoder compatibility pin.
 
+## Follow-up regression revision
+
+The original implementation baseline remains unchanged. This branch adds
+[test_database_safety.py](../../scripts/shadow-v2/test_database_safety.py) and a
+[reviewed FK effect inventory](../../scripts/shadow-v2/fixtures/public-cascades.json).
+Check out the follow-up PR's exact SHA to run these six new tests through the
+commands below; checking out the original baseline runs its original 25 database
+tests. Record the test revision separately from the implementation revision.
+
 ## PostgreSQL checks
 
 Prerequisites: Docker Engine with Compose and permission to run containers.
@@ -29,7 +38,8 @@ bash scripts/verify.sh
 
 The [runner](../../scripts/verify.sh) creates a uniquely named Compose project,
 uses PostgreSQL 16, runs import-boundary tests plus 12 coordination, 9 snapshot
-and 4 archive tests, and removes its own containers/network/volume on exit.
+and 4 archive tests, plus 6 database-safety tests added after the implementation
+baseline, and removes its own containers/network/volume on exit.
 PostgreSQL uses a random loopback port. Fixtures and expected failures are part
 of the tests; only a successful process exit is a pass.
 
