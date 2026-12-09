@@ -55,7 +55,8 @@ def retire(connection, days=7, limit=128, apply=False):
         eligible=[]
         for plan, ordinal, score in rows:
             body=connection.execute('SELECT evidence FROM shadow_v2.steps WHERE plan_id=%s AND ordinal=%s',(plan,ordinal)).fetchone()[0]
-            if unrelated(body): eligible.append((plan,ordinal,score))
+            pinned = connection.execute("SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events a JOIN shadow_v2.steps repair ON repair.kind='funding_repair' AND repair.evidence @> jsonb_build_object('parents',jsonb_build_array(jsonb_build_object('transaction_id',encode(a.txid,'hex')))) WHERE a.plan_id=%s AND a.cursor=%s AND a.kind='accepted')", (plan,ordinal)).fetchone()[0]
+            if unrelated(body) and not pinned: eligible.append((plan,ordinal,score))
         if not apply:
             return {'status':'dry_run','eligible':len(eligible),'inspected':len(rows),'retired':0}
         next_scan = rows[-1][:2] if rows else (0,-1)
