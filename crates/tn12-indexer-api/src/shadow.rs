@@ -145,6 +145,11 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     if path == "/metrics" {
         let metrics=format!("shadow_ready {}\nshadow_generation {}\nshadow_epoch {}\nshadow_revision {}\nshadow_retained_evidence_bytes {}\n",u8::from(ready),generation,row.get::<i64,_>("epoch"),row.get::<i64,_>("revision"),row.get::<i64,_>("retained_bytes"));
         let metrics = format!("{metrics}shadow_source_age_seconds {}\nshadow_checkpoint_blue_score {}\nshadow_max_retained_evidence_bytes {}\n", source_age.unwrap_or(-1.0), row.get::<Option<i64>,_>("checkpoint_score").unwrap_or(0), row.get::<i64,_>("max_retained_bytes"));
+        let identity: Result<(i64,i64),_> = sqlx::query_as("SELECT count(*),COALESCE(max((extract(epoch FROM clock_timestamp())*1000)::bigint-first_seen_at_ms)/1000,0)::bigint FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%'").fetch_one(&mut *tx).await;
+        let metrics=match identity {
+            Ok((pending,age))=>format!("{metrics}shadow_identity_pending {pending}\nshadow_identity_oldest_age_seconds {age}\n"),
+            Err(_)=>return unavailable(),
+        };
         return ([("content-type", "text/plain; version=0.0.4")], metrics).into_response();
     }
     if matches!(
@@ -252,6 +257,27 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
             )
                 .into_response();
         }
+    }
+    match identity_read_complete(&mut tx, &parts, start).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let mut response=(StatusCode::SERVICE_UNAVAILABLE,Json(json!({"error":"identity_dependency_pending","coverage":"incomplete","reason":"This query overlaps unresolved transaction identity; ingestion continues."}))).into_response();
+            response
+                .headers_mut()
+                .insert("cache-control", HeaderValue::from_static("no-store"));
+            response.headers_mut().insert(
+                "x-indexer-decoding-status",
+                HeaderValue::from_static("pending"),
+            );
+            response
+                .headers_mut()
+                .insert("x-indexer-coverage", HeaderValue::from_static("incomplete"));
+            response
+                .headers_mut()
+                .insert("access-control-allow-origin", HeaderValue::from_static("*"));
+            return response;
+        }
+        Err(_) => return unavailable(),
     }
     let mut response = next.run(request).await;
     // Axum JSON handlers materialize their response before returning. Holding
@@ -400,6 +426,7 @@ pub async fn adapt_freshness(pool: &PgPool, value: &mut serde_json::Value) -> an
         && row.get::<Option<i64>, _>("active_plan").is_none()
         && source_age.is_some_and(|age| (-5.0..=60.0).contains(&age));
     let projections = &value["projections"];
+    let identity_pending:i64=sqlx::query_scalar("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%'").fetch_one(pool).await?;
     let pending = [
         "market",
         "tokenPage",
@@ -409,6 +436,8 @@ pub async fn adapt_freshness(pool: &PgPool, value: &mut serde_json::Value) -> an
     ]
     .iter()
     .any(|name| projections[*name]["pending"] != false);
+    let pending = pending || identity_pending > 0;
+    value["identityPending"] = json!(identity_pending);
     value["ok"] = json!(ready && !pending);
     value["stale"] = json!(!ready || pending);
     value["suggestedPollMs"] = json!(if ready && !pending { 5000 } else { 15000 });
@@ -422,4 +451,86 @@ pub async fn adapt_freshness(pool: &PgPool, value: &mut serde_json::Value) -> an
     value["scanner"]["cursorBlueScore"] = json!(row.get::<Option<i64>, _>("checkpoint_score"));
     // REST fields remain absent/false: V2 never observed a REST repair cursor.
     Ok(())
+}
+
+/// Raw-only obligations publish intake progress, never a false semantic snapshot.
+/// Unknown families can only be excluded by a later, authenticated native genesis.
+async fn identity_read_complete(
+    conn: &mut sqlx::PgConnection,
+    parts: &[&str],
+    start_score: i64,
+) -> anyhow::Result<bool> {
+    let last: Option<i64> = sqlx::query_scalar("SELECT max(blue_score) FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%'")
+        .fetch_one(&mut *conn).await?;
+    let Some(last) = last else {
+        return Ok(true);
+    };
+    // These routes report evidence/diagnostics or static schema, not current balances.
+    if matches!(
+        parts,
+        ["tx", _]
+            | ["kcc20", "freshness"]
+            | ["tx", _, "sync"]
+            | ["covenant-templates"]
+            | ["docs" | "swagger"]
+            | ["swagger-ui", ..]
+            | ["api-docs", "openapi.json"]
+    ) {
+        return Ok(true);
+    }
+    let id = match parts {
+        ["covenants", id] | ["covenants", id, "utxos" | "actions"] => *id,
+        ["covenants", "by-id", id] | ["covenants", "by-id", id, "utxos" | "actions"] => *id,
+        ["kcc20", id, "utxos" | "activity" | "candles" | "orderbook"] => *id,
+        _ => return Ok(false), // owner/global/indirect wrapper queries have broader scope
+    };
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    let family = hex::decode(id)?;
+    let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM indexer_deferred_decodes WHERE status='pending' AND covenant_ids @> ARRAY[$1]::bytea[])")
+        .bind(&family).fetch_one(&mut *conn).await?;
+    if pending {
+        return Ok(false);
+    }
+    let genesis:Option<(Vec<u8>,i32,i64)>=sqlx::query_as("SELECT c.genesis_txid,c.genesis_vout,b.blue_score FROM covenants c JOIN blocks b ON b.hash=c.genesis_block WHERE c.covenant_id=$1 AND b.is_chain_block")
+        .bind(&family).fetch_optional(&mut *conn).await?;
+    let Some((txid, vout, score)) = genesis else {
+        return Ok(false);
+    };
+    if score <= last || score <= start_score {
+        return Ok(false);
+    }
+    let raw:Option<serde_json::Value>=sqlx::query_scalar("SELECT s.evidence FROM shadow_v2.acceptance_events a JOIN shadow_v2.steps s ON s.plan_id=a.plan_id AND s.ordinal=a.cursor WHERE a.txid=$1 AND a.kind='accepted' AND s.kind='apply' ORDER BY a.plan_id DESC,a.cursor DESC LIMIT 1")
+        .bind(&txid).fetch_optional(&mut *conn).await?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let body: tn12_indexer_core::RestTransaction = serde_json::from_value(raw)?;
+    if body.version == 0 || body.accepting_block_blue_score != Some(score as u64) {
+        return Ok(false);
+    }
+    let Some(output) = body.outputs.iter().find(|o| o.index == vout as u64) else {
+        return Ok(false);
+    };
+    let indexes: Vec<u64> = body
+        .outputs
+        .iter()
+        .filter(|o| {
+            o.canonical_covenant_id()
+                .is_some_and(|x| x.eq_ignore_ascii_case(id))
+        })
+        .map(|o| o.index)
+        .collect();
+    let indexes = if indexes.is_empty() {
+        vec![output.index]
+    } else {
+        indexes
+    };
+    let derived = tn12_indexer_core::compute_genesis_covenant_id_for_outputs_at_input(
+        &body,
+        output.covenant_authorizing_input().unwrap_or(0) as usize,
+        &indexes,
+    );
+    Ok(derived.is_some_and(|x| x.eq_ignore_ascii_case(id)))
 }
