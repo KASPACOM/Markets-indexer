@@ -128,10 +128,14 @@ pub fn decode_outputs(outputs: &[CurrentOutput]) -> Result<Vec<DecodedCurrentOut
                     "extension supplied for a non-native contract"
                 );
             }
-            // This ID comes from the independently checked native UTXO binding.
-            if template.contains("Fee") && template != "KCC20FeeTicket" {
-                state["authenticatedMarketId"] = Value::String(output.covenant_id.clone());
-                constructor["authenticatedMarketId"] = Value::String(output.covenant_id.clone());
+            // Fee spends compare this state with the exact authenticated reveal.
+            // Native covenant binding is retained in the import evidence, never
+            // injected into templates that do not commit such a field.
+            if template == "KCC20WrapperFeeV2" {
+                anyhow::ensure!(
+                    state["authenticatedMarketId"] == output.covenant_id,
+                    "current wrapper market binding mismatch"
+                );
             }
             Ok(DecodedCurrentOutput {
                 template,
