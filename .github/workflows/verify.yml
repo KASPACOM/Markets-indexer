@@ -52,6 +52,7 @@ jobs:
     - run: python scripts/shadow-v2/test_archive.py
     - run: python scripts/hetzner/test_retention.py
     - run: python3 -m unittest discover -s scripts/tests -p test_hetzner_storage.py -v
+    - run: python3 -m unittest discover -s scripts/hetzner -p test_health_probe.py -v
     - run: git rev-parse HEAD
     - name: Record tested revision
       if: always()

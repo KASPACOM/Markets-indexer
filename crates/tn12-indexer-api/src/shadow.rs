@@ -68,19 +68,43 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     if request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
-    let mut tx = match state.pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return unavailable(),
+    // Normal catch-up batches also use a fenced plan. Give a short plan time
+    // to publish, releasing the SHARE lock between attempts so the writer can
+    // finish. The admission semaphore and outer deadline still bound resources.
+    let publish_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let (mut tx, row) = loop {
+        let mut tx = match state.pool.begin().await {
+            Ok(tx) => tx,
+            Err(_) => return unavailable(),
+        };
+        if sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *tx)
+            .await
+            .is_err()
+        {
+            return unavailable();
+        }
+        let row=match sqlx::query("SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control FOR SHARE")
+            .fetch_one(&mut *tx).await {Ok(row)=>row,Err(_)=>return unavailable()};
+        let manifest = row.get::<Option<serde_json::Value>, _>("seed_manifest");
+        let wait_for_publication = manifest.as_ref().is_some_and(|m| {
+            m["format"] == "tn10-fresh-dev/1"
+                && m["data_scope"] == "fresh-dev-observed"
+                && m["preexisting_state_complete"] == false
+        }) && row.get::<Option<i64>, _>("active_plan").is_some()
+            && row
+                .get::<Option<f64>, _>("source_age_seconds")
+                .is_some_and(|age| (-5.0..=60.0).contains(&age))
+            && !matches!(request.uri().path(), "/metrics" | "/livez")
+            && tokio::time::Instant::now() < publish_deadline;
+        if !wait_for_publication {
+            break (tx, row);
+        }
+        if tx.rollback().await.is_err() {
+            return unavailable();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    if sqlx::query("SET LOCAL lock_timeout='2s'")
-        .execute(&mut *tx)
-        .await
-        .is_err()
-    {
-        return unavailable();
-    }
-    let row=match sqlx::query("SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control FOR SHARE")
-        .fetch_one(&mut *tx).await {Ok(row)=>row,Err(_)=>return unavailable()};
     let source_age = row.get::<Option<f64>, _>("source_age_seconds");
     let source_fresh = source_age.is_some_and(|age| (-5.0..=60.0).contains(&age));
     let ready = row.get::<bool, _>("ready")

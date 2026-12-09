@@ -2,6 +2,8 @@
 """Stop the DEV writer/API on disk pressure; never delete chain evidence."""
 import argparse
 import json
+import os
+import time
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,6 +26,7 @@ def main():
     p.add_argument('--minimum-free-gib', type=int, default=250)
     p.add_argument('--maximum-used-percent', type=int, default=80)
     p.add_argument('--enforce', action='store_true')
+    p.add_argument('--metrics-file', help='Atomic Prometheus textfile output')
     args = p.parse_args()
     try:
         path = Path(args.path)
@@ -35,6 +38,16 @@ def main():
     except (OSError, ValueError) as error:
         safe = False
         result = {'safe': False, 'reason': str(error)}
+    if args.metrics_file:
+        metrics = Path(args.metrics_file)
+        temporary = metrics.with_name(metrics.name + f'.{os.getpid()}.tmp')
+        lines = [f'markets_storage_safe {int(safe)}', f'markets_storage_checked_at_seconds {int(time.time())}']
+        for field in ('free_bytes', 'total_bytes'):
+            if field in result:
+                lines.append(f'markets_storage_{field} {result[field]}')
+        temporary.write_text('\n'.join(lines) + '\n')
+        temporary.chmod(0o644)
+        temporary.replace(metrics)
     print(json.dumps(result), flush=True)
     if not safe and args.enforce:
         # Fixed service names, no shell or caller-supplied command. Stopped units
