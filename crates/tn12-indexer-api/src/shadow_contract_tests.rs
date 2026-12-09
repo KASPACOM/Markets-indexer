@@ -112,6 +112,250 @@ async fn shadow_current_read_contracts_match_and_recovery_rejects_reads(pool: Pg
 }
 
 #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn dev_incomplete_reads_preserve_available_data_and_recovery_fences(pool: PgPool) {
+    use tn12_indexer_core::{RestTxInput, RestTxOutput};
+    let pending = RestTransaction {
+        transaction_id: hex::encode([3u8; 32]),
+        version: 1,
+        is_accepted: true,
+        accepting_block_hash: Some(hex::encode([3u8; 32])),
+        accepting_block_blue_score: Some(15),
+        accepting_block_time: Some(1500),
+        inputs: vec![RestTxInput {
+            previous_outpoint_hash: hex::encode([4u8; 32]),
+            previous_outpoint_index: "0".into(),
+            previous_outpoint_script: Some(format!("aa20{}87", "71".repeat(32))),
+            ..Default::default()
+        }],
+        outputs: vec![RestTxOutput {
+            index: 0,
+            amount: 1,
+            script_public_key: format!("aa20{}87", "72".repeat(32)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut observed = pending.clone();
+    observed.transaction_id = hex::encode([5u8; 32]);
+    observed.accepting_block_hash = Some(hex::encode([5u8; 32]));
+    observed.inputs.clear();
+    PgPersister::new(pool.clone())
+        .persist_tx(&observed)
+        .await
+        .unwrap();
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_hash=$1,history_start_hash=$1,history_start_score=100,history_start_ms=10000,source_validated=true,source_checked_at=clock_timestamp(),seed_manifest=$2")
+        .bind(vec![0u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('partial-api-test')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let plan: i64 = sqlx::query_scalar(
+        "SELECT shadow_v2.begin_plan($1,$2,$3,200,ARRAY['ingestor','projection'],$4)",
+    )
+    .bind(epoch)
+    .bind(vec![0u8; 32])
+    .bind(vec![3u8; 32])
+    .bind(json!([{"kind":"apply","evidence":pending}]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    PgPersister::new(pool.clone())
+        .apply_shadow_step(epoch, plan, 0)
+        .await
+        .unwrap();
+    for consumer in ["ingestor", "projection"] {
+        sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
+            .bind(epoch)
+            .bind(plan)
+            .bind(consumer)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SELECT shadow_v2.publish($1,$2,(SELECT revision FROM shadow_v2.control))")
+        .bind(epoch)
+        .bind(plan)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT shadow_v2.release($1,$2)")
+        .bind(epoch)
+        .bind(plan)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let base = Router::new()
+        .route("/covenants", get(list_covenants))
+        .route("/utxos", get(list_active_utxos))
+        .route("/kcc20/discovery", get(kcc20_discovery))
+        .route("/readyz", get(|| async { "inner" }))
+        .route("/metrics", get(|| async { "inner" }))
+        .route("/tx/{id}", get(|| async { "must not bypass acceptance" }))
+        .route(
+            "/payments/proof/kcc20-discovery",
+            get(|| async { "must not enable payments" }),
+        )
+        .with_state(test_state(
+            Some(pool.clone()),
+            api_payments::ApiPaymentPolicyCatalog::new(false, "testnet-10", 0),
+        ));
+    let strict = base.clone().layer(middleware::from_fn_with_state(
+        shadow::ShadowApi::new(pool.clone()).unwrap(),
+        shadow::fence,
+    ));
+    let flagged = base.clone().layer(middleware::from_fn_with_state(
+        shadow::ShadowApi::new(pool.clone())
+            .unwrap()
+            .with_incomplete_reads("testnet-10", true)
+            .unwrap(),
+        shadow::fence,
+    ));
+    for path in [
+        "/covenants?from=1&limit=1&offset=0&sort=created_desc",
+        "/utxos?limit=1",
+        "/kcc20/discovery?limit=5&sort=created_desc",
+    ] {
+        let strict_response = strict
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            strict_response.status(),
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::CONFLICT
+        ));
+        let expected = base
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let response = flagged
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(response.headers()["x-indexer-coverage"], "incomplete");
+        assert_eq!(response.headers()["x-indexer-read-mode"], "dev-incomplete");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let mut actual: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let mut expected: serde_json::Value =
+            serde_json::from_slice(&to_bytes(expected.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        for value in [&mut actual, &mut expected] {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("queryDurationMs");
+            }
+        }
+        assert_eq!(
+            actual, expected,
+            "flag must not filter old rows or change sorting/pagination"
+        );
+    }
+    for (path, method, status) in [
+        ("/covenants".into(), "POST", StatusCode::METHOD_NOT_ALLOWED),
+        (
+            "/payments/proof/kcc20-discovery".into(),
+            "GET",
+            StatusCode::CONFLICT,
+        ),
+        (
+            format!("/tx/%61{}", "a".repeat(62)),
+            "GET",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!("/tx/{}", "ff".repeat(32)),
+            "GET",
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let response = flagged
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
+    let response = flagged
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics = String::from_utf8(
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics.contains("shadow_allow_incomplete_reads 1"));
+    assert!(metrics.contains("shadow_identity_pending 1"));
+    assert!(shadow::ShadowApi::new(pool.clone())
+        .unwrap()
+        .with_incomplete_reads("mainnet", true)
+        .is_err());
+    sqlx::query(
+        "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '2 minutes'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = flagged
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/utxos")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('partial-api-recovery')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,201,ARRAY['ingestor','projection'],'[]') FROM shadow_v2.control")
+        .bind(epoch).bind(vec![6u8;32]).execute(&pool).await.unwrap();
+    let response = flagged
+        .oneshot(
+            Request::builder()
+                .uri("/utxos")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "flag must not expose a recovery generation"
+    );
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
 async fn shadow_current_read_contracts_bound_admission_and_release_timed_out_fences(pool: PgPool) {
     sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
         .execute(&pool)
