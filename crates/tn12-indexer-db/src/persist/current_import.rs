@@ -87,8 +87,16 @@ pub fn decode_outputs(outputs: &[CurrentOutput]) -> Result<Vec<DecodedCurrentOut
                 .context("unknown current contract template")?;
             let template = decoder.name().to_owned();
             anyhow::ensure!(
-                template.starts_with("KCC20"),
-                "current import supports KCC20 only"
+                matches!(
+                    template.as_str(),
+                    "KCC20"
+                        | "KCC20FeeTicket"
+                        | "KCC20FeeEscrowV1"
+                        | "KCC20OrderbookFeeHolderV1"
+                        | "KCC20OrderbookFeeRootV1"
+                        | "KCC20WrapperFeeV2"
+                ),
+                "current import does not support this contract template"
             );
             let mut constructor = decoder.decode_constructor(&reveal)?;
             let mut state = if template == "KCC20" {
