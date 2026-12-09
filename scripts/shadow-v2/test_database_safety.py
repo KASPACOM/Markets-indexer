@@ -1,5 +1,9 @@
 """Audit regressions on the complete migrated schema; disposable databases only."""
+import argparse
 import json
+import tempfile
+from unittest.mock import patch
+import snapshot as snapshot_tools
 import os
 from pathlib import Path
 import subprocess
@@ -83,6 +87,31 @@ class DatabaseSafety(unittest.TestCase):
                   AND c.max_retained_bytes=%s AND %s > c.max_retained_bytes
                 RETURNING c.max_retained_bytes""",
                 (approved, instance or self.instance, expected, approved)).fetchall()
+
+    def test_full_schema_backup_restore_preserves_active_evidence(self):
+        decoder="audit'quoted$restore_check$decoder"
+        self.c.execute("UPDATE shadow_v2.control SET seed_manifest=%s",(Jsonb({
+            'decoder_revision':decoder,'source_identity':{'decoder_revision':decoder}}),))
+        restored='markets_restore_'+uuid.uuid4().hex
+        self.admin.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(restored)))
+        try:
+            with tempfile.TemporaryDirectory(prefix='markets-full-restore-') as directory:
+                backup=Path(directory)/'backup'
+                with patch.dict(os.environ,{
+                    'AUDIT_BACKUP_SOURCE':make_conninfo(DSN,dbname=self.name),
+                    'AUDIT_BACKUP_TARGET':make_conninfo(DSN,dbname=restored)}):
+                    snapshot_tools.backup(argparse.Namespace(source_env='AUDIT_BACKUP_SOURCE',
+                        output=str(backup),decoder_revision=decoder))
+                    snapshot_tools.restore(argparse.Namespace(target_env='AUDIT_BACKUP_TARGET',
+                        input=str(backup),decoder_revision=decoder))
+                with psycopg.connect(DSN,dbname=restored) as c:
+                    self.assertEqual(c.execute('SELECT to_jsonb(u) FROM covenant_utxos u').fetchall(),
+                                     self.c.execute('SELECT to_jsonb(u) FROM covenant_utxos u').fetchall())
+                    self.assertEqual(c.execute('SELECT ready,checkpoint_hash FROM shadow_v2.control').fetchone(),(True,H0))
+                    with self.assertRaises(psycopg.errors.ObjectNotInPrerequisiteState):
+                        c.execute("DELETE FROM covenant_utxos")
+        finally:
+            self.admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(restored)))
 
     def test_cascade_inventory_requires_explicit_review(self):
         expected = json.loads((Path(__file__).parent / 'fixtures/public-cascades.json').read_text())

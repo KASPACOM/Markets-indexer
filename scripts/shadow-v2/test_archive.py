@@ -65,6 +65,11 @@ class Archives(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'snapshot instance mismatch'):archive.replay(self.args)
             run.assert_not_called()
 
+    def test_export_rejects_decoder_relabel(self):
+        with self.assertRaisesRegex(ValueError,'decoder'):
+            archive.export(argparse.Namespace(source_env='SHADOW_DATABASE_URL',after_plan=0,limit=100,
+                output=str(self.directory.parent/'wrong-decoder'),decoder_revision='wrong'))
+
     def test_exact_completed_receipt_skips_replay(self):
         m=self.manifest();data=(self.directory/m['plans'][0]['file']).read_bytes()
         with psycopg.connect(os.environ['SHADOW_DATABASE_URL']) as c:

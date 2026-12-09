@@ -177,6 +177,33 @@ class Coordination(unittest.TestCase):
         self.assertEqual(self.scalar('SELECT count(*) FROM fixture'),0)
         self.assertFalse(self.scalar('SELECT ready FROM shadow_v2.readiness()'))
 
+    def test_inflight_writer_blocks_takeover_and_refreshes_lease(self):
+        e=self.acquire();p=self.begin(e,steps=[{'kind':'anchor','evidence':{'hash':H1.hex()}}])
+        self.c.execute("UPDATE shadow_v2.control SET heartbeat_at=clock_timestamp()-interval '1 hour'")
+        with self.c.transaction():
+            self.c.execute('SELECT shadow_v2.fence(%s,%s)',(e,p))
+            self.c.execute("INSERT INTO fixture VALUES(1,'in flight')")
+            with self.connect() as competitor:
+                competitor.execute("SET lock_timeout='100ms'")
+                with self.assertRaises(psycopg.errors.LockNotAvailable):
+                    competitor.execute("SELECT shadow_v2.acquire('B')")
+            self.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(e,p))
+        self.expect('ownership held',"SELECT shadow_v2.acquire('B')")
+        self.assertEqual(self.scalar('SELECT epoch FROM shadow_v2.control'),e)
+        self.assertEqual(self.scalar('SELECT cursor FROM shadow_v2.plans WHERE id=%s',(p,)),1)
+
+    def test_takeover_requires_consumers_to_reverify_at_new_epoch(self):
+        e=self.acquire();p=self.begin(e)
+        for consumer in ('ingestor','projection'):
+            self.c.execute('SELECT shadow_v2.consumer_done(%s,%s,%s)',(e,p,consumer))
+        self.c.execute("UPDATE shadow_v2.control SET heartbeat_at=clock_timestamp()-interval '1 hour'")
+        next_epoch=self.acquire('B')
+        self.expect('consumer watermark','SELECT shadow_v2.publish(%s,%s,0)',(next_epoch,p))
+        self.assertFalse(self.scalar('SELECT ready FROM shadow_v2.readiness()'))
+        self.done(next_epoch,p)
+        self.c.execute('SELECT shadow_v2.release(%s,%s)',(next_epoch,p))
+        self.assertTrue(self.scalar('SELECT ready FROM shadow_v2.readiness()'))
+
     def test_two_connection_snapshot_and_read_lock(self):
         e=self.acquire()
         with self.connect() as api:
