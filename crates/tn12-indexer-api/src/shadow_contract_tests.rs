@@ -475,3 +475,83 @@ async fn shadow_current_read_contracts_route_families_fail_closed(pool: PgPool) 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
     }
 }
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn fresh_dev_read_scope_preserves_filters_and_recovery_fences(pool: PgPool) {
+    let state = test_state(
+        Some(pool.clone()),
+        api_payments::ApiPaymentPolicyCatalog::new(false, "testnet-10", 0),
+    );
+    let app = Router::new()
+        .route("/covenants", get(list_covenants))
+        .with_state(state);
+    let paths = [
+        "/covenants?limit=1&offset=0&sort=created_desc&classification=covenant",
+        "/covenants?limit=2&offset=1&sort=created_asc&active=true&q=dev",
+    ];
+    let mut expected = Vec::new();
+    for path in paths {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        expected.push(to_bytes(response.into_body(), 1024 * 1024).await.unwrap());
+    }
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,checkpoint_hash=$1,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
+        .bind(vec![1u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
+    let app = app.layer(middleware::from_fn_with_state(
+        shadow::ShadowApi::new(pool.clone()).unwrap(),
+        shadow::fence,
+    ));
+    for (path, body) in paths.into_iter().zip(expected) {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-history-source"], "fresh-dev-observed");
+        assert_eq!(response.headers()["x-history-start-ms"], "1000");
+        assert_eq!(
+            to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+            body
+        );
+    }
+    for (method, path, status) in [
+        ("GET", "/covenants?from=999", StatusCode::CONFLICT),
+        ("POST", "/covenants", StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
+    sqlx::query("UPDATE shadow_v2.control SET ready=false")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/covenants")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
