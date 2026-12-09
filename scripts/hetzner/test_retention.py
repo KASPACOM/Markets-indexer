@@ -106,6 +106,21 @@ class Database(unittest.TestCase):
             self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.steps').fetchone()[0],1)
         finally: other.close()
 
+    def test_funding_repair_pins_its_original_source_step(self):
+        parent = self.add()
+        tid = bytes([170])*32
+        self.c.execute("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) VALUES(%s,0,'accepted',%s,%s)",(parent,tid,bytes(32)))
+        plan = self.c.execute("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,cursor,step_count,evidence_bytes,status) VALUES(%s,%s,20,ARRAY['ingestor','projection'],1,1,1000,'completed') RETURNING id",(bytes(32),bytes(32))).fetchone()[0]
+        self.c.execute("INSERT INTO shadow_v2.steps VALUES(%s,0,'funding_repair',%s)",(plan,Jsonb({'parents':[dict(BODY,transaction_id=tid.hex())]})))
+        self.assertEqual(retire(self.c,apply=True)['retired'],0)
+        self.c.execute('UPDATE shadow_v2.retention_floor SET plan_id=100,blue_score=100')
+        with self.c.transaction():
+            self.c.execute("SET LOCAL shadow_v2.retire_unrelated='on'")
+            with self.assertRaisesRegex(psycopg.Error,'append only'):
+                with self.c.transaction():
+                    self.c.execute('DELETE FROM shadow_v2.steps WHERE plan_id=%s',(parent,))
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.steps WHERE plan_id=%s',(parent,)).fetchone()[0],1)
+
     def test_too_short_window_rejected(self):
         with self.assertRaises(ValueError): retire(self.c,days=1,apply=True)
 

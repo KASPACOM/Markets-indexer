@@ -7,6 +7,7 @@
 mod shadow;
 pub mod current_import;
 mod shadow_identity;
+mod shadow_funding;
 pub mod genesis;
 pub mod identity;
 

@@ -140,3 +140,28 @@ pub async fn initialize_fresh_dev(
     pool.close().await;
     Ok(())
 }
+
+/// Repaired state is internally consistent at the original checkpoint, but
+/// needs a normal live VSPC admission before API reads may use it. Centralize
+/// this for direct repair, crash resume and archive replay.
+pub async fn release_repaired_plan(pool: &PgPool, epoch: i64, plan: i64) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let repaired: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM shadow_v2.steps WHERE plan_id=$1 AND kind='funding_repair')",
+    )
+    .bind(plan)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("SELECT shadow_v2.release($1,$2)")
+        .bind(epoch)
+        .bind(plan)
+        .execute(&mut *tx)
+        .await?;
+    if repaired {
+        sqlx::query("UPDATE shadow_v2.control SET ready=false,source_checked_at=NULL")
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}

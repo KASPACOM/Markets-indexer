@@ -56,7 +56,7 @@ ALTER TABLE shadow_v2.control ADD FOREIGN KEY (completed_plan) REFERENCES shadow
 CREATE TABLE shadow_v2.steps (
     plan_id bigint NOT NULL REFERENCES shadow_v2.plans,
     ordinal bigint NOT NULL CHECK (ordinal >= 0),
-    kind text NOT NULL CHECK (kind IN ('apply','remove','anchor','current')),
+    kind text NOT NULL CHECK (kind IN ('apply','remove','anchor','funding_repair','current')),
     evidence jsonb NOT NULL CHECK (octet_length(evidence::text) <= 8388608),
     PRIMARY KEY (plan_id, ordinal)
 );
@@ -317,3 +317,7 @@ BEGIN
 END $$;
 CREATE TRIGGER immutable_plan BEFORE UPDATE ON shadow_v2.plans
     FOR EACH ROW EXECUTE FUNCTION shadow_v2.plan_identity();
+
+CREATE INDEX shadow_acceptance_txid ON shadow_v2.acceptance_events(txid,plan_id DESC,cursor DESC) WHERE kind='accepted';
+
+CREATE INDEX IF NOT EXISTS shadow_funding_proofs ON shadow_v2.steps USING gin(evidence jsonb_path_ops) WHERE kind='funding_repair';

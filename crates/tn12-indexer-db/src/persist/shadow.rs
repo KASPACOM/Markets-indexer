@@ -96,6 +96,9 @@ impl PgPersister {
                     .bind(plan).bind(cursor).bind(hex::decode(&body.transaction_id)?)
                     .bind(hex::decode(body.accepting_block_hash.as_deref().unwrap())?).execute(&mut *conn).await?;
             }
+            "funding_repair" => {
+                self.apply_shadow_funding_repair(&mut conn, &evidence).await?;
+            }
             "remove" => {
                 let hash = hex::decode(evidence["hash"].as_str().context("removal lacks hash")?)?;
                 let seed: Vec<u8> =
