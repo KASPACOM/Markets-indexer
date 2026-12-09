@@ -10,23 +10,38 @@ use workflow_serializer::prelude::Serializable;
 
 const DECODE_BUDGET: usize = 32 * 1024 * 1024;
 const MAX_FRAME: usize = crate::durable_inbox::NOTIFICATION_FRAME_BYTES;
+pub(crate) const MAX_CURRENT_UTXOS: usize = 4096;
 
 /// Preflight request responses before workflow-serializer can allocate vectors.
-/// Only the three read operations used by the shadow follower are admitted.
+/// Only read operations used by the shadow follower and current import are admitted.
 pub(crate) fn validate_shadow_response(op: RpcApiOps, bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() <= MAX_FRAME, "RPC response exceeds frame limit");
     let mut budget = DECODE_BUDGET;
-    let mut w = Wire { bytes, budget: &mut budget };
+    let mut w = Wire {
+        bytes,
+        budget: &mut budget,
+    };
     ensure!(w.u8()? == 1, "node returned RPC error"); // Borsh Result::Ok
     w.payload(|w| match op {
         RpcApiOps::GetVirtualChainFromBlock => virtual_chain(w),
-        RpcApiOps::GetBlock => { w.version16(1)?; w.payload(block) }
+        RpcApiOps::GetBlock => {
+            w.version16(1)?;
+            w.payload(block)
+        }
+        RpcApiOps::GetUtxosByAddresses => {
+            w.version16(1)?;
+            w.items_bounded(MAX_CURRENT_UTXOS, utxo_by_address)
+        }
         RpcApiOps::GetServerInfo => {
             w.version16(1)?;
             w.skip(4)?;
             w.blob()?; // server version
             ensure!(w.u8()? <= 3, "invalid network type");
-            match w.u8()? { 0 => {}, 1 => w.skip(4)?, _ => anyhow::bail!("invalid network suffix") }
+            match w.u8()? {
+                0 => {}
+                1 => w.skip(4)?,
+                _ => anyhow::bail!("invalid network suffix"),
+            }
             ensure!(w.u8()? <= 1 && w.u8()? <= 1, "invalid server flags");
             w.skip(8)
         }
@@ -163,8 +178,12 @@ impl Wire<'_, '_> {
         })
     }
     fn items(&mut self, f: fn(&mut Wire<'_, '_>) -> Result<()>) -> Result<()> {
+        self.items_bounded(usize::MAX, f)
+    }
+    fn items_bounded(&mut self, max: usize, f: fn(&mut Wire<'_, '_>) -> Result<()>) -> Result<()> {
         self.payload(|wire| {
             let count = wire.length()?;
+            ensure!(count <= max, "RPC item count exceeds limit");
             ensure!(count <= wire.bytes.len() / 4, "impossible item count");
             // Every current RPC transaction/input/output object is below 1 KiB.
             wire.charge(count.checked_mul(1024).context("item budget overflow")?)?;
@@ -174,6 +193,46 @@ impl Wire<'_, '_> {
             Ok(())
         })
     }
+}
+// Address and UTXO covenant options use plain Borsh (store!), not the
+// length-delimited workflow Option serializer (serialize!). Keep these distinct.
+fn utxo_by_address(w: &mut Wire<'_, '_>) -> Result<()> {
+    w.version8(1)?;
+    match w.u8()? {
+        0 => {}
+        1 => {
+            ensure!(w.u8()? <= 3, "invalid address prefix");
+            let expected = match w.u8()? {
+                0 | 8 => 32,
+                1 => 33,
+                _ => anyhow::bail!("unsupported address version"),
+            };
+            let len = w.length()?;
+            ensure!(len == expected, "invalid address payload length");
+            w.charge(4 * len)?;
+            w.skip(len)?;
+        }
+        _ => anyhow::bail!("invalid address option"),
+    }
+    w.payload(|w| {
+        w.version8(1)?;
+        w.skip(32 + 4)
+    })?;
+    w.payload(|w| {
+        let version = w.version8(2)?;
+        w.skip(8 + 2)?; // amount + script version
+        w.blob()?;
+        w.skip(8)?; // DAA score
+        ensure!(w.u8()? <= 1, "invalid coinbase flag");
+        if version == 2 {
+            match w.u8()? {
+                0 => {}
+                1 => w.skip(32)?,
+                _ => anyhow::bail!("invalid covenant option"),
+            }
+        }
+        Ok(())
+    })
 }
 fn virtual_chain(w: &mut Wire<'_, '_>) -> Result<()> {
     w.version16(1)?;
@@ -329,13 +388,78 @@ mod tests {
         assert!(w.hashes().is_err());
     }
     #[test]
+    fn current_utxo_count_is_rejected_before_sdk_allocation() {
+        // Result::Ok, Serializable response, version, Serializable Vec, count.
+        let mut bytes = vec![1, 10, 0, 0, 0, 1, 0, 4, 0, 0, 0];
+        bytes.extend(((MAX_CURRENT_UTXOS + 1) as u32).to_le_bytes());
+        assert!(
+            validate_shadow_response(RpcApiOps::GetUtxosByAddresses, &bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("item count exceeds limit")
+        );
+        bytes[11..15].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(validate_shadow_response(RpcApiOps::GetUtxosByAddresses, &bytes).is_err());
+    }
+    #[test]
+    fn current_utxo_plain_borsh_options_and_address_lengths_are_checked() {
+        use kaspa_wrpc_client::prelude::{
+            GetUtxosByAddressesResponse, RpcTransactionOutpoint, RpcUtxoEntry,
+            RpcUtxosByAddressesEntry,
+        };
+        for present in [false, true] {
+            let entry = RpcUtxosByAddressesEntry {
+                address: present.then(|| {
+                    kaspa_addresses::Address::new(
+                        kaspa_addresses::Prefix::Testnet,
+                        kaspa_addresses::Version::ScriptHash,
+                        &[1; 32],
+                    )
+                }),
+                outpoint: RpcTransactionOutpoint {
+                    transaction_id: Default::default(),
+                    index: 0,
+                },
+                utxo_entry: RpcUtxoEntry::new(
+                    1,
+                    kaspa_consensus_core::tx::ScriptPublicKey::from_vec(0, vec![1]),
+                    1,
+                    false,
+                    present.then(Default::default),
+                ),
+            };
+            let encoded = borsh::to_vec(&Serializable(entry.clone())).unwrap();
+            let response = borsh::to_vec(&Ok::<_, workflow_rpc::error::ServerError>(Serializable(
+                GetUtxosByAddressesResponse::new(vec![entry]),
+            )))
+            .unwrap();
+            validate_shadow_response(RpcApiOps::GetUtxosByAddresses, &response).unwrap();
+            if present {
+                let mut malformed = encoded[4..].to_vec();
+                // Struct version, plain Option tag, address prefix/version, length.
+                malformed[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+                let mut budget = DECODE_BUDGET;
+                let mut wire = Wire {
+                    bytes: &malformed,
+                    budget: &mut budget,
+                };
+                assert!(utxo_by_address(&mut wire)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("address payload length"));
+            }
+        }
+    }
+    #[test]
     fn conservative_object_budget_covers_pinned_sdk_types() {
         use kaspa_wrpc_client::prelude::{
             RpcAcceptedTransactionIds, RpcTransaction, RpcTransactionInput, RpcTransactionOutput,
+            RpcUtxosByAddressesEntry,
         };
         assert!(std::mem::size_of::<RpcTransaction>() <= 1024);
         assert!(std::mem::size_of::<RpcTransactionInput>() <= 1024);
         assert!(std::mem::size_of::<RpcTransactionOutput>() <= 1024);
+        assert!(std::mem::size_of::<RpcUtxosByAddressesEntry>() <= 1024);
         assert!(2 * std::mem::size_of::<RpcAcceptedTransactionIds>() <= 128);
     }
 }

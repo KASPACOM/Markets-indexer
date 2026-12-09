@@ -5,6 +5,7 @@
 //! and REST shapes that still omit covenant binding metadata.
 
 mod shadow;
+pub mod current_import;
 mod shadow_identity;
 mod shadow_funding;
 pub mod genesis;
@@ -1298,12 +1299,16 @@ impl PgPersister {
                 .await
                 .context("set optional classification statement_timeout")?;
 
+            // Current imports already carry authenticated metadata openings and
+            // explicit coverage provenance. A later spend's raw constructor
+            // decoding must not replace that independent bootstrap evidence.
             let result = sqlx::query(
                 r#"WITH target AS (
                        SELECT covenant_id
                        FROM covenants
                        WHERE covenant_id = $4
                          AND (template_name IS NULL OR template_name = $1)
+                         AND claim_source IS DISTINCT FROM 'verified-current-utxo'
                        FOR UPDATE SKIP LOCKED
                    )
                    UPDATE covenants c
@@ -1916,6 +1921,19 @@ impl PgPersister {
         .await
         .context("collect covenant summaries affected by block revert")?;
 
+        // Holder balances are maintained by persistence, not by the asynchronous
+        // market projector. Capture their families before genesis deletion or
+        // last-spend unclassification can remove the KCC20 template marker.
+        let affected_holders: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT c.covenant_id FROM covenants c WHERE c.covenant_id=ANY($1::bytea[]) \
+             AND (c.template_name LIKE 'KCC20%' OR EXISTS \
+                 (SELECT 1 FROM kcc20_holders h WHERE h.covenant_id=c.covenant_id))",
+        )
+        .bind(&affected_summaries)
+        .fetch_all(&mut **conn)
+        .await
+        .context("collect holder balances affected by block revert")?;
+
         // Capture only actual active-set changes before mutation. A row created
         // and spent in the removed block contributes zero; a spent output
         // created elsewhere is reactivated. All observations share the writer
@@ -2005,6 +2023,8 @@ impl PgPersister {
         for covenant_ids in affected_covenants.chunks(256) {
             // Requeue historical projections only when classification changes.
             // An unrevealed covenant can have millions of unrelated actions.
+            // A current import's opening predates these spends and survives
+            // their removal, so its classification must remain intact.
             let changed: Vec<Vec<u8>> = sqlx::query_scalar(
                 r#"UPDATE covenants c
                    SET template_name = NULL,
@@ -2014,6 +2034,7 @@ impl PgPersister {
                        claim_verified = FALSE,
                        claim_verified_at_ms = NULL
                    WHERE c.covenant_id = ANY($1::bytea[])
+                     AND c.claim_source IS DISTINCT FROM 'verified-current-utxo'
                      AND (
                          c.template_name IS NOT NULL
                          OR c.constructor_args IS NOT NULL
@@ -2079,6 +2100,21 @@ impl PgPersister {
                 .execute(&mut **conn)
                 .await
                 .context("rebuild missing covenant summaries after block revert")?;
+        }
+
+        for covenant_id in affected_holders {
+            let last_change_ms: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(b.timestamp_ms),0) FROM covenant_utxos u \
+                 JOIN blocks b ON b.hash=u.created_block \
+                 WHERE u.covenant_id=$1 AND u.status='active'",
+            )
+            .bind(&covenant_id)
+            .fetch_one(&mut **conn)
+            .await
+            .context("lookup surviving holder state time after block revert")?;
+            refresh_kcc20_holders(conn, &covenant_id, last_change_ms)
+                .await
+                .context("restore holder balances after block revert")?;
         }
 
         // Action addresses are resolved from the current covenant summary at

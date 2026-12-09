@@ -127,6 +127,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
             && m["data_scope"] == "fresh-dev-observed"
             && m["preexisting_state_complete"] == false
     });
+    let imported_incomplete = manifest.as_ref().is_some_and(|m| m["current_imports_incomplete"] == true);
     let history_source = if fresh_dev {
         "fresh-dev-observed"
     } else {
@@ -174,7 +175,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         return (
             status,
             Json(
-                json!({"ready":ready,"generation":generation,"historyComplete":false,"incompleteReadsEnabled":state.allow_incomplete_reads,
+                json!({"ready":ready,"generation":generation,"historyComplete":false,"incompleteReadsEnabled":state.allow_incomplete_reads,"currentImportsIncomplete":imported_incomplete,
             "historyStartBlueScore":start,"historySource":history_source,"historyStartMs":start_ms,"preexistingStateComplete":!fresh_dev,
             "checkpointBlueScore":row.get::<Option<i64>,_>("checkpoint_score"),
             "sourceAgeSeconds":source_age,
@@ -187,6 +188,14 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     }
     if !ready {
         return unavailable();
+    }
+    if imported_incomplete && !state.allow_incomplete_reads {
+        let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+            "error":"current_import_coverage_incomplete", "coverage":"incomplete",
+            "reason":"Current-output imports certify supplied outpoints, not complete holdings."
+        }))).into_response();
+        response.headers_mut().insert("x-indexer-coverage", HeaderValue::from_static("incomplete"));
+        return response;
     }
     // Existing time-filtered contracts keep their JSON shape. Requests that
     // explicitly reach before the verified forward boundary fail, not truncate.

@@ -172,6 +172,160 @@ pub fn decode_state_payload(payload: &[u8]) -> Result<Kcc20StandardState> {
     })
 }
 
+/// Open metadata against an already decoded current output's extension commitment.
+/// Holder commitments authenticate immutable metadata, not a mint lane's remaining supply.
+pub fn open_current_extension(state: &Value, extension: &Value) -> Result<Value> {
+    let integer = |name: &str| -> Result<i128> {
+        extension
+            .get(name)
+            .and_then(Value::as_u64)
+            .map(i128::from)
+            .ok_or_else(|| anyhow!("KCC20 extension {name} must be an unsigned JSON integer"))
+    };
+    let bytes = |name: &str| -> Result<Vec<u8>> {
+        let value = extension
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("KCC20 extension {name} must be 32-byte hex"))?;
+        Ok(hex32(value)?.to_vec())
+    };
+    let ascii = |name: &str| -> Result<Vec<u8>> {
+        let value = extension
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("KCC20 extension {name} must be ASCII text"))?;
+        if value.len() > 32 || !value.is_ascii() || value.contains('\0') {
+            return Err(anyhow!(
+                "KCC20 extension {name} must fit 32 ASCII bytes without NUL"
+            ));
+        }
+        Ok(ascii_bytes32(value).to_vec())
+    };
+    let kind = integer("kind")?;
+    let mint_policy = integer("mintPolicy")?;
+    if !matches!(kind, 1 | 2) || !(0..=2).contains(&mint_policy) {
+        return Err(anyhow!("KCC20 extension kind or mintPolicy is invalid"));
+    }
+    let opened = MintExtension {
+        kind: kind as u8,
+        creator: bytes("creator")?,
+        ticker: ascii("ticker")?,
+        name: ascii("name")?,
+        display_scale: current_extension_decimal(extension, "displayScale", MAX_KCC20_AMOUNT)?,
+        max_supply: current_extension_decimal(extension, "maxSupply", MAX_WIDE_KCC20_SUPPLY)?,
+        mint_lane_count: integer("mintLaneCount")?,
+        mint_policy: mint_policy as u8,
+        mint_price_sompi: current_extension_decimal(extension, "mintPriceSompi", MAX_KCC20_AMOUNT)?,
+        treasury: bytes("treasury")?,
+        protocol_fee_recipient: bytes("protocolFeeRecipient")?,
+        protocol_fee_bps: current_extension_decimal(extension, "protocolFeeBps", 10_000)?,
+        remaining_supply: current_extension_decimal(
+            extension,
+            "remainingSupply",
+            MAX_KCC20_AMOUNT,
+        )?,
+        public_mint_active: extension
+            .get("publicMintActive")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| anyhow!("KCC20 extension publicMintActive must be boolean"))?,
+        holder_extension_commitment: bytes("holderExtensionCommitment")?,
+    };
+    if opened.max_supply == 0
+        || !is_valid_display_scale(opened.display_scale)
+        || !(1..=10).contains(&opened.mint_lane_count)
+        || opened.remaining_supply > opened.max_supply
+        || (opened.kind == 1 && opened.max_supply > MAX_KCC20_AMOUNT)
+        || (opened.kind == 2 && (opened.max_supply <= MAX_KCC20_AMOUNT || opened.mint_policy != 0))
+    {
+        return Err(anyhow!(
+            "KCC20 extension supply, scale, lanes, or kind is invalid"
+        ));
+    }
+    let holder_commitment = opened.holder_commitment();
+    if opened.holder_extension_commitment != holder_commitment {
+        return Err(anyhow!(
+            "KCC20 holder extension commitment does not match immutable metadata"
+        ));
+    }
+
+    // Reconstruct only decoded core fields; never preserve caller-supplied enrichment.
+    let amount = current_extension_decimal(state, "amount", MAX_KCC20_AMOUNT)?;
+    let core_hex = |name: &str| -> Result<[u8; 32]> {
+        hex32(
+            state
+                .get(name)
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing KCC20 core {name}"))?,
+        )
+    };
+    let core_u8 = |name: &str| -> Result<u8> {
+        state
+            .get(name)
+            .and_then(Value::as_u64)
+            .and_then(|value| u8::try_from(value).ok())
+            .ok_or_else(|| anyhow!("invalid KCC20 core {name}"))
+    };
+    let commitment = core_hex("extensionCommitment")?;
+    let is_mint_authority = if commitment == holder_commitment {
+        false
+    } else if opened.kind == 1
+        && opened.mint_policy != 0
+        && amount == 0
+        && commitment == opened.commitment(opened.remaining_supply, opened.public_mint_active)
+    {
+        true
+    } else {
+        return Err(anyhow!("KCC20 current extension commitment mismatch"));
+    };
+    let owner_scheme = core_u8("ownerScheme")?;
+    let borrow_scheme = core_u8("borrowScheme")?;
+    let mut result = serde_json::to_value(Kcc20StandardState {
+        amount: amount.to_string(),
+        owner: hex::encode(core_hex("owner")?),
+        owner_scheme,
+        owner_scheme_name: owner_scheme_name(owner_scheme),
+        borrow_scheme,
+        borrow_scheme_name: borrow_scheme_name(borrow_scheme),
+        borrow_guard: hex::encode(core_hex("borrowGuard")?),
+        extension_commitment: hex::encode(commitment),
+    })?;
+    let mut immutable = opened.value();
+    immutable.as_object_mut().unwrap().remove("remainingSupply");
+    immutable
+        .as_object_mut()
+        .unwrap()
+        .remove("publicMintActive");
+    merge_object(&mut result, immutable);
+    result["decimals"] = json!(opened.display_scale.ilog10());
+    result["isMintAuthority"] = json!(is_mint_authority);
+    if is_mint_authority {
+        result["mintAuthorityExtension"] = opened.value();
+    }
+    Ok(result)
+}
+
+fn current_extension_decimal(value: &Value, name: &str, maximum: i128) -> Result<i128> {
+    let text = value
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("KCC20 {name} must be a decimal string"))?;
+    if text.is_empty()
+        || !text.bytes().all(|byte| byte.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return Err(anyhow!(
+            "KCC20 {name} is not a canonical non-negative decimal"
+        ));
+    }
+    let parsed = text
+        .parse::<i128>()
+        .with_context(|| format!("KCC20 {name} overflows"))?;
+    if parsed > maximum {
+        return Err(anyhow!("KCC20 {name} is outside the protocol range"));
+    }
+    Ok(parsed)
+}
+
 pub fn deploy_output_states_from_claimed_args(
     claimed_args: &Value,
 ) -> Result<Vec<Kcc20DeployOutputState>> {
@@ -1314,6 +1468,178 @@ mod tests {
         changed = base.clone();
         changed.treasury[0] ^= 1;
         assert_ne!(changed.holder_commitment(), expected);
+    }
+
+    fn current_extension_fixture(mint: bool) -> (Value, Value) {
+        let mut extension = MintExtension {
+            kind: 1,
+            creator: vec![0x11; 32],
+            ticker: ascii_bytes32("TEST").to_vec(),
+            name: ascii_bytes32("Test Token").to_vec(),
+            display_scale: 100,
+            max_supply: 1000,
+            mint_lane_count: 1,
+            mint_policy: 2,
+            mint_price_sompi: 10,
+            treasury: vec![0x22; 32],
+            protocol_fee_recipient: vec![0x33; 32],
+            protocol_fee_bps: 200,
+            remaining_supply: 900,
+            public_mint_active: true,
+            holder_extension_commitment: Vec::new(),
+        };
+        extension.holder_extension_commitment = extension.holder_commitment().to_vec();
+        let state = json!({
+            "amount": if mint { "0" } else { "100" },
+            "owner": "11".repeat(32),
+            "ownerScheme": 0,
+            "borrowScheme": 0,
+            "borrowGuard": "00".repeat(32),
+            "extensionCommitment": hex::encode(if mint {
+                extension.commitment(extension.remaining_supply, extension.public_mint_active)
+            } else {
+                extension.holder_commitment()
+            }),
+        });
+        (state, extension.value())
+    }
+
+    #[test]
+    fn current_extension_opens_authenticated_mint_metadata() {
+        let (state, extension) = current_extension_fixture(true);
+        let opened = open_current_extension(&state, &extension).unwrap();
+        assert_eq!(opened["isMintAuthority"], true);
+        assert_eq!(opened["mintAuthorityExtension"], extension);
+        assert_eq!(opened["name"], "Test Token");
+        assert_eq!(opened["ticker"], "TEST");
+        assert_eq!(opened["decimals"], 2);
+        assert_eq!(
+            opened["holderExtensionCommitment"],
+            extension["holderExtensionCommitment"]
+        );
+    }
+
+    #[test]
+    fn current_extension_holder_never_exposes_mutable_mint_metadata() {
+        let (mut state, mut extension) = current_extension_fixture(false);
+        // A sibling mint lane's mutable fields do not authenticate this holder.
+        extension["remainingSupply"] = json!("1");
+        extension["publicMintActive"] = json!(false);
+        state["isMintAuthority"] = json!(true);
+        state["mintAuthorityExtension"] = extension.clone();
+        state["remainingSupply"] = json!("777");
+        state["publicMintActive"] = json!(true);
+        state["extension"] = extension.clone();
+        state["untrustedMetadata"] = json!("ignored");
+        let opened = open_current_extension(&state, &extension).unwrap();
+        assert_eq!(opened["isMintAuthority"], false);
+        assert_eq!(opened["name"], "Test Token");
+        for field in [
+            "remainingSupply",
+            "publicMintActive",
+            "mintAuthorityExtension",
+            "extension",
+            "untrustedMetadata",
+        ] {
+            assert!(opened.get(field).is_none(), "holder exposed {field}");
+        }
+    }
+
+    #[test]
+    fn current_extension_rejects_tampered_commitments_and_mint_fields() {
+        let (state, extension) = current_extension_fixture(true);
+        for (field, changed) in [
+            ("name", json!("Forged name")),
+            ("remainingSupply", json!("899")),
+            ("publicMintActive", json!(false)),
+            ("holderExtensionCommitment", json!("44".repeat(32))),
+        ] {
+            let mut tampered = extension.clone();
+            tampered[field] = changed;
+            assert!(
+                open_current_extension(&state, &tampered).is_err(),
+                "accepted tampered {field}"
+            );
+        }
+        let mut tampered = state.clone();
+        tampered["extensionCommitment"] = json!("44".repeat(32));
+        assert!(open_current_extension(&tampered, &extension).is_err());
+        tampered = state;
+        tampered["amount"] = json!("1");
+        assert!(open_current_extension(&tampered, &extension).is_err());
+        let (holder, mut extension) = current_extension_fixture(false);
+        extension["name"] = json!("Forged holder name");
+        assert!(open_current_extension(&holder, &extension).is_err());
+    }
+
+    #[test]
+    fn current_extension_rejects_malformed_and_overflowing_fields() {
+        let (state, extension) = current_extension_fixture(true);
+        for (field, changed) in [
+            ("name", json!("x".repeat(33))),
+            ("ticker", json!("TOK\0EN")),
+            ("name", json!("\u{e9}")),
+            ("kind", json!(3)),
+            ("kind", json!("1")),
+            ("mintPolicy", json!(256)),
+            ("mintLaneCount", json!(u64::MAX)),
+            ("mintLaneCount", json!(1.5)),
+            ("mintPriceSompi", json!("9223372036854775808")),
+            ("remainingSupply", json!("9223372036854775808")),
+            ("remainingSupply", json!("-1")),
+            ("maxSupply", json!((MAX_WIDE_KCC20_SUPPLY + 1).to_string())),
+            (
+                "maxSupply",
+                json!("340282366920938463463374607431768211456"),
+            ),
+            ("maxSupply", json!("0")),
+            ("maxSupply", json!("01000")),
+            ("maxSupply", json!(1000)),
+            ("displayScale", json!("3")),
+            ("protocolFeeBps", json!("10001")),
+            ("publicMintActive", json!(1)),
+            ("creator", json!("11")),
+        ] {
+            let mut malformed = extension.clone();
+            malformed[field] = changed;
+            assert!(
+                open_current_extension(&state, &malformed).is_err(),
+                "accepted malformed {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn current_extension_opens_wide_fixed_supply_holder() {
+        let (mut state, mut extension) = current_extension_fixture(false);
+        extension["kind"] = json!(2);
+        extension["mintPolicy"] = json!(0);
+        extension["maxSupply"] = json!(MAX_WIDE_KCC20_SUPPLY.to_string());
+        extension["remainingSupply"] = json!("0");
+        extension["publicMintActive"] = json!(false);
+        let wide = MintExtension {
+            kind: 2,
+            creator: vec![0x11; 32],
+            ticker: ascii_bytes32("TEST").to_vec(),
+            name: ascii_bytes32("Test Token").to_vec(),
+            display_scale: 100,
+            max_supply: MAX_WIDE_KCC20_SUPPLY,
+            mint_lane_count: 1,
+            mint_policy: 0,
+            mint_price_sompi: 10,
+            treasury: vec![0x22; 32],
+            protocol_fee_recipient: vec![0x33; 32],
+            protocol_fee_bps: 200,
+            remaining_supply: 0,
+            public_mint_active: false,
+            holder_extension_commitment: Vec::new(),
+        };
+        extension["holderExtensionCommitment"] = json!(hex::encode(wide.holder_commitment()));
+        state["extensionCommitment"] = extension["holderExtensionCommitment"].clone();
+        let opened = open_current_extension(&state, &extension).unwrap();
+        assert_eq!(opened["maxSupply"], MAX_WIDE_KCC20_SUPPLY.to_string());
+        assert_eq!(opened["isMintAuthority"], false);
+        assert!(opened.get("mintAuthorityExtension").is_none());
     }
 
     #[test]
