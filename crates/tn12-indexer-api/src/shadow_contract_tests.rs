@@ -817,3 +817,59 @@ async fn fresh_dev_reads_wait_for_short_publication_without_holding_writer_lock(
     .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn fresh_dev_freshness_uses_vspc_without_fabricating_rest_observations(pool: PgPool) {
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,source_checked_at=clock_timestamp(),checkpoint_hash=$1,checkpoint_score=10,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
+        .bind(vec![1u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
+    let app = Router::new()
+        .route(
+            "/kcc20/freshness",
+            get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        )
+        .layer(middleware::from_fn_with_state(
+            shadow::ShadowApi::new(pool.clone()).unwrap(),
+            shadow::fence,
+        ));
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/kcc20/freshness")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["stale"], false);
+    assert_eq!(body["historyComplete"], false);
+    assert_eq!(body["source"], "vspc-checkpoint");
+    assert_eq!(body["scanner"]["cursorBlueScore"], 10);
+    assert_eq!(body["scanner"]["restObservationFresh"], false);
+    assert!(body["scanner"]["restDatabaseBlueScore"].is_null());
+    sqlx::query(
+        "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '61 seconds'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/kcc20/freshness")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

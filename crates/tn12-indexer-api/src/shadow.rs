@@ -173,6 +173,36 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     if !ready {
         return unavailable();
     }
+    if fresh_dev && path == "/kcc20/freshness" {
+        // Legacy telemetry expects REST repair cursors that V2 does not run.
+        // Preserve the projection payload, but derive overall readiness from
+        // this verified VSPC generation. Do not invent a REST observation.
+        let freshness = match tn12_indexer_db::repo::kcc20_fast_freshness(&state.pool).await {
+            Ok(value) => value,
+            Err(_) => return unavailable(),
+        };
+        let projections = &freshness.projections;
+        let pending = projections.market.pending
+            || projections.token_page.pending
+            || projections.activity_feed.pending
+            || projections.owner_orders.pending
+            || projections.owner_portfolio_assets.pending;
+        let mut value = serde_json::to_value(freshness).expect("freshness is serializable");
+        value["ok"] = json!(!pending);
+        value["stale"] = json!(pending);
+        value["suggestedPollMs"] = json!(if pending { 15000 } else { 5000 });
+        value["source"] = json!("vspc-checkpoint");
+        value["sourceAgeSeconds"] = json!(source_age);
+        value["generation"] = json!(generation);
+        value["historyComplete"] = json!(false);
+        value["scanner"]["cursorKey"] = json!("shadow_v2_checkpoint");
+        value["scanner"]["cursorBlueScore"] = json!(row.get::<Option<i64>, _>("checkpoint_score"));
+        let response = Json(value).into_response();
+        if tx.commit().await.is_err() {
+            return unavailable();
+        }
+        return response;
+    }
     // Existing time-filtered contracts keep their JSON shape. Requests that
     // explicitly reach before the verified forward boundary fail, not truncate.
     let query =
