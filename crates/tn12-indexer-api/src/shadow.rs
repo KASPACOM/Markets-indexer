@@ -90,6 +90,17 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         .fetch_one(&mut *tx).await {Ok(row)=>row,Err(_)=>return unavailable()};
     let ready = row.get::<bool, _>("ready") && row.get::<Option<i64>, _>("active_plan").is_none();
     let generation = row.get::<i64, _>("generation");
+    let manifest = row.get::<Option<serde_json::Value>, _>("seed_manifest");
+    let fresh_dev = manifest.as_ref().is_some_and(|m| {
+        m["format"] == "tn10-fresh-dev/1"
+            && m["data_scope"] == "fresh-dev-observed"
+            && m["preexisting_state_complete"] == false
+    });
+    let history_source = if fresh_dev {
+        "fresh-dev-observed"
+    } else {
+        "seeded-current-state-and-forward"
+    };
     let start = row
         .get::<Option<i64>, _>("history_start_score")
         .unwrap_or(0);
@@ -114,7 +125,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
             status,
             Json(
                 json!({"ready":ready,"generation":generation,"historyComplete":false,
-            "historyStartBlueScore":start,"historySource":"seeded-current-state-and-forward",
+            "historyStartBlueScore":start,"historySource":history_source,"historyStartMs":start_ms,"preexistingStateComplete":!fresh_dev,
             "reason":if ready {"ok"} else {"recovery_in_progress"}}),
             ),
         )
@@ -163,7 +174,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
             .and_then(|v| v.parse::<i64>().ok())
             .is_some_and(|v| v >= start_ms);
     let transaction_lookup = matches!(parts.as_slice(), ["tx", _] | ["tx", _, "context"]);
-    if !current_only && !bounded_history && !transaction_lookup {
+    if !fresh_dev && !current_only && !bounded_history && !transaction_lookup {
         return (StatusCode::CONFLICT, Json(json!({"error":"history_outside_coverage",
             "historyStartBlueScore":start,"historyStartMs":start_ms,
             "reason":"route requires historical coverage not certified by the current-state seed"}))).into_response();
@@ -208,10 +219,8 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     for (name, value) in [
         ("x-shadow-generation", generation.to_string()),
         ("x-history-start-blue-score", start.to_string()),
-        (
-            "x-history-source",
-            "seeded-current-state-and-forward".into(),
-        ),
+        ("x-history-start-ms", start_ms.to_string()),
+        ("x-history-source", history_source.into()),
     ] {
         if let Ok(value) = HeaderValue::from_str(&value) {
             response.headers_mut().insert(name, value);

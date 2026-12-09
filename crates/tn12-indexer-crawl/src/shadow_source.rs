@@ -158,6 +158,36 @@ impl ShadowSource {
         Ok(reply.0.block)
     }
 
+    /// Verify an operator-selected anchor for an explicitly incomplete DEV reset.
+    /// No state from before this block is claimed to have been imported.
+    pub async fn fresh_dev_anchor(&mut self, hash: &str) -> Result<(ChainAnchor, u64)> {
+        ensure!(self.network == "testnet-10", "fresh DEV requires TN10");
+        self.bytes = 0;
+        let block = self.block(hash).await?;
+        let response: Serializable<GetVirtualChainFromBlockResponse> = self
+            .call(
+                RpcApiOps::GetVirtualChainFromBlock,
+                Serializable(GetVirtualChainFromBlockRequest::new(
+                    hash.parse()?,
+                    false,
+                    Some(10),
+                )),
+            )
+            .await?;
+        ensure!(
+            response.0.removed_chain_block_hashes.is_empty(),
+            "fresh DEV anchor is not on the selected chain"
+        );
+        Ok((
+            ChainAnchor {
+                network: self.network.clone(),
+                block_hash: block.header.hash.to_string(),
+                blue_score: block.header.blue_score,
+            },
+            block.header.timestamp,
+        ))
+    }
+
     /// Complete a bounded, source-ordered plan before its first state change.
     /// An oversized window stops safely; it never skips hashes to reach the tip.
     pub async fn prepare(
