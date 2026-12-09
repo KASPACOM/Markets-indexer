@@ -85,7 +85,12 @@ BEGIN
            AND EXISTS(SELECT 1 FROM shadow_v2.control WHERE owner_id IS NULL AND active_plan IS NULL)
            AND EXISTS(SELECT 1 FROM shadow_v2.retention_floor f JOIN shadow_v2.plans owned ON owned.id=p WHERE f.plan_id>=p AND f.blue_score>=owned.target_score)
            AND EXISTS(SELECT 1 FROM shadow_v2.plans WHERE id=p AND status='completed' AND created_at<clock_timestamp()-interval '7 days')
-           AND NOT EXISTS(SELECT 1 FROM shadow_v2.undo WHERE plan_id=p AND cursor=o AND table_name<>'blocks') THEN
+           AND NOT EXISTS(SELECT 1 FROM shadow_v2.undo WHERE plan_id=p AND cursor=o AND table_name<>'blocks')
+           AND NOT EXISTS(
+               SELECT 1 FROM shadow_v2.acceptance_events a JOIN shadow_v2.steps repair
+               ON repair.kind='funding_repair' AND repair.evidence @> jsonb_build_object('parents',jsonb_build_array(jsonb_build_object('transaction_id',encode(a.txid,'hex'))))
+               WHERE a.plan_id=p AND a.cursor=o AND a.kind='accepted'
+           ) THEN
             RETURN OLD;
         END IF;
     END IF;

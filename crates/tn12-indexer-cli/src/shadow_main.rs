@@ -39,6 +39,14 @@ enum Command {
         #[arg(long)]
         plan: std::path::PathBuf,
     },
+    /// Repair one retained transaction using canonical plain funding evidence.
+    /// Drain and stop the regular writer first. Old covenant state is not imported.
+    RepairFunding {
+        #[arg(long, env = "SHADOW_WRPC_URL")]
+        wrpc_url: String,
+        #[arg(long)]
+        txid: String,
+    },
     /// Follow the node's accepted chain using bounded pull requests.
     Run {
         #[arg(long, env = "SHADOW_WRPC_URL")]
@@ -184,6 +192,63 @@ async fn main() -> Result<()> {
             };
             sqlx::query("UPDATE shadow_v2.plans SET archive_digest=$2 WHERE id=$1 AND (archive_digest IS NULL OR archive_digest=$2)")
                 .bind(plan).bind(archive_digest).execute(&mut *tx).await?;
+            tx.commit().await?;
+            apply_plan(&cli.database_url, &pool, &cli.network, epoch, plan).await?;
+        }
+        Command::RepairFunding { wrpc_url, txid } => {
+            let (active, hash, score, revision): (Option<i64>,Vec<u8>,i64,i64) = sqlx::query_as(
+                "SELECT active_plan,checkpoint_hash,checkpoint_score,revision FROM shadow_v2.control")
+                .fetch_one(&pool).await?;
+            ensure!(
+                active.is_none(),
+                "drain the existing ingestion plan before funding repair"
+            );
+            let writer = PgPersister::for_wrpc(pool.clone(), cli.network.clone())?;
+            let step = writer.prepare_shadow_funding_repair(&txid).await?;
+            let child_score = step["evidence"]["body"]["accepting_block_blue_score"]
+                .as_i64()
+                .context("missing repair score")?;
+            ensure!(
+                score.saturating_sub(child_score) >= 1000,
+                "funding repair requires a mature transaction"
+            );
+            let mut source = ShadowSource::connect(&wrpc_url, &cli.network).await?;
+            let (anchor, _) = source.fresh_dev_anchor(&hex::encode(&hash)).await?;
+            ensure!(
+                anchor.blue_score == u64::try_from(score)?,
+                "repair checkpoint differs from source"
+            );
+            let mut tx = pool.begin().await?;
+            let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire($1)")
+                .bind(format!("funding-repair-{}", std::process::id()))
+                .fetch_one(&mut *tx)
+                .await?;
+            let unchanged: bool = sqlx::query_scalar("SELECT active_plan IS NULL AND checkpoint_hash=$1 AND revision=$2 FROM shadow_v2.control")
+                .bind(&hash).bind(revision).fetch_one(&mut *tx).await?;
+            ensure!(unchanged, "state changed during funding repair admission");
+            let retention_pins: bool = sqlx::query_scalar("SELECT position('funding_repair' in pg_get_functiondef('shadow_v2.immutable_record()'::regprocedure)) > 0")
+                .fetch_one(&mut *tx).await?;
+            ensure!(
+                retention_pins,
+                "install updated retention guards before funding repair"
+            );
+            // Retention takes this same control lock; repeat the full preview
+            // so pruned proofs cannot enter an unrecoverable active plan.
+            let checked = writer.prepare_shadow_funding_repair(&txid).await?;
+            ensure!(checked == step, "funding proof changed during admission");
+
+            let plan: i64 = sqlx::query_scalar(
+                "SELECT shadow_v2.begin_plan($1,$2,$2,$3,ARRAY['ingestor','projection'],$4)",
+            )
+            .bind(epoch)
+            .bind(hash)
+            .bind(score)
+            .bind(serde_json::json!([step]))
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()")
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             apply_plan(&cli.database_url, &pool, &cli.network, epoch, plan).await?;
         }
@@ -374,11 +439,7 @@ async fn apply_plan(url: &str, pool: &PgPool, network: &str, epoch: i64, plan: i
             .await?;
         tx.commit().await?;
     }
-    sqlx::query("SELECT shadow_v2.release($1,$2)")
-        .bind(epoch)
-        .bind(plan)
-        .execute(pool)
-        .await?;
+    shadow::release_repaired_plan(pool, epoch, plan).await?;
     tracing::info!(epoch, plan, steps = count, "shadow generation published");
     Ok(())
 }
