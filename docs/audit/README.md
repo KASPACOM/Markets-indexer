@@ -4,6 +4,12 @@ Prepared on 2026-12-06. Status: ready for independent code review; no external
 audit verdict is recorded in this package. DEV operation is paused. The audit
 can run with disposable databases, mock nodes and committed fixtures.
 
+## Internal follow-up
+
+[Internal audit, 2026-12-09](internal-20261209.md) records the review of merged
+revision `98cf685`, confirmed restore/export findings, dependency triage and
+regression evidence. Keep that later review separate from this original handoff baseline.
+
 ## Review identity
 
 | Item | Baseline |
