@@ -39,15 +39,19 @@ def main():
         safe = False
         result = {'safe': False, 'reason': str(error)}
     if args.metrics_file:
-        metrics = Path(args.metrics_file)
-        temporary = metrics.with_name(metrics.name + f'.{os.getpid()}.tmp')
-        lines = [f'markets_storage_safe {int(safe)}', f'markets_storage_checked_at_seconds {int(time.time())}']
-        for field in ('free_bytes', 'total_bytes'):
-            if field in result:
-                lines.append(f'markets_storage_{field} {result[field]}')
-        temporary.write_text('\n'.join(lines) + '\n')
-        temporary.chmod(0o644)
-        temporary.replace(metrics)
+        try:
+            metrics = Path(args.metrics_file)
+            temporary = metrics.with_name(metrics.name + f'.{os.getpid()}.tmp')
+            lines = [f'markets_storage_safe {int(safe)}', f'markets_storage_checked_at_seconds {int(time.time())}']
+            for field in ('free_bytes', 'total_bytes'):
+                if field in result:
+                    lines.append(f'markets_storage_{field} {result[field]}')
+            temporary.write_text('\n'.join(lines) + '\n')
+            temporary.chmod(0o644)
+            temporary.replace(metrics)
+        except OSError as error:
+            # Telemetry failure must never bypass the storage interlock.
+            result['metrics_error'] = str(error)
     print(json.dumps(result), flush=True)
     if not safe and args.enforce:
         # Fixed service names, no shell or caller-supplied command. Stopped units
