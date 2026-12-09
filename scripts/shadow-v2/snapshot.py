@@ -240,6 +240,55 @@ def import_seed(args):
         c.execute('SELECT shadow_v2.install_guards()')
 
 
+def verify_export_decoder(c, decoder):
+    row=c.execute("SELECT seed_manifest->>'decoder_revision', seed_manifest->'source_identity'->>'decoder_revision' FROM shadow_v2.control").fetchone()
+    if not decoder or row != (decoder,decoder):
+        raise ValueError('export decoder does not match verified seed identity')
+
+
+def restore_transaction(directory, environment, major, validation):
+    # BEGIN is explicit: EOF (including exporter/parent death) must roll back,
+    # never let psql's --single-transaction auto-commit an incomplete stream.
+    command=[pg_tool('psql',major),'-X','--quiet','--set=ON_ERROR_STOP=1',
+             '--set=VERBOSITY=terse','--file=-']
+    consumer=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,env=environment)
+    producer=None
+    try:
+        consumer.stdin.write(b'BEGIN;\n')
+        producer=subprocess.Popen([pg_tool('pg_restore',major),'--no-owner','--file=-',
+                                   str(directory/'database.dump')],stdout=subprocess.PIPE,env=environment)
+        shutil.copyfileobj(producer.stdout,consumer.stdin,1024*1024)
+        producer.stdout.close()
+        code=producer.wait()
+        if code:
+            raise subprocess.CalledProcessError(code,producer.args)
+        # Compare actual rows in the restore transaction with the independently
+        # checksummed COPY artifact, including duplicates and all evidence bytes.
+        consumer.stdin.write(b'\nCREATE TEMP TABLE shadow_restore_expected_utxos (LIKE public.covenant_utxos) ON COMMIT DROP;\nCOPY pg_temp.shadow_restore_expected_utxos FROM STDIN;\n')
+        with (directory/'active-utxos.copy').open('rb') as active:
+            shutil.copyfileobj(active,consumer.stdin,1024*1024)
+        consumer.stdin.write(b'\\.\n')
+        consumer.stdin.write(validation.encode())
+        consumer.stdin.write(b'\nCOMMIT;\n')
+        consumer.stdin.close()
+        code=consumer.wait()
+        if code:
+            raise subprocess.CalledProcessError(code,command)
+    except BaseException:
+        # Kill before closing stdin: no successful COMMIT was sent on failures
+        # while producing the restore stream. Closing the backend rolls it back.
+        for process in (consumer,producer):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
+        raise
+    finally:
+        for stream in (consumer.stdin, producer.stdout if producer else None):
+            if stream is not None and not stream.closed:
+                try:stream.close()
+                except BrokenPipeError:pass
+
+
 def backup(args):
     directory=Path(args.output);directory.mkdir(parents=True,exist_ok=False)
     with connect(args.source_env) as c:
@@ -248,6 +297,7 @@ def backup(args):
         control=c.execute('SELECT ready,active_plan,generation,encode(checkpoint_hash,\'hex\'),checkpoint_score,COALESCE(completed_plan,0) FROM shadow_v2.control').fetchone()
         if not control or not control[0] or control[1] is not None:raise ValueError('backup requires a published generation')
         identity=c.execute('SELECT network,instance_id::text FROM shadow_v2.identity').fetchone()
+        verify_export_decoder(c,args.decoder_revision)
         snapshot=c.execute('SELECT pg_export_snapshot()').fetchone()[0]
         major=c.info.server_version//10000
         environment=pg_environment(args.source_env)
@@ -269,18 +319,36 @@ def restore(args):
         if c.execute("SELECT EXISTS(SELECT 1 FROM pg_tables WHERE schemaname IN ('public','shadow_v2'))").fetchone()[0]:raise ValueError('restore requires empty target')
         major=c.info.server_version//10000
         if major!=m['postgres_major']:raise ValueError('restore requires matching PostgreSQL major')
-    environment=pg_environment(args.target_env)
-    subprocess.run([pg_tool('pg_restore',major),'--exit-on-error','--single-transaction','--no-owner','--dbname='+environment.get('PGDATABASE','postgres'),str(directory/'database.dump')],env=environment,check=True)
-    with connect(args.target_env) as c:
-        c.execute("SET LOCAL timezone='UTC'");c.execute("SET LOCAL bytea_output='hex'")
-        restored=c.execute("SELECT generation,encode(checkpoint_hash,'hex'),checkpoint_score FROM shadow_v2.control").fetchone()
-        if restored!=(m['generation'],m['checkpoint']['hash'],m['checkpoint']['score']):raise ValueError('restored checkpoint mismatch')
-        h=hashlib.sha256()
-        with c.cursor() as cur:
-            with cur.copy("COPY (SELECT * FROM covenant_utxos WHERE status='active' ORDER BY txid,vout) TO STDOUT") as copy:
-                for block in copy:h.update(block)
-            count=cur.rowcount
-        if h.hexdigest()!=m['active_utxos']['sha256'] or count!=m['active_utxos']['rows']:raise ValueError('restored UTXO set mismatch')
+    if digest(directory/'active-utxos.copy')!=m['active_utxos']['sha256']:
+        raise ValueError('backup active UTXO checksum mismatch')
+    # SQL literals are escaped by psycopg. Validation and restored readiness
+    # become visible in the same commit, including on a failed/crashed restore.
+    validation=sql.SQL("""
+BEGIN
+    IF (SELECT count(*) FROM shadow_v2.identity) <> 1 OR NOT EXISTS (
+        SELECT 1 FROM shadow_v2.identity WHERE network={network} AND instance_id={instance}::uuid AND format_version=1
+    ) THEN RAISE EXCEPTION 'restored identity mismatch'; END IF;
+    IF (SELECT count(*) FROM shadow_v2.control) <> 1 OR NOT EXISTS (
+        SELECT 1 FROM shadow_v2.control WHERE ready AND source_validated AND active_plan IS NULL
+        AND generation={generation} AND checkpoint_hash=decode({hash},'hex') AND checkpoint_score={score}
+        AND COALESCE(completed_plan,0)={completed}
+        AND seed_manifest->>'decoder_revision'={decoder}
+        AND seed_manifest->'source_identity'->>'decoder_revision'={decoder}
+    ) THEN RAISE EXCEPTION 'restored checkpoint or decoder mismatch'; END IF;
+    IF (SELECT count(*) FROM pg_temp.shadow_restore_expected_utxos) <> {rows}
+        OR EXISTS ((SELECT * FROM public.covenant_utxos WHERE status='active')
+                   EXCEPT ALL (SELECT * FROM pg_temp.shadow_restore_expected_utxos))
+        OR EXISTS ((SELECT * FROM pg_temp.shadow_restore_expected_utxos)
+                   EXCEPT ALL (SELECT * FROM public.covenant_utxos WHERE status='active'))
+    THEN RAISE EXCEPTION 'restored UTXO set mismatch'; END IF;
+END;
+""").format(**{key:sql.Literal(value) for key,value in {
+        'network':m['network'],'instance':m['instance_id'],'generation':m['generation'],
+        'hash':m['checkpoint']['hash'],'score':m['checkpoint']['score'],
+        'completed':m['completed_plan'],'decoder':m['decoder_revision'],
+        'rows':m['active_utxos']['rows']}.items()}).as_string()
+    validation=sql.SQL('DO {};').format(sql.Literal(validation)).as_string()
+    restore_transaction(directory,pg_environment(args.target_env),major,validation)
 
 
 def main():

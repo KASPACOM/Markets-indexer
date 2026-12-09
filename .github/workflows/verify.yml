@@ -37,6 +37,8 @@ jobs:
 
         docker cp ''${{ job.services.postgres.id }}:/usr/lib/postgresql/${{ matrix.postgres }}/bin/pg_restore'' "$SHADOW_PG_BIN/pg_restore"
 
+        docker cp ''${{ job.services.postgres.id }}:/usr/lib/postgresql/${{ matrix.postgres }}/bin/psql'' "$SHADOW_PG_BIN/psql"
+
         "$SHADOW_PG_BIN/pg_dump" --version
 
         "$SHADOW_PG_BIN/pg_restore" --version

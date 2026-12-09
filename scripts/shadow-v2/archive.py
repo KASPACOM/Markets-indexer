@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import psycopg
-from snapshot import atomic_manifest,digest,safe_file
+from snapshot import atomic_manifest,digest,safe_file,verify_export_decoder
 
 
 def export(args):
@@ -16,6 +16,7 @@ def export(args):
     manifest={'format':'tn10-shadow-archive/1','decoder_revision':args.decoder_revision,'plans':[]}
     with psycopg.connect(os.environ[args.source_env]) as c:
         c.execute('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        verify_export_decoder(c,args.decoder_revision)
         network,instance=c.execute('SELECT network,instance_id::text FROM shadow_v2.identity').fetchone();manifest['network']=network;manifest['instance_id']=instance
         plans=c.execute("SELECT id,encode(base_hash,'hex'),encode(target_hash,'hex'),target_score FROM shadow_v2.plans WHERE id>%s AND status='completed' ORDER BY id LIMIT %s",(args.after_plan,args.limit)).fetchall()
         previous=None
