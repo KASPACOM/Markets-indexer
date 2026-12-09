@@ -29,6 +29,31 @@ const FETCH_BLOCKS: usize = 256;
 const CURRENT_ADDRESSES: usize = 256;
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
+fn validate_current_floor(block: &RpcBlock, anchor: &ChainAnchor) -> Result<()> {
+    ensure!(
+        block.header.hash.to_string() == anchor.block_hash
+            && block.header.blue_score == anchor.blue_score,
+        "current import floor identity mismatch"
+    );
+    let verbose = block
+        .verbose_data
+        .as_ref()
+        .context("current import floor lacks canonical membership evidence")?;
+    ensure!(
+        verbose.hash == block.header.hash && verbose.blue_score == block.header.blue_score,
+        "current import floor verbose identity mismatch"
+    );
+    // Pinned rusty-kaspa 98a4ccd populates this via async_is_chain_block:
+    // consensus checks is_chain_ancestor_of(hash, get_sink()). It proves the
+    // supplied block is on the selected-parent chain without fetching the
+    // potentially unbounded path from an old seed floor to today's virtual tip.
+    ensure!(
+        verbose.is_chain_block,
+        "current import floor is not on the selected chain"
+    );
+    Ok(())
+}
+
 pub struct ShadowSource {
     socket: Socket,
     id: u64,
@@ -295,24 +320,7 @@ impl ShadowSource {
         let addresses = current_addresses(outputs)?;
         self.bytes = 0;
         let block = self.block(&anchor.block_hash).await?;
-        ensure!(
-            block.header.blue_score == anchor.blue_score,
-            "source checkpoint score mismatch"
-        );
-        let chain: Serializable<GetVirtualChainFromBlockResponse> = self
-            .call(
-                RpcApiOps::GetVirtualChainFromBlock,
-                Serializable(GetVirtualChainFromBlockRequest::new(
-                    anchor.block_hash.parse()?,
-                    false,
-                    Some(10),
-                )),
-            )
-            .await?;
-        ensure!(
-            chain.0.removed_chain_block_hashes.is_empty(),
-            "current import floor is not on the selected chain"
-        );
+        validate_current_floor(&block, anchor)?;
         let response: Serializable<GetUtxosByAddressesResponse> = self
             .call(
                 RpcApiOps::GetUtxosByAddresses,
@@ -722,6 +730,13 @@ mod tests {
         network: &str,
         removed: bool,
     ) -> (String, tokio::task::JoinHandle<()>) {
+        node_with_options(network, removed, false).await
+    }
+    async fn node_with_options(
+        network: &str,
+        removed: bool,
+        forbid_chain_walk: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let network = network.to_owned();
@@ -736,6 +751,10 @@ mod tests {
                 let bytes = match op {
                     RpcApiOps::GetServerInfo => response(id, op, Serializable(info(&network))),
                     RpcApiOps::GetVirtualChainFromBlock => {
+                        assert!(
+                            !forbid_chain_walk,
+                            "current import must not walk from the seed floor"
+                        );
                         let request =
                             Serializable::<GetVirtualChainFromBlockRequest>::try_from_slice(wire)
                                 .unwrap();
@@ -759,7 +778,11 @@ mod tests {
                         let request =
                             Serializable::<GetBlockRequest>::try_from_slice(wire).unwrap();
                         let n = (0..=4).find(|n| hash(*n) == request.0.hash).unwrap();
-                        response(id, op, Serializable(GetBlockResponse { block: block(n) }))
+                        let mut block = block(n);
+                        if removed && n == 1 {
+                            block.verbose_data.as_mut().unwrap().is_chain_block = false;
+                        }
+                        response(id, op, Serializable(GetBlockResponse { block }))
                     }
                     RpcApiOps::GetUtxosByAddresses => {
                         let request =
@@ -865,7 +888,7 @@ mod tests {
     #[tokio::test]
     async fn current_import_verifies_source_floor_and_live_utxos() {
         for (removed, score) in [(false, 1), (true, 1), (false, 999)] {
-            let (endpoint, task) = node_with_removal("testnet-10", removed).await;
+            let (endpoint, task) = node_with_options("testnet-10", removed, true).await;
             let mut source = ShadowSource::connect(&endpoint, "testnet-10")
                 .await
                 .unwrap();
@@ -887,6 +910,31 @@ mod tests {
             }
             drop(source);
             task.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn current_floor_requires_matching_canonical_verbose_evidence() {
+        let anchor = ChainAnchor {
+            network: "testnet-10".into(),
+            block_hash: hash(1).to_string(),
+            blue_score: 1,
+        };
+        validate_current_floor(&block(1), &anchor).unwrap();
+        for field in 0..6 {
+            let mut candidate = block(1);
+            match field {
+                0 => candidate.verbose_data = None,
+                1 => candidate.verbose_data.as_mut().unwrap().is_chain_block = false,
+                2 => candidate.verbose_data.as_mut().unwrap().hash = hash(2),
+                3 => candidate.verbose_data.as_mut().unwrap().blue_score = 2,
+                4 => candidate.header.hash = hash(2),
+                _ => candidate.header.blue_score = 2,
+            }
+            assert!(
+                validate_current_floor(&candidate, &anchor).is_err(),
+                "field {field}"
+            );
         }
     }
 }
