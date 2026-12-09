@@ -915,3 +915,151 @@ async fn fresh_dev_freshness_uses_vspc_without_fabricating_rest_observations(poo
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn identity_pending_fences_aggregates_but_allows_proven_later_native_genesis(pool: PgPool) {
+    use tn12_indexer_core::{compute_genesis_covenant_id_for_output, RestTxInput, RestTxOutput};
+    let mut body = RestTransaction {
+        transaction_id: hex::encode([7u8; 32]),
+        version: 1,
+        is_accepted: true,
+        accepting_block_hash: Some(hex::encode([7u8; 32])),
+        accepting_block_blue_score: Some(20),
+        accepting_block_time: Some(2000),
+        inputs: vec![RestTxInput {
+            previous_outpoint_hash: hex::encode([8u8; 32]),
+            previous_outpoint_index: "0".into(),
+            previous_outpoint_script: Some(format!("20{}ac", "71".repeat(32))),
+            ..Default::default()
+        }],
+        outputs: vec![RestTxOutput {
+            index: 0,
+            amount: 1,
+            script_public_key: format!("aa20{}87", "72".repeat(32)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let family = compute_genesis_covenant_id_for_output(&body, 0).unwrap();
+    body.outputs[0].covenant_id = Some(family.clone());
+    let mut blocked = body.clone();
+    blocked.transaction_id = hex::encode([3u8; 32]);
+    blocked.accepting_block_hash = Some(hex::encode([3u8; 32]));
+    blocked.accepting_block_blue_score = Some(15);
+    blocked.inputs[0].previous_outpoint_script = Some(format!("aa20{}87", "71".repeat(32)));
+    blocked.outputs[0].covenant_id = Some(hex::encode([4u8; 32]));
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_hash=$1,history_start_hash=$1,history_start_score=10,history_start_ms=1000,source_validated=true,source_checked_at=clock_timestamp(),seed_manifest=$2")
+        .bind(vec![0u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('api-test')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let plan: i64 = sqlx::query_scalar(
+        "SELECT shadow_v2.begin_plan($1,$2,$3,20,ARRAY['ingestor','projection'],$4)",
+    )
+    .bind(epoch)
+    .bind(vec![0u8; 32])
+    .bind(vec![7u8; 32])
+    .bind(json!([{"kind":"apply","evidence":blocked},{"kind":"apply","evidence":body}]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    writer.apply_shadow_step(epoch, plan, 1).await.unwrap();
+    for c in ["ingestor", "projection"] {
+        sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
+            .bind(epoch)
+            .bind(plan)
+            .bind(c)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SELECT shadow_v2.publish($1,$2,(SELECT revision FROM shadow_v2.control))")
+        .bind(epoch)
+        .bind(plan)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT shadow_v2.release($1,$2)")
+        .bind(epoch)
+        .bind(plan)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let app = Router::new()
+        .route("/utxos", get(list_active_utxos))
+        .route(
+            "/covenants/{id}",
+            get(|| async { Json(json!({"passedFence":true})) }),
+        )
+        .route("/metrics", get(|| async { "inner" }))
+        .route("/readyz", get(|| async { "inner" }))
+        .with_state(test_state(
+            Some(pool.clone()),
+            api_payments::ApiPaymentPolicyCatalog::new(false, "testnet-10", 0),
+        ))
+        .layer(middleware::from_fn_with_state(
+            shadow::ShadowApi::new(pool.clone()).unwrap(),
+            shadow::fence,
+        ));
+    for (path, status) in [
+        ("/utxos".into(), StatusCode::SERVICE_UNAVAILABLE),
+        (
+            format!("/covenants/{}", hex::encode([4u8; 32])),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (format!("/covenants/{family}"), StatusCode::OK),
+        (
+            format!("/covenants/%{}{}", &family[..2], &family[2..]),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        ("/readyz".into(), StatusCode::OK),
+    ] {
+        let response = app
+            .clone()
+            .clone()
+            .oneshot(Request::builder().uri(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{path}");
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let text = String::from_utf8(
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(text.contains("shadow_identity_pending 1"));
+    // A later unknown obligation removes the chronological disjointness proof.
+    sqlx::query("UPDATE indexer_deferred_decodes SET blue_score=21 WHERE status='pending'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/covenants/{family}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
