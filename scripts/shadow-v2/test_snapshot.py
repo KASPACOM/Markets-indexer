@@ -4,8 +4,12 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import concurrent.futures
+import time
+import sys
 import unittest
 import uuid
+from unittest.mock import patch
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
@@ -120,7 +124,7 @@ class Snapshots(unittest.TestCase):
             self.assertFalse(c.execute('SELECT ready FROM shadow_v2.control').fetchone()[0])
             self.assertEqual(c.execute('SELECT count(*) FROM covenants').fetchone(),(0,))
 
-    def test_backup_restore_without_source(self):
+    def published_backup(self):
         self.export();self.import_()
         # Synthetic publication, independent of the live node verification test.
         with psycopg.connect(os.environ['SHADOW_TEST_TARGET']) as c:
@@ -132,6 +136,127 @@ class Snapshots(unittest.TestCase):
             c.execute('SELECT shadow_v2.release(%s,%s)',(e,p))
         backup=Path(self.directory.name)/'backup'
         snapshot.backup(argparse.Namespace(source_env='SHADOW_TEST_TARGET',output=str(backup),decoder_revision='synthetic-test'))
+        return backup
+
+    def restore_args(self, backup):
+        restored=self.database()
+        os.environ['SHADOW_TEST_RESTORE']=make_conninfo(DSN,dbname=restored)
+        return argparse.Namespace(target_env='SHADOW_TEST_RESTORE',input=str(backup),decoder_revision='synthetic-test')
+
+    def assert_restore_empty(self):
+        with psycopg.connect(os.environ['SHADOW_TEST_RESTORE']) as c:
+            self.assertFalse(c.execute("SELECT EXISTS(SELECT 1 FROM pg_tables WHERE schemaname IN ('public','shadow_v2'))").fetchone()[0])
+
+    def test_restore_validation_failure_does_not_publish_database(self):
+        backup=self.published_backup()
+        manifest=json.loads((backup/'manifest.json').read_text())
+        manifest['checkpoint']['score']+=1
+        (backup/'manifest.json').write_text(json.dumps(manifest))
+        args=self.restore_args(backup)
+        with self.assertRaises((ValueError, snapshot.subprocess.CalledProcessError)):
+            snapshot.restore(args)
+        self.assert_restore_empty()
+
+    def test_restore_identity_is_checked_against_manifest(self):
+        backup=self.published_backup()
+        manifest=json.loads((backup/'manifest.json').read_text())
+        manifest['instance_id']=str(uuid.uuid4())
+        (backup/'manifest.json').write_text(json.dumps(manifest))
+        args=self.restore_args(backup)
+        with self.assertRaises((ValueError, snapshot.subprocess.CalledProcessError)):
+            snapshot.restore(args)
+        self.assert_restore_empty()
+
+    def test_restore_active_rows_checked_before_commit(self):
+        backup=self.published_backup()
+        path=backup/'active-utxos.copy'
+        path.write_bytes(path.read_bytes().replace(b'\t100\t',b'\t101\t'))
+        manifest=json.loads((backup/'manifest.json').read_text())
+        manifest['active_utxos']['sha256']=snapshot.digest(path)
+        (backup/'manifest.json').write_text(json.dumps(manifest))
+        args=self.restore_args(backup)
+        with self.assertRaises((ValueError, snapshot.subprocess.CalledProcessError)):
+            snapshot.restore(args)
+        self.assert_restore_empty()
+
+    def test_restore_stream_failure_rolls_back(self):
+        backup=self.published_backup()
+        args=self.restore_args(backup)
+        original=snapshot.shutil.copyfileobj
+        def interrupted(source,destination,length):
+            original(source,destination,length)
+            destination.flush()
+            raise RuntimeError('injected stream interruption before verification')
+        with patch.object(snapshot.shutil,'copyfileobj',side_effect=interrupted):
+            with self.assertRaisesRegex(RuntimeError,'injected stream interruption'):
+                snapshot.restore(args)
+        self.assert_restore_empty()
+
+    def test_restore_parent_death_sends_eof_without_commit(self):
+        backup=self.published_backup()
+        args=self.restore_args(backup)
+        # os._exit bypasses Python cleanup. psql survives its parent and sees
+        # EOF, which must roll back rather than implicitly commit the dump.
+        child = """
+import argparse, os, sys
+import snapshot
+original=snapshot.shutil.copyfileobj
+def exit_after_dump(source,destination,length):
+    original(source,destination,length)
+    destination.flush()
+    os._exit(73)
+snapshot.shutil.copyfileobj=exit_after_dump
+snapshot.restore(argparse.Namespace(target_env='SHADOW_TEST_RESTORE',input=sys.argv[1],decoder_revision='synthetic-test'))
+"""
+        result=snapshot.subprocess.run([sys.executable,'-c',child,str(backup)],cwd=HERE,
+                                       capture_output=True,timeout=20)
+        self.assertEqual(result.returncode,73,result.stderr.decode())
+        with psycopg.connect(os.environ['SHADOW_TEST_RESTORE'],autocommit=True) as observer:
+            deadline=time.monotonic()+10
+            while observer.execute("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND backend_type='client backend')").fetchone()[0]:
+                if time.monotonic()>deadline:self.fail('orphaned restore connection did not exit after EOF')
+                time.sleep(0.01)
+        self.assert_restore_empty()
+
+    def test_restore_not_visible_before_verification(self):
+        backup=self.published_backup()
+        args=self.restore_args(backup)
+        original=snapshot.shutil.copyfileobj
+        calls=0
+        lock=87123901
+        with psycopg.connect(os.environ['SHADOW_TEST_RESTORE'],autocommit=True) as observer:
+            observer.execute('SELECT pg_advisory_lock(%s)',(lock,))
+            def pause_after_dump(source,destination,length):
+                nonlocal calls
+                calls+=1
+                original(source,destination,length)
+                if calls==1:
+                    destination.write(f'\nSELECT pg_advisory_lock({lock}); SELECT pg_advisory_unlock({lock});\n'.encode())
+                    destination.flush()
+            with patch.object(snapshot.shutil,'copyfileobj',side_effect=pause_after_dump):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    future=pool.submit(snapshot.restore,args)
+                    try:
+                        deadline=time.monotonic()+10
+                        while not observer.execute("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event='advisory')").fetchone()[0]:
+                            if future.done():future.result();self.fail('restore skipped synchronization barrier')
+                            if time.monotonic()>deadline:self.fail('restore did not reach synchronization barrier')
+                            time.sleep(0.01)
+                        self.assert_restore_empty()
+                    finally:
+                        observer.execute('SELECT pg_advisory_unlock(%s)',(lock,))
+                    future.result(timeout=10)
+        with psycopg.connect(os.environ['SHADOW_TEST_RESTORE']) as c:
+            self.assertTrue(c.execute('SELECT ready FROM shadow_v2.control').fetchone()[0])
+
+    def test_backup_rejects_decoder_relabel(self):
+        self.published_backup()
+        with self.assertRaisesRegex(ValueError,'decoder'):
+            snapshot.backup(argparse.Namespace(source_env='SHADOW_TEST_TARGET',
+                output=str(Path(self.directory.name)/'wrong-decoder'),decoder_revision='wrong'))
+
+    def test_backup_restore_without_source(self):
+        backup=self.published_backup()
         # Remove both source databases: restore cannot fall back to either one.
         for name in (self.source,self.target):
             self.admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(name)))
