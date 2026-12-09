@@ -50,6 +50,21 @@ observation receipt (200 decoded, 202 pending), without queueing another writer.
 Forced redecoding and payment-proof routes remain unsupported. Seeded mode keeps its older coverage
 allowlist. A raw transaction lookup still requires stored acceptance evidence.
 
+## Temporary incomplete reads on DEV
+
+Set `SHADOW_ALLOW_INCOMPLETE_READS=true` in the API-only environment file to
+serve available indexed data while historical or identity evidence is missing.
+The default is false; startup rejects enabling it outside a fenced testnet-10
+instance. It applies no token-age or trading-registration filter.
+
+Responses in this mode carry `x-indexer-coverage: incomplete`,
+`x-indexer-read-mode: dev-incomplete` and `Cache-Control: no-store`. Missing rows
+are still missing; returned balances must not be interpreted as complete.
+The mode is visible in health and `shadow_allow_incomplete_reads`. Identity
+pending counts and freshness remain truthful. Recovery, source-age and canonical
+transaction checks still apply. Removing the variable and restarting only the
+API restores strict coverage rejection. Do not copy this setting to production.
+
 ## Storage policy
 
 Keep active state, all relevant covenant/KCC20 history, evidence dependencies and
