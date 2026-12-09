@@ -68,19 +68,43 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     if request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
-    let mut tx = match state.pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return unavailable(),
+    // Normal catch-up batches also use a fenced plan. Give a short plan time
+    // to publish, releasing the SHARE lock between attempts so the writer can
+    // finish. The admission semaphore and outer deadline still bound resources.
+    let publish_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let (mut tx, row) = loop {
+        let mut tx = match state.pool.begin().await {
+            Ok(tx) => tx,
+            Err(_) => return unavailable(),
+        };
+        if sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *tx)
+            .await
+            .is_err()
+        {
+            return unavailable();
+        }
+        let row=match sqlx::query("SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control FOR SHARE")
+            .fetch_one(&mut *tx).await {Ok(row)=>row,Err(_)=>return unavailable()};
+        let manifest = row.get::<Option<serde_json::Value>, _>("seed_manifest");
+        let wait_for_publication = manifest.as_ref().is_some_and(|m| {
+            m["format"] == "tn10-fresh-dev/1"
+                && m["data_scope"] == "fresh-dev-observed"
+                && m["preexisting_state_complete"] == false
+        }) && row.get::<Option<i64>, _>("active_plan").is_some()
+            && row
+                .get::<Option<f64>, _>("source_age_seconds")
+                .is_some_and(|age| (-5.0..=60.0).contains(&age))
+            && !matches!(request.uri().path(), "/metrics" | "/livez")
+            && tokio::time::Instant::now() < publish_deadline;
+        if !wait_for_publication {
+            break (tx, row);
+        }
+        if tx.rollback().await.is_err() {
+            return unavailable();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    if sqlx::query("SET LOCAL lock_timeout='2s'")
-        .execute(&mut *tx)
-        .await
-        .is_err()
-    {
-        return unavailable();
-    }
-    let row=match sqlx::query("SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control FOR SHARE")
-        .fetch_one(&mut *tx).await {Ok(row)=>row,Err(_)=>return unavailable()};
     let source_age = row.get::<Option<f64>, _>("source_age_seconds");
     let source_fresh = source_age.is_some_and(|age| (-5.0..=60.0).contains(&age));
     let ready = row.get::<bool, _>("ready")
@@ -351,4 +375,51 @@ pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
         })),
     )
         .into_response()
+}
+
+/// Adapt the legacy freshness payload inside its normal handler so CORS and
+/// the outer fence's coverage headers still finalize the response.
+pub async fn adapt_freshness(pool: &PgPool, value: &mut serde_json::Value) -> anyhow::Result<()> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regnamespace('shadow_v2') IS NOT NULL")
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Ok(());
+    }
+    let row = sqlx::query("SELECT ready,active_plan,seed_manifest,generation,checkpoint_score,history_start_score,history_start_ms,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control").fetch_one(pool).await?;
+    let manifest = row.get::<Option<serde_json::Value>, _>("seed_manifest");
+    if !manifest.as_ref().is_some_and(|m| {
+        m["format"] == "tn10-fresh-dev/1"
+            && m["data_scope"] == "fresh-dev-observed"
+            && m["preexisting_state_complete"] == false
+    }) {
+        return Ok(());
+    }
+    let source_age = row.get::<Option<f64>, _>("source_age_seconds");
+    let ready = row.get::<bool, _>("ready")
+        && row.get::<Option<i64>, _>("active_plan").is_none()
+        && source_age.is_some_and(|age| (-5.0..=60.0).contains(&age));
+    let projections = &value["projections"];
+    let pending = [
+        "market",
+        "tokenPage",
+        "activityFeed",
+        "ownerOrders",
+        "ownerPortfolioAssets",
+    ]
+    .iter()
+    .any(|name| projections[*name]["pending"] != false);
+    value["ok"] = json!(ready && !pending);
+    value["stale"] = json!(!ready || pending);
+    value["suggestedPollMs"] = json!(if ready && !pending { 5000 } else { 15000 });
+    value["source"] = json!("vspc-checkpoint");
+    value["sourceAgeSeconds"] = json!(source_age);
+    value["generation"] = json!(row.get::<i64, _>("generation"));
+    value["historyComplete"] = json!(false);
+    value["historyStartBlueScore"] = json!(row.get::<Option<i64>, _>("history_start_score"));
+    value["historyStartMs"] = json!(row.get::<Option<i64>, _>("history_start_ms"));
+    value["scanner"]["cursorKey"] = json!("shadow_v2_checkpoint");
+    value["scanner"]["cursorBlueScore"] = json!(row.get::<Option<i64>, _>("checkpoint_score"));
+    // REST fields remain absent/false: V2 never observed a REST repair cursor.
+    Ok(())
 }

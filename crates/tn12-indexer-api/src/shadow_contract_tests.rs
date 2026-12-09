@@ -681,3 +681,237 @@ async fn fresh_dev_sync_receipts_do_not_create_independent_writes(pool: PgPool) 
         .unwrap();
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn fresh_dev_sync_distinguishes_decoded_deferred_and_removed(pool: PgPool) {
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let plan: i64 = sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],3,0) RETURNING id")
+        .bind(vec![1u8;32]).fetch_one(&pool).await.unwrap();
+    for id in 1u8..=3 {
+        sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,10,10,'{}',1000,$2,1000)")
+            .bind(vec![id;32]).bind(id != 3).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) VALUES($1,$2,'accepted',$3,$3)")
+            .bind(plan).bind(i64::from(id)-1).bind(vec![id;32]).execute(&pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO indexer_deferred_decodes(txid,block_hash,blue_score,covenant_ids,raw_transaction,reason,status) VALUES($1,$1,10,'{}','{}','missing preimage','pending')")
+        .bind(vec![2u8;32]).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,source_checked_at=clock_timestamp(),checkpoint_hash=$1,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
+        .bind(vec![1u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
+    sqlx::query("SELECT shadow_v2.install_guards()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let app = Router::new()
+        .route("/tx/{txid}/sync", post(tx_sync))
+        .with_state(test_state(
+            Some(pool.clone()),
+            api_payments::ApiPaymentPolicyCatalog::new(false, "testnet-10", 0),
+        ))
+        .layer(middleware::from_fn_with_state(
+            shadow::ShadowApi::new(pool.clone()).unwrap(),
+            shadow::fence,
+        ));
+    for (id, status, ingested, indexed) in [
+        (1u8, StatusCode::OK, true, true),
+        (2, StatusCode::ACCEPTED, true, false),
+        (3, StatusCode::ACCEPTED, false, false),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/tx/{}/sync", hex::encode([id; 32])))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body["ingested"], ingested);
+        assert_eq!(body["indexed"], indexed);
+        assert_eq!(body["pending"], !indexed);
+        assert_eq!(body["queued"], false);
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM shadow_v2.control")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tn10_direct_sync_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn fresh_dev_reads_wait_for_short_publication_without_holding_writer_lock(pool: PgPool) {
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let plan: i64=sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],0,0) RETURNING id")
+        .bind(vec![1u8;32]).fetch_one(&pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET ready=false,active_plan=$1,source_validated=true,source_checked_at=clock_timestamp(),checkpoint_hash=$2,history_start_score=10,history_start_ms=1000,seed_manifest=$3")
+        .bind(plan).bind(vec![1u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
+    let app = Router::new()
+        .route("/readyz", get(|| async { StatusCode::OK }))
+        .layer(middleware::from_fn_with_state(
+            shadow::ShadowApi::new(pool.clone()).unwrap(),
+            shadow::fence,
+        ));
+    let request = tokio::spawn(
+        app.clone().oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !request.is_finished(),
+        "an unpublished generation must not be served"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        sqlx::query("UPDATE shadow_v2.control SET active_plan=NULL,ready=true,generation=1")
+            .execute(&pool),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let response = request.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body["generation"], 1);
+    sqlx::query("UPDATE shadow_v2.control SET active_plan=$1,ready=false")
+        .bind(plan)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        app.oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn fresh_dev_freshness_uses_vspc_without_fabricating_rest_observations(pool: PgPool) {
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,source_checked_at=clock_timestamp(),checkpoint_hash=$1,checkpoint_score=10,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
+        .bind(vec![1u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
+    // Migrations enqueue projection bootstrap work. This fixture represents a
+    // published generation after all five projection consumers have caught up.
+    let dirty_target: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(id), 0)::BIGINT FROM kcc20_projection_dirty")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    for projection in [
+        "market",
+        "token_page",
+        "activity_feed",
+        "owner_orders",
+        "owner_portfolio_assets",
+    ] {
+        repo::mark_kcc20_projection_refreshed_for(&pool, projection, dirty_target)
+            .await
+            .unwrap();
+    }
+    let app = Router::new()
+        .route("/kcc20/freshness", get(kcc20_freshness))
+        .with_state(test_state(
+            Some(pool.clone()),
+            api_payments::ApiPaymentPolicyCatalog::new(false, "testnet-10", 0),
+        ))
+        .layer(tower_http::cors::CorsLayer::permissive())
+        .layer(middleware::from_fn_with_state(
+            shadow::ShadowApi::new(pool.clone()).unwrap(),
+            shadow::fence,
+        ));
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/kcc20/freshness")
+                .header("Origin", "https://dev-markets.kaspa.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
+    assert_eq!(response.headers()["x-history-source"], "fresh-dev-observed");
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["stale"], false);
+    assert_eq!(body["historyComplete"], false);
+    assert_eq!(body["source"], "vspc-checkpoint");
+    assert_eq!(body["scanner"]["cursorBlueScore"], 10);
+    assert_eq!(body["scanner"]["restObservationFresh"], false);
+    assert!(body["scanner"]["restDatabaseBlueScore"].is_null());
+    sqlx::query("INSERT INTO kcc20_projection_dirty(reason, created_at_ms) VALUES ('freshness-regression', 1000)")
+        .execute(&pool).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/kcc20/freshness")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["stale"], true);
+    assert_eq!(body["projections"]["ownerOrders"]["pending"], true);
+    sqlx::query(
+        "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '61 seconds'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/kcc20/freshness")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
