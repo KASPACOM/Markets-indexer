@@ -3,6 +3,8 @@
 import json
 import sys
 import urllib.request
+import urllib.error
+import time
 
 BASE = 'https://tn10-indexer.kaspa.com'
 REST = 'https://tn10-node.kaspa.com/rest/info/health'
@@ -31,8 +33,14 @@ def assess(api, source):
 def main():
     try:
         def fetch(url):
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "MarketsIndexerHealth/2", "Accept": "application/json"}), timeout=12) as response:
-                return json.load(response)
+            for attempt in range(4):
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "MarketsIndexerHealth/2", "Accept": "application/json"}), timeout=12) as response:
+                        return json.load(response)
+                except urllib.error.HTTPError as error:
+                    if error.code != 503 or attempt == 3:
+                        raise
+                    time.sleep(1)
         print(assess(fetch(BASE + '/readyz'), fetch(REST)))
         return 0
     except Exception as error:

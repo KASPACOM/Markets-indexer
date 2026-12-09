@@ -31,7 +31,8 @@ docker run --rm --network host --env-file /etc/markets-indexer/runtime.env \
 Install this directory's units in `/etc/systemd/system`, and the repository at
 `/opt/markets-indexer`. After admission passes, enable the storage timer, writer
 and API. The API binds only 127.0.0.1:8082. Publish it through an HTTPS proxy after
-readiness and query checks pass. No old AWS worker or backend is re-enabled.
+readiness and query checks pass. Old AWS indexer workers stay retired. Restore the
+backend only with its indexer URL updated and old queued operations reviewed.
 
 ## Scope and compatibility
 
@@ -44,8 +45,9 @@ Do not treat old tokens seen later as fully reconstructed lifetime state.
 The imported handlers provide filters, sorts, offsets and limits. Compare them
 with a checked-out legacy revision using `scripts/hetzner/check_legacy_contract.py`.
 The comparison covers declarations, not funded lifecycle parity. Fresh DEV permits
-reviewed indexer read routes, but still rejects POST and payment-proof routes;
-those require a separate writer integration. Seeded mode keeps its older coverage
+reviewed indexer read routes. POST `/tx/{txid}/sync` returns a read-only canonical
+observation receipt (200 decoded, 202 pending), without queueing another writer.
+Forced redecoding and payment-proof routes remain unsupported. Seeded mode keeps its older coverage
 allowlist. A raw transaction lookup still requires stored acceptance evidence.
 
 ## Storage policy
@@ -62,7 +64,10 @@ Each batch advances a persisted recovery floor in the deletion transaction.
 Plans/removals below that floor fail before execution, and archive export refuses
 retired ranges. Restore/replay beyond that boundary needs a newer base snapshot.
 Batch limits bound work; a scan cursor prevents unknown rows blocking later eligible
-records. The existing 20 GiB logical evidence budget still stops ingestion when
+records. Apply `evidence-budget.sql` to set the Hetzner DEV logical budget to
+128 GiB. About 157 MB accumulated in the first 20 minutes; the default 20 GiB
+would stop intake before seven-day retirement starts at that observed rate.
+This initial allowance must be remeasured under token workload. Ingestion stops when
 relevant or unclassified evidence exhausts it. This is intentionally conservative:
 metadata and retained relevant history still grow and require capacity monitoring.
 
@@ -75,3 +80,18 @@ unbounded ingestion, but are not a physical storage quota or a pruning mechanism
 Measure physical database bytes, index sizes, WAL, filesystem free space and
 checkpoint growth. RAID protects against a single drive failure; arrange independent
 backups before this DEV dataset becomes valuable. Keep PostgreSQL private.
+
+## Public endpoint and monitoring
+
+`nginx.conf` terminates HTTPS for `tn10-indexer.kaspa.com` and
+`dev-tn10-indexer.kaspa.com`. Cloudflare uses a hostname-specific strict TLS rule;
+the zone-wide SSL policy is unchanged. Certbot DNS renewal reloads nginx.
+`/metrics` exposes readiness, checkpoint, source age and evidence budget.
+`/host-metrics` exposes disk headroom and the last storage-interlock check.
+
+The Argo `markets-hetzner-monitoring` application owns scrape and Telegram alert
+resources only. It creates no AWS database, disk, indexer pod or load balancer.
+Old AWS alerts remain muted. The operator VPS runs `health_probe.py` through the
+existing Marko cron and retains the independent TN10 source-node monitor.
+Short canonical batches can delay a read for up to one second before the API
+rejects an unavailable generation; lock waits remain subject to the request deadline.

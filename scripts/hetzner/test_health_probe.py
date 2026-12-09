@@ -16,3 +16,15 @@ class ProbeTests(unittest.TestCase):
             assess(self.api, self.source | {'database': {'blueScore': -3000}})
 
 if __name__ == '__main__': unittest.main()
+
+class RetryTests(unittest.TestCase):
+    def test_only_transient_503_is_retried_and_budget_is_finite(self):
+        import health_probe
+        import urllib.error
+        from unittest.mock import patch
+        for status, expected_calls in [(503,4),(403,1)]:
+            error=urllib.error.HTTPError('https://example.invalid',status,'test',None,None)
+            with self.subTest(status=status), patch.object(health_probe.urllib.request,'urlopen',side_effect=error) as fetch, patch.object(health_probe.time,'sleep') as sleep, patch('builtins.print'):
+                self.assertEqual(health_probe.main(),1)
+                self.assertEqual(fetch.call_count,expected_calls)
+                self.assertEqual(sleep.call_count,expected_calls-1)
