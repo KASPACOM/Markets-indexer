@@ -128,6 +128,9 @@ impl PgPersister {
                 sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,block_hash) VALUES($1,$2,'removed',$3)")
                     .bind(plan).bind(cursor).bind(&hash).execute(&mut *conn).await?;
             }
+            "current" => {
+                self.import_current_effects(&mut conn, &evidence).await?;
+            }
             "anchor" => {
                 sqlx::query("INSERT INTO blocks(hash,blue_score,timestamp_ms,is_chain_block,indexed_at_ms,daa_score,parent_hashes) VALUES($1,$2,$3,true,$3,$4,$5) ON CONFLICT(hash) DO UPDATE SET is_chain_block=true")
                     .bind(hex::decode(evidence["hash"].as_str().context("anchor lacks hash")?)?)

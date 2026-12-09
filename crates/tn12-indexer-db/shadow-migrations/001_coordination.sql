@@ -56,7 +56,7 @@ ALTER TABLE shadow_v2.control ADD FOREIGN KEY (completed_plan) REFERENCES shadow
 CREATE TABLE shadow_v2.steps (
     plan_id bigint NOT NULL REFERENCES shadow_v2.plans,
     ordinal bigint NOT NULL CHECK (ordinal >= 0),
-    kind text NOT NULL CHECK (kind IN ('apply','remove','anchor')),
+    kind text NOT NULL CHECK (kind IN ('apply','remove','anchor','current')),
     evidence jsonb NOT NULL CHECK (octet_length(evidence::text) <= 8388608),
     PRIMARY KEY (plan_id, ordinal)
 );

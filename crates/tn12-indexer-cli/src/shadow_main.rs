@@ -5,7 +5,10 @@ use serde_json::Value;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tn12_indexer_crawl::{durable_inbox::ChainAnchor, shadow_source::ShadowSource};
-use tn12_indexer_db::{repo, shadow, PgPersister};
+use tn12_indexer_db::{
+    persist::current_import::{decode_outputs, validate_available_families, CurrentImport},
+    repo, shadow, PgPersister,
+};
 
 #[derive(Parser)]
 struct Cli {
@@ -38,6 +41,19 @@ enum Command {
     Replay {
         #[arg(long)]
         plan: std::path::PathBuf,
+    },
+    /// Preview or import node-verified pre-seed current outputs on TN10.
+    ImportCurrent {
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long, env = "SHADOW_WRPC_URL")]
+        wrpc_url: String,
+        /// BLAKE2b-256 of the exact manifest file; required for --apply.
+        #[arg(long)]
+        expected_digest: Option<String>,
+        /// Apply the verified plan. Without this flag, no database changes occur.
+        #[arg(long)]
+        apply: bool,
     },
     /// Follow the node's accepted chain using bounded pull requests.
     Run {
@@ -128,6 +144,7 @@ async fn main() -> Result<()> {
                 "archive plan exceeds byte budget"
             );
             let archive: Value = serde_json::from_slice(&bytes)?;
+            reject_current_replay(&archive)?;
             let revision = option_env!("SHADOW_DECODER_REVISION")
                 .context("replay requires a binary built with SHADOW_DECODER_REVISION")?;
             ensure!(
@@ -185,7 +202,25 @@ async fn main() -> Result<()> {
             sqlx::query("UPDATE shadow_v2.plans SET archive_digest=$2 WHERE id=$1 AND (archive_digest IS NULL OR archive_digest=$2)")
                 .bind(plan).bind(archive_digest).execute(&mut *tx).await?;
             tx.commit().await?;
-            apply_plan(&cli.database_url, &pool, &cli.network, epoch, plan).await?;
+            apply_plan(&cli.database_url, &pool, &cli.network, epoch, plan, None).await?;
+        }
+        Command::ImportCurrent {
+            manifest,
+            wrpc_url,
+            expected_digest,
+            apply,
+        } => {
+            import_current(
+                &cli.database_url,
+                &pool,
+                &cli.network,
+                &cli.instance_id,
+                &manifest,
+                &wrpc_url,
+                expected_digest.as_deref(),
+                apply,
+            )
+            .await?;
         }
         Command::Run {
             wrpc_url,
@@ -234,6 +269,231 @@ async fn main() -> Result<()> {
         Command::Init | Command::FreshDev { .. } => unreachable!(),
     }
     pool.close().await;
+    Ok(())
+}
+
+const CURRENT_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
+fn parse_current_manifest(
+    bytes: &[u8],
+    network: &str,
+    instance: &str,
+    expected_digest: Option<&str>,
+    apply: bool,
+) -> Result<(CurrentImport, String)> {
+    ensure!(
+        bytes.len() <= CURRENT_MANIFEST_BYTES,
+        "current manifest exceeds 4 MiB"
+    );
+    let digest = tn12_indexer_core::blake2b_256(bytes);
+    ensure!(
+        !apply || expected_digest.is_some(),
+        "--apply requires --expected-digest"
+    );
+    if let Some(expected) = expected_digest {
+        ensure!(
+            hex::decode(expected)? == digest,
+            "current manifest digest mismatch"
+        );
+    }
+    let manifest: CurrentImport = serde_json::from_slice(bytes)?;
+    validate_current_manifest(&manifest, network, instance)?;
+    Ok((manifest, hex::encode(digest)))
+}
+
+fn validate_current_manifest(
+    manifest: &CurrentImport,
+    network: &str,
+    instance: &str,
+) -> Result<()> {
+    ensure!(
+        network == "testnet-10"
+            && manifest.network == network
+            && manifest.format == "tn10-current-import/1"
+            && manifest.instance_id == instance,
+        "current import format, TN10 network, or instance mismatch"
+    );
+    decode_outputs(&manifest.outputs)?;
+    Ok(())
+}
+
+fn reject_current_replay(archive: &Value) -> Result<()> {
+    let steps = archive["steps"]
+        .as_array()
+        .context("missing archive steps")?;
+    ensure!(
+        !steps.iter().any(|step| step["kind"] == "current"),
+        "current-state import requires live node verification and cannot be replayed offline"
+    );
+    Ok(())
+}
+
+async fn import_current(
+    url: &str,
+    pool: &PgPool,
+    network: &str,
+    instance: &str,
+    path: &std::path::Path,
+    endpoint: &str,
+    expected_digest: Option<&str>,
+    apply: bool,
+) -> Result<()> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(CURRENT_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let (manifest, digest) =
+        parse_current_manifest(&bytes, network, instance, expected_digest, apply)?;
+    validate_available_families(&mut *pool.acquire().await?, &manifest.outputs).await?;
+    let (floor_hash, floor_score, floor_time, checkpoint, checkpoint_score): (Vec<u8>, i64, i64, Vec<u8>, i64) =
+        sqlx::query_as("SELECT history_start_hash,history_start_score,history_start_ms,checkpoint_hash,checkpoint_score FROM shadow_v2.control WHERE source_validated AND seed_manifest->>'format'='tn10-fresh-dev/1' AND active_plan IS NULL")
+            .fetch_optional(pool).await?.context("current import requires admitted fresh DEV seed with no active plan")?;
+    let mut source = ShadowSource::connect(endpoint, network).await?;
+    let anchor = source
+        .verify_current_outputs(
+            &ChainAnchor {
+                network: network.into(),
+                block_hash: hex::encode(&floor_hash),
+                blue_score: u64::try_from(floor_score)?,
+            },
+            &manifest.outputs,
+        )
+        .await?;
+    ensure!(
+        anchor["time"].as_i64() == Some(floor_time),
+        "source seed floor time mismatch"
+    );
+    let (live_checkpoint, _) = source.fresh_dev_anchor(&hex::encode(&checkpoint)).await?;
+    ensure!(
+        live_checkpoint.blue_score == u64::try_from(checkpoint_score)?,
+        "source checkpoint mismatch"
+    );
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mode": if apply { "apply" } else { "preview" }, "manifestDigest": digest,
+            "status": "verified_preflight", "applied": false,
+            "network": network, "instanceId": instance, "outputs": manifest.outputs.len(),
+            "checkpointHash": hex::encode(&checkpoint), "checkpointScore": checkpoint_score,
+            "historyComplete": false, "coverage": "supplied current outpoints only"
+        }))?
+    );
+    if !apply {
+        return Ok(());
+    }
+    let evidence = serde_json::json!({"manifest": manifest, "outputs": manifest.outputs,
+        "anchor": anchor, "fileDigest": digest,
+        "checkpoint": {"hash": hex::encode(&checkpoint), "score": checkpoint_score}});
+    ensure!(
+        serde_json::to_vec(&evidence)?.len() <= 8 * 1024 * 1024,
+        "current import evidence exceeds 8 MiB"
+    );
+    let mut tx = pool.begin().await?;
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire($1)")
+        .bind(format!("current-import-{}", std::process::id()))
+        .fetch_one(&mut *tx)
+        .await?;
+    let unchanged: bool = sqlx::query_scalar("SELECT active_plan IS NULL AND checkpoint_hash=$1 AND checkpoint_score=$2 AND history_start_hash=$3 AND history_start_score=$4 AND history_start_ms=$5 AND source_validated AND seed_manifest->>'format'='tn10-fresh-dev/1' FROM shadow_v2.control")
+        .bind(&checkpoint).bind(checkpoint_score).bind(&floor_hash).bind(floor_score).bind(floor_time)
+        .fetch_one(&mut *tx).await?;
+    ensure!(
+        unchanged,
+        "current import checkpoint or seed changed during verification"
+    );
+    validate_available_families(&mut *tx, &manifest.outputs).await?;
+    // Existing installations predate the current-step extension. This explicit
+    // command upgrades only the step-kind constraint while holding coordination.
+    sqlx::query("SET LOCAL lock_timeout='5s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout='30s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("ALTER TABLE shadow_v2.steps DROP CONSTRAINT steps_kind_check")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("ALTER TABLE shadow_v2.steps ADD CONSTRAINT steps_kind_check CHECK (kind IN ('apply','remove','anchor','current'))")
+        .execute(&mut *tx).await?;
+    let plan: i64 = sqlx::query_scalar(
+        "SELECT shadow_v2.begin_plan($1,$2,$2,$3,ARRAY['ingestor','projection'],$4)",
+    )
+    .bind(epoch)
+    .bind(&checkpoint)
+    .bind(checkpoint_score)
+    .bind(serde_json::json!([{"kind":"current","evidence":evidence}]))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    apply_plan(url, pool, network, epoch, plan, Some(endpoint)).await?;
+    println!(
+        "{}",
+        serde_json::json!({"status":"published", "applied":true,
+        "planId":plan, "manifestDigest":digest})
+    );
+    Ok(())
+}
+
+/// Called only while the caller holds shadow_v2.fence for this exact plan.
+async fn verify_current_plan(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    network: &str,
+    plan: i64,
+    endpoint: Option<&str>,
+) -> Result<()> {
+    let current: Option<(Value, Vec<u8>, Vec<u8>, i64, i64)> = sqlx::query_as(
+        "SELECT s.evidence,p.base_hash,p.target_hash,p.target_score,p.step_count FROM shadow_v2.steps s JOIN shadow_v2.plans p ON p.id=s.plan_id WHERE s.plan_id=$1 AND s.kind='current'")
+        .bind(plan).fetch_optional(&mut **tx).await?;
+    let Some((evidence, base, target, target_score, count)) = current else {
+        return Ok(());
+    };
+    ensure!(
+        count == 1 && base == target,
+        "current import requires one step at an unchanged checkpoint"
+    );
+    let endpoint = endpoint.context("current import resume requires live node verification")?;
+    let instance: String = sqlx::query_scalar("SELECT instance_id::text FROM shadow_v2.identity")
+        .fetch_one(&mut **tx)
+        .await?;
+    let manifest_bytes = serde_json::to_vec(&evidence["manifest"])?;
+    ensure!(
+        manifest_bytes.len() <= CURRENT_MANIFEST_BYTES,
+        "stored current manifest exceeds byte budget"
+    );
+    let manifest: CurrentImport = serde_json::from_slice(&manifest_bytes)?;
+    validate_current_manifest(&manifest, network, &instance)?;
+    ensure!(
+        evidence["outputs"] == serde_json::to_value(&manifest.outputs)?
+            && evidence["checkpoint"]["hash"] == hex::encode(&base)
+            && evidence["checkpoint"]["score"].as_i64() == Some(target_score),
+        "stored current import plan identity mismatch"
+    );
+    let (floor_hash, floor_score, floor_time): (Vec<u8>, i64, i64) = sqlx::query_as(
+        "SELECT history_start_hash,history_start_score,history_start_ms FROM shadow_v2.control WHERE active_plan=$1 AND checkpoint_hash=$2 AND checkpoint_score=$3 AND source_validated AND seed_manifest->>'format'='tn10-fresh-dev/1'")
+        .bind(plan).bind(&base).bind(target_score).fetch_optional(&mut **tx).await?
+        .context("current import plan no longer matches checkpoint or seed")?;
+    let mut source = ShadowSource::connect(endpoint, network).await?;
+    let anchor = source
+        .verify_current_outputs(
+            &ChainAnchor {
+                network: network.into(),
+                block_hash: hex::encode(&floor_hash),
+                blue_score: u64::try_from(floor_score)?,
+            },
+            &manifest.outputs,
+        )
+        .await?;
+    ensure!(
+        anchor == evidence["anchor"] && anchor["time"].as_i64() == Some(floor_time),
+        "current import seed anchor changed"
+    );
+    let (checkpoint, _) = source.fresh_dev_anchor(&hex::encode(&base)).await?;
+    ensure!(
+        checkpoint.blue_score == u64::try_from(target_score)?,
+        "current import checkpoint changed on source"
+    );
+    sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp(),heartbeat_at=clock_timestamp() WHERE active_plan=$1")
+        .bind(plan).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -324,10 +584,17 @@ async fn cycle(
             .await?;
     }
     coordination.commit().await?;
-    apply_plan(url, pool, network, epoch, plan).await
+    apply_plan(url, pool, network, epoch, plan, Some(endpoint)).await
 }
 
-async fn apply_plan(url: &str, pool: &PgPool, network: &str, epoch: i64, plan: i64) -> Result<()> {
+async fn apply_plan(
+    url: &str,
+    pool: &PgPool,
+    network: &str,
+    epoch: i64,
+    plan: i64,
+    endpoint: Option<&str>,
+) -> Result<()> {
     let (status, cursor, count): (String, i64, i64) =
         sqlx::query_as("SELECT status,cursor,step_count FROM shadow_v2.plans WHERE id=$1")
             .bind(plan)
@@ -335,6 +602,15 @@ async fn apply_plan(url: &str, pool: &PgPool, network: &str, epoch: i64, plan: i
             .await?;
     // A crash after seal needs no reapplication. Acquire preserves the seal.
     if status != "sealed" {
+        // A resumed current import cannot rely on its old node observation.
+        let mut verification = pool.begin().await?;
+        sqlx::query("SELECT shadow_v2.fence($1,$2)")
+            .bind(epoch)
+            .bind(plan)
+            .execute(&mut *verification)
+            .await?;
+        verify_current_plan(&mut verification, network, plan, endpoint).await?;
+        verification.commit().await?;
         let writer_pool = shadow::writer_pool(url, epoch, plan).await?;
         let writer = PgPersister::for_wrpc(writer_pool.clone(), network.to_owned())?
             .with_bounded_writer_lock_wait();
@@ -366,6 +642,8 @@ async fn apply_plan(url: &str, pool: &PgPool, network: &str, epoch: i64, plan: i
         let revision: i64 = sqlx::query_scalar("SELECT revision FROM shadow_v2.control")
             .fetch_one(&mut *tx)
             .await?;
+        // Hold the coordination fence across this final node observation and seal.
+        verify_current_plan(&mut tx, network, plan, endpoint).await?;
         sqlx::query("SELECT shadow_v2.publish($1,$2,$3)")
             .bind(epoch)
             .bind(plan)
@@ -432,4 +710,122 @@ async fn project(pool: &PgPool) -> Result<()> {
         repo::backfill_kcc20_owner_action_history_batch(pool, 500).await?;
     }
     anyhow::bail!("owner history projection pass budget exceeded; resume required")
+}
+
+#[cfg(test)]
+mod current_import_tests {
+    use super::*;
+
+    #[test]
+    fn import_current_defaults_to_preview() {
+        let cli = Cli::try_parse_from([
+            "tn10-shadow-indexer",
+            "--database-url",
+            "postgres://unused/test",
+            "--instance-id",
+            "example",
+            "import-current",
+            "--manifest",
+            "import.json",
+            "--wrpc-url",
+            "ws://localhost:17110",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::ImportCurrent {
+                apply: false,
+                expected_digest: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn current_manifest_requires_exact_digest_for_apply() {
+        let bytes = br#"{"format":"tn10-current-import/1","network":"testnet-10","instanceId":"example","outputs":[]}"#;
+        assert!(
+            parse_current_manifest(bytes, "testnet-10", "example", None, true)
+                .unwrap_err()
+                .to_string()
+                .contains("requires --expected-digest")
+        );
+        assert!(parse_current_manifest(
+            bytes,
+            "testnet-10",
+            "example",
+            Some(&"00".repeat(32)),
+            true
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("digest mismatch"));
+        let digest = hex::encode(tn12_indexer_core::blake2b_256(bytes));
+        // The exact digest passes admission and reaches output validation.
+        assert!(
+            parse_current_manifest(bytes, "testnet-10", "example", Some(&digest), true)
+                .unwrap_err()
+                .to_string()
+                .contains("1..256 outputs")
+        );
+    }
+
+    #[test]
+    fn current_manifest_rejects_wrong_scope_unknown_fields_and_oversize() {
+        let manifest = serde_json::json!({"format":"tn10-current-import/1",
+            "network":"testnet-10","instanceId":"example","outputs":[]});
+        for (field, changed) in [
+            ("format", "other"),
+            ("network", "mainnet"),
+            ("instanceId", "other"),
+        ] {
+            let mut altered = manifest.clone();
+            altered[field] = Value::String(changed.into());
+            assert!(parse_current_manifest(
+                &serde_json::to_vec(&altered).unwrap(),
+                "testnet-10",
+                "example",
+                None,
+                false
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("mismatch"));
+        }
+        let mut unknown = manifest;
+        unknown["trustMe"] = Value::Bool(true);
+        assert!(parse_current_manifest(
+            &serde_json::to_vec(&unknown).unwrap(),
+            "testnet-10",
+            "example",
+            None,
+            false
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("unknown field"));
+        assert!(parse_current_manifest(
+            &vec![b' '; CURRENT_MANIFEST_BYTES + 1],
+            "testnet-10",
+            "example",
+            None,
+            false
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("exceeds 4 MiB"));
+    }
+
+    #[test]
+    fn offline_replay_rejects_current_import_steps() {
+        assert!(reject_current_replay(
+            &serde_json::json!({"steps":[{"kind":"current","evidence":{}}]})
+        )
+        .is_err());
+        assert!(reject_current_replay(
+            &serde_json::json!({"steps":[{"kind":"apply","evidence":{}}]})
+        )
+        .is_ok());
+        assert!(reject_current_replay(&serde_json::json!({})).is_err());
+    }
 }

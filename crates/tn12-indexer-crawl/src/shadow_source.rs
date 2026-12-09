@@ -12,9 +12,10 @@ use kaspa_rpc_core::api::ops::RpcApiOps;
 use kaspa_wrpc_client::prelude::*;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
 };
+use tn12_indexer_db::persist::current_import::CurrentOutput;
 use tokio_tungstenite::{
     tungstenite::{protocol::WebSocketConfig, Message},
     MaybeTlsStream, WebSocketStream,
@@ -25,6 +26,7 @@ use workflow_serializer::prelude::Serializable;
 const FRAME_BYTES: usize = 8 * 1024 * 1024;
 const FETCH_BYTES: usize = 64 * 1024 * 1024;
 const FETCH_BLOCKS: usize = 256;
+const CURRENT_ADDRESSES: usize = 256;
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub struct ShadowSource {
@@ -52,6 +54,97 @@ fn schedule_body(
         );
         scheduled.insert(hash);
         queue.push_back(hash);
+    }
+    Ok(())
+}
+
+fn current_addresses(outputs: &[CurrentOutput]) -> Result<Vec<RpcAddress>> {
+    ensure!(
+        !outputs.is_empty() && outputs.len() <= crate::bounded_notification::MAX_CURRENT_UTXOS,
+        "current import output count outside limits"
+    );
+    let mut addresses = BTreeSet::new();
+    let mut outpoints = BTreeSet::new();
+    for output in outputs {
+        ensure!(
+            output.address.len() <= 128,
+            "current import address too long"
+        );
+        let address = RpcAddress::try_from(output.address.as_str())?;
+        ensure!(
+            address.prefix == Prefix::Testnet,
+            "current import requires TN10 addresses"
+        );
+        ensure!(
+            output.txid.len() == 64 && output.covenant_id.len() == 64,
+            "invalid current import hash length"
+        );
+        let txid: RpcHash = output.txid.parse()?;
+        let _: RpcHash = output.covenant_id.parse()?;
+        ensure!(
+            outpoints.insert((txid, output.vout)),
+            "duplicate current import outpoint"
+        );
+        addresses.insert(address);
+        ensure!(
+            addresses.len() <= CURRENT_ADDRESSES,
+            "current import address limit exceeded"
+        );
+    }
+    Ok(addresses.into_iter().collect())
+}
+
+fn match_current_outputs(
+    outputs: &[CurrentOutput],
+    entries: &[RpcUtxosByAddressesEntry],
+    floor_daa_score: u64,
+) -> Result<()> {
+    ensure!(
+        entries.len() <= crate::bounded_notification::MAX_CURRENT_UTXOS,
+        "current UTXO response limit exceeded"
+    );
+    let mut by_outpoint = BTreeMap::new();
+    for entry in entries {
+        ensure!(
+            by_outpoint
+                .insert((entry.outpoint.transaction_id, entry.outpoint.index), entry)
+                .is_none(),
+            "duplicate node UTXO outpoint"
+        );
+    }
+    for output in outputs {
+        let txid: RpcHash = output.txid.parse()?;
+        let covenant_id: RpcHash = output.covenant_id.parse()?;
+        let entry = by_outpoint
+            .get(&(txid, output.vout))
+            .context("import outpoint is not currently unspent")?;
+        let utxo = &entry.utxo_entry;
+        ensure!(
+            entry.address.as_ref().map(ToString::to_string).as_deref()
+                == Some(output.address.as_str()),
+            "current import address mismatch"
+        );
+        ensure!(
+            utxo.amount == output.amount,
+            "current import amount mismatch"
+        );
+        ensure!(
+            utxo.script_public_key.version() == 0
+                && hex::encode(utxo.script_public_key.script()) == output.script_public_key,
+            "current import script mismatch"
+        );
+        ensure!(
+            utxo.covenant_id == Some(covenant_id),
+            "current import covenant mismatch"
+        );
+        ensure!(
+            utxo.block_daa_score == output.block_daa_score,
+            "current import DAA mismatch"
+        );
+        ensure!(
+            output.block_daa_score < floor_daa_score,
+            "current import output is not older than the seed floor"
+        );
     }
     Ok(())
 }
@@ -186,6 +279,54 @@ impl ShadowSource {
             },
             block.header.timestamp,
         ))
+    }
+
+    /// Authenticate a bounded current-state import without inventing historical
+    /// acceptance. This proves only the supplied outpoints, not wallet coverage.
+    pub async fn verify_current_outputs(
+        &mut self,
+        anchor: &ChainAnchor,
+        outputs: &[CurrentOutput],
+    ) -> Result<Value> {
+        ensure!(
+            self.network == "testnet-10" && anchor.network == self.network,
+            "current import requires TN10"
+        );
+        let addresses = current_addresses(outputs)?;
+        self.bytes = 0;
+        let block = self.block(&anchor.block_hash).await?;
+        ensure!(
+            block.header.blue_score == anchor.blue_score,
+            "source checkpoint score mismatch"
+        );
+        let chain: Serializable<GetVirtualChainFromBlockResponse> = self
+            .call(
+                RpcApiOps::GetVirtualChainFromBlock,
+                Serializable(GetVirtualChainFromBlockRequest::new(
+                    anchor.block_hash.parse()?,
+                    false,
+                    Some(10),
+                )),
+            )
+            .await?;
+        ensure!(
+            chain.0.removed_chain_block_hashes.is_empty(),
+            "current import floor is not on the selected chain"
+        );
+        let response: Serializable<GetUtxosByAddressesResponse> = self
+            .call(
+                RpcApiOps::GetUtxosByAddresses,
+                Serializable(GetUtxosByAddressesRequest::new(addresses)),
+            )
+            .await?;
+        match_current_outputs(outputs, &response.0.entries, block.header.daa_score)?;
+        Ok(json!({
+            "hash": block.header.hash.to_string(),
+            "score": block.header.blue_score,
+            "time": block.header.timestamp,
+            "daa": block.header.daa_score,
+            "parents": block.header.parents_by_level.first().map(|parents| parents.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default()
+        }))
     }
 
     /// Complete a bounded, source-ordered plan before its first state change.
@@ -336,6 +477,42 @@ mod tests {
     fn hash(n: u8) -> RpcHash {
         hex::encode([n; 32]).parse().unwrap()
     }
+    fn current_fixture(n: u8) -> (CurrentOutput, RpcUtxosByAddressesEntry) {
+        let address = RpcAddress::new(
+            Prefix::Testnet,
+            kaspa_addresses::Version::ScriptHash,
+            &[n; 32],
+        );
+        let mut script = vec![0xaa, 0x20];
+        script.extend([n; 32]);
+        script.push(0x87);
+        let output = CurrentOutput {
+            txid: hash(n).to_string(),
+            vout: 0,
+            covenant_id: hash(9).to_string(),
+            address: address.to_string(),
+            amount: 1000,
+            script_public_key: hex::encode(&script),
+            block_daa_score: 0,
+            redeem_script_hex: "01".into(),
+            extension: None,
+        };
+        let entry = RpcUtxosByAddressesEntry {
+            address: Some(address),
+            outpoint: RpcTransactionOutpoint {
+                transaction_id: hash(n),
+                index: 0,
+            },
+            utxo_entry: RpcUtxoEntry::new(
+                1000,
+                kaspa_consensus_core::tx::ScriptPublicKey::from_vec(0, script),
+                0,
+                false,
+                Some(hash(9)),
+            ),
+        };
+        (output, entry)
+    }
     fn block(n: u8) -> RpcBlock {
         let h = hash(n);
         let parent = hash(n.saturating_sub(1));
@@ -414,6 +591,79 @@ mod tests {
     }
 
     #[test]
+    fn current_output_admission_requires_bounded_unique_tn10_outpoints() {
+        assert!(current_addresses(&[]).is_err());
+        assert_eq!(current_addresses(&[current_fixture(8).0]).unwrap().len(), 1);
+        assert!(current_addresses(&[current_fixture(8).0, current_fixture(8).0]).is_err());
+        let mut wrong_network = current_fixture(8).0;
+        wrong_network.address = RpcAddress::new(
+            Prefix::Mainnet,
+            kaspa_addresses::Version::ScriptHash,
+            &[8; 32],
+        )
+        .to_string();
+        assert!(current_addresses(&[wrong_network]).is_err());
+        let outputs = (0..=crate::bounded_notification::MAX_CURRENT_UTXOS)
+            .map(|_| current_fixture(8).0)
+            .collect::<Vec<_>>();
+        assert!(current_addresses(&outputs)
+            .unwrap_err()
+            .to_string()
+            .contains("count outside limits"));
+        let mut outputs = (0..=255).map(|n| current_fixture(n).0).collect::<Vec<_>>();
+        let mut extra = current_fixture(8).0;
+        extra.vout = 1;
+        let mut payload = [8; 32];
+        payload[0] = 9;
+        extra.address = RpcAddress::new(
+            Prefix::Testnet,
+            kaspa_addresses::Version::ScriptHash,
+            &payload,
+        )
+        .to_string();
+        outputs.push(extra);
+        assert!(current_addresses(&outputs)
+            .unwrap_err()
+            .to_string()
+            .contains("address limit"));
+    }
+
+    #[test]
+    fn current_outputs_require_exact_live_bindings_and_pre_seed_age() {
+        let (output, entry) = current_fixture(8);
+        match_current_outputs(&[output], &[entry], 1).unwrap();
+        for field in 0..8 {
+            let (output, mut entry) = current_fixture(8);
+            match field {
+                0 => entry.outpoint.index += 1,
+                1 => entry.utxo_entry.amount += 1,
+                2 => entry.utxo_entry.script_public_key.version = 1,
+                3 => {
+                    entry.utxo_entry.script_public_key =
+                        kaspa_consensus_core::tx::ScriptPublicKey::from_vec(0, vec![1])
+                }
+                4 => entry.utxo_entry.covenant_id = Some(hash(7)),
+                5 => entry.utxo_entry.covenant_id = None,
+                6 => entry.utxo_entry.block_daa_score += 1,
+                _ => entry.address = None,
+            }
+            assert!(
+                match_current_outputs(&[output], &[entry], 1).is_err(),
+                "field {field}"
+            );
+        }
+        let (output, entry) = current_fixture(8);
+        assert!(match_current_outputs(&[output], &[entry], 0).is_err());
+        assert!(match_current_outputs(&[current_fixture(8).0], &[], 1).is_err());
+        assert!(match_current_outputs(
+            &[current_fixture(8).0],
+            &[current_fixture(8).1, current_fixture(8).1],
+            1
+        )
+        .is_err());
+    }
+
+    #[test]
     fn shadow_response_preflight_accepts_pinned_serializers_and_rejects_truncation() {
         let chain = GetVirtualChainFromBlockResponse::new(
             vec![hash(1)],
@@ -442,6 +692,13 @@ mod tests {
                 RpcApiOps::GetVirtualChainFromBlock,
                 borsh::to_vec(&Ok::<_, workflow_rpc::error::ServerError>(Serializable(
                     chain,
+                )))
+                .unwrap(),
+            ),
+            (
+                RpcApiOps::GetUtxosByAddresses,
+                borsh::to_vec(&Ok::<_, workflow_rpc::error::ServerError>(Serializable(
+                    GetUtxosByAddressesResponse::new(vec![current_fixture(8).1]),
                 )))
                 .unwrap(),
             ),
@@ -503,6 +760,22 @@ mod tests {
                             Serializable::<GetBlockRequest>::try_from_slice(wire).unwrap();
                         let n = (0..=4).find(|n| hash(*n) == request.0.hash).unwrap();
                         response(id, op, Serializable(GetBlockResponse { block: block(n) }))
+                    }
+                    RpcApiOps::GetUtxosByAddresses => {
+                        let request =
+                            Serializable::<GetUtxosByAddressesRequest>::try_from_slice(wire)
+                                .unwrap();
+                        assert_eq!(
+                            request.0.addresses,
+                            vec![current_fixture(8).1.address.unwrap()]
+                        );
+                        response(
+                            id,
+                            op,
+                            Serializable(GetUtxosByAddressesResponse::new(vec![
+                                current_fixture(8).1,
+                            ])),
+                        )
                     }
                     _ => panic!("unexpected source operation"),
                 };
@@ -586,6 +859,34 @@ mod tests {
                 assert_eq!(time, 1000);
             }
             task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn current_import_verifies_source_floor_and_live_utxos() {
+        for (removed, score) in [(false, 1), (true, 1), (false, 999)] {
+            let (endpoint, task) = node_with_removal("testnet-10", removed).await;
+            let mut source = ShadowSource::connect(&endpoint, "testnet-10")
+                .await
+                .unwrap();
+            let anchor = ChainAnchor {
+                network: "testnet-10".into(),
+                block_hash: hash(1).to_string(),
+                blue_score: score,
+            };
+            let result = source
+                .verify_current_outputs(&anchor, &[current_fixture(8).0])
+                .await;
+            if removed || score != 1 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    json!({"hash":hash(1).to_string(),"score":1,"time":1000,"daa":1,"parents":[hash(0).to_string()]})
+                );
+            }
+            drop(source);
+            task.await.unwrap();
         }
     }
 }
