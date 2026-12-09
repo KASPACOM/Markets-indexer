@@ -1,0 +1,27 @@
+name: Token recovery tools
+'on':
+  push:
+    branches: [test/token-recovery-rehearsal, develop]
+    paths: ['scripts/recovery/**', '.github/workflows/recovery-tools.yml']
+  pull_request:
+    paths: ['scripts/recovery/**', '.github/workflows/recovery-tools.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Record runtimes and revision
+        run: |
+          python3 --version
+          node --version
+          git rev-parse HEAD
+      - name: Validate scripts and test recovery boundaries
+        run: |
+          python3 -m py_compile scripts/recovery/prepare.py scripts/recovery/rehearse.py
+          node --check scripts/recovery/collect-token.cjs
+          python3 -m unittest discover -s scripts/recovery -p 'test_*.py' -v
+          node --test scripts/recovery/test_collect.cjs
