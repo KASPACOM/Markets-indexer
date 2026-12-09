@@ -23,6 +23,17 @@ covenant parents are present and earlier pending dependencies have resolved.
 Missing covenant state still rejects admission. Regression coverage must include
 root repair, descendant replay, duplicate execution and descendant removal.
 
+The opt-in `run --repair-candidates 16` scans a bounded pending page every five
+seconds between successful live cycles. Its cursor skips ineligible roots; at
+most one repair runs before normal node reconciliation. Missing evidence is an
+explicit ineligible result. Database and integrity failures remain errors.
+Preview and source validation each have a three-second timeout before admission.
+Admitted plans use the existing SQL/projection bounds rather than a whole-plan
+timeout that could strand ownership. Interpretation failures roll back semantic
+effects and retain the obligation. Automatic scans park that decoder revision
+until the decoder changes; manual reviewed repair remains available. This avoids
+allocating repeated immutable evidence for a permanently failing interpretation.
+
 No network fetching occurs under a database writer lock. SQL, ownership,
 integrity and capacity failures remain explicit. Expected unsupported candidates
 fail admission without creating an active plan. The normal ingestion cursor is
@@ -34,6 +45,6 @@ then resume live intake. Retention and admission share the permanent control loc
 
 This lane does not resolve old P2SH state, before-start funding without retained
 source receipts, or complete global balances for old tokens. Those limitations
-remain visible. New-token-only scope versus recovery of old current balances is
-a separate product decision; do not remove the global completeness fence merely
-because ordinary funding repairs pass.
+remain visible. The separate DEV incomplete-read flag remains an explicit coverage exception;
+repair does not silently widen completeness claims. No fee-ticket or KCOM V3
+decoder/history behavior changes in this work.

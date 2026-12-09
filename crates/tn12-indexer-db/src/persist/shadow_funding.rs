@@ -24,6 +24,10 @@ pub(super) async fn hydrate(
     body: &mut RestTransaction,
     supplied: Option<&Value>,
 ) -> Result<Vec<Value>> {
+    anyhow::ensure!(
+        body.inputs.len() <= 256,
+        "repair input lookup budget exceeded"
+    );
     let needs: Vec<bool> = body
         .inputs
         .iter()
@@ -97,39 +101,63 @@ pub(super) async fn hydrate(
 }
 
 impl PgPersister {
+    /// Bounded scan cursor skips ineligible roots without starving later work.
+    pub async fn shadow_identity_repair_candidates(
+        &self,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String)>> {
+        anyhow::ensure!(
+            (1..=32).contains(&limit),
+            "repair candidate limit must be 1..32"
+        );
+        Ok(sqlx::query_as("SELECT sequence,encode(txid,'hex') FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%' AND next_retry_at_ms<=(extract(epoch FROM clock_timestamp())*1000)::bigint AND last_attempt_revision IS DISTINCT FROM $3 AND sequence>$1 AND blue_score<=(SELECT checkpoint_score-1000 FROM shadow_v2.control WHERE active_plan IS NULL) ORDER BY sequence LIMIT $2")
+            .bind(after).bind(i64::try_from(limit)?).bind(format!("shadow-repair:{}", tn12_indexer_decoder::revision())).fetch_all(&self.pool).await?)
+    }
+
     /// Preview only. Caller must install the immutable proof in a new V2 plan.
     pub async fn prepare_shadow_funding_repair(&self, txid: &str) -> Result<Value> {
+        self.preview_shadow_identity_repair(txid)
+            .await?
+            .context("transaction is not currently eligible for retained-evidence repair")
+    }
+
+    /// Missing evidence or an earlier dependency is an expected ineligible
+    /// candidate. Database, integrity and resource errors remain errors.
+    pub async fn preview_shadow_identity_repair(&self, txid: &str) -> Result<Option<Value>> {
         let mut tx = self.pool.begin().await?;
         Self::set_persist_query_limits(&mut tx).await?;
-        let (raw, sequence): (Value, i64) = sqlx::query_as("SELECT d.raw_transaction,d.sequence FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block WHERE d.txid=$1 AND d.status='pending' AND d.reason LIKE 'identity_dependency:%'")
-            .bind(hex::decode(txid)?).fetch_one(&mut *tx).await?;
+        let candidate: Option<(Value, i64)> = sqlx::query_as("SELECT d.raw_transaction,d.sequence FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block WHERE d.txid=$1 AND d.status='pending' AND d.reason LIKE 'identity_dependency:%'")
+            .bind(hex::decode(txid)?).fetch_optional(&mut *tx).await?;
+        let Some((raw, sequence)) = candidate else {
+            return Ok(None);
+        };
         let mut body: RestTransaction = serde_json::from_value(raw.clone())?;
         let proofs = hydrate(&mut tx, &mut body, None).await?;
         // A descendant can become replayable after its covenant parent is
         // repaired without needing any additional ordinary funding proof.
-        anyhow::ensure!(
-            shadow_identity::missing_parent(&mut tx, &body)
-                .await?
-                .is_none(),
-            "unresolved covenant identity remains; not a funding-only repair"
-        );
+        if shadow_identity::missing_parent(&mut tx, &body)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
         let families = deferred_decode::families(&mut tx, std::slice::from_ref(&body)).await?;
-        anyhow::ensure!(
-            !deferred_decode::pending_dependency(
-                &mut tx,
-                std::slice::from_ref(&body),
-                &families,
-                Some(sequence)
-            )
-            .await?,
-            "earlier pending dependency remains"
-        );
-        anyhow::ensure!(
-            deferred_decode::unsupported_reason(&body, &self.decoders).is_none(),
-            "decoder still does not support this transaction"
-        );
+        if deferred_decode::pending_dependency(
+            &mut tx,
+            std::slice::from_ref(&body),
+            &families,
+            Some(sequence),
+        )
+        .await?
+            || deferred_decode::unsupported_reason(&body, &self.decoders).is_some()
+        {
+            return Ok(None);
+        }
         tx.rollback().await?;
-        Ok(serde_json::json!({"kind":"funding_repair","evidence":{"body":raw,"parents":proofs}}))
+        Ok(Some(
+            serde_json::json!({"kind":"funding_repair","evidence":{"body":raw,"parents":proofs}}),
+        ))
     }
 
     pub(super) async fn apply_shadow_funding_repair(
@@ -162,7 +190,40 @@ impl PgPersister {
                 .is_none(),
             "repair still has unresolved covenant identity"
         );
-        self.persist_tx_effects(conn, &body, None, true, None)
+        sqlx::query("SAVEPOINT shadow_repair_decode")
+            .execute(&mut **conn)
+            .await?;
+        match self.persist_tx_effects(conn, &body, None, true, None).await {
+            Err(error)
+                if error
+                    .downcast_ref::<tn12_indexer_decoder::InterpretationFailure>()
+                    .is_some()
+                    && error
+                        .downcast_ref::<tn12_indexer_decoder::IntegrityFailure>()
+                        .is_none() =>
+            {
+                sqlx::query("ROLLBACK TO SAVEPOINT shadow_repair_decode")
+                    .execute(&mut **conn)
+                    .await?;
+                // Preserve raw evidence and completeness fences. Semantic writes
+                // and undo were rolled back. Park this decoder revision so repeated
+                // no-progress plans cannot exhaust the retained evidence budget.
+                sqlx::query("UPDATE indexer_deferred_decodes SET attempts=attempts+1,next_retry_at_ms=0,last_error=$2,last_attempt_revision=$3 WHERE txid=$1 AND status='pending'")
+                    .bind(&txid).bind(format!("{error:#}").chars().take(2000).collect::<String>())
+                    .bind(format!("shadow-repair:{}", tn12_indexer_decoder::revision()))
+                    .execute(&mut **conn).await?;
+                sqlx::query("RELEASE SAVEPOINT shadow_repair_decode")
+                    .execute(&mut **conn)
+                    .await?;
+                tracing::warn!(txid=%body.transaction_id,"repair interpretation remains pending; unrelated ingestion continues");
+                return Ok(());
+            }
+            other => {
+                other?;
+            }
+        }
+        sqlx::query("RELEASE SAVEPOINT shadow_repair_decode")
+            .execute(&mut **conn)
             .await?;
         let changed = sqlx::query("UPDATE indexer_deferred_decodes SET status='resolved',resolved_at_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint WHERE txid=$1 AND block_hash=$2 AND status='pending' AND decoded_at_ms IS NOT NULL")
             .bind(txid).bind(block).execute(&mut **conn).await?.rows_affected();

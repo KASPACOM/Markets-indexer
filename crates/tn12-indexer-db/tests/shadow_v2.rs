@@ -676,6 +676,206 @@ async fn finish_repair_fixture(pool: &PgPool, epoch: i64, plan: i64) {
         .await
         .unwrap();
 }
+
+struct RepairParser;
+impl tn12_indexer_decoder::TemplateDecoder for RepairParser {
+    fn template(&self) -> tn12_indexer_core::KnownTemplate {
+        tn12_indexer_core::KnownTemplate::TimeLockVault
+    }
+    fn script_hash(&self) -> [u8; 32] {
+        tn12_indexer_core::blake2b_256(&[0x51])
+    }
+    fn matches_reveal_script(&self, reveal: &[u8]) -> bool {
+        reveal == [0x51]
+    }
+    fn decode_constructor(&self, _: &[u8]) -> anyhow::Result<Value> {
+        anyhow::bail!("fixture repair interpretation is unavailable")
+    }
+    fn decode_state(&self, bytes: &[u8]) -> anyhow::Result<Value> {
+        self.decode_constructor(bytes)
+    }
+    fn decode_action(&self, _: &[u8]) -> Option<String> {
+        Some("spend".into())
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn repair_interpretation_failure_preserves_pending_and_allows_next_live_plan(pool: PgPool) {
+    use tn12_indexer_core::RestTxInput;
+    let mut parent = identity_body(1, None);
+    parent.outputs[0].script_public_key = format!(
+        "aa20{}87",
+        hex::encode(tn12_indexer_core::blake2b_256(&[0x51]))
+    );
+    let mut funding = identity_body(2, None);
+    funding.version = 0;
+    funding.subnetwork_id = "0100000000000000000000000000000000000000".into();
+    funding.outputs[0].script_public_key = format!("20{}ac", "71".repeat(32));
+    let mut child = identity_body(3, Some(1));
+    child.inputs[0].previous_outpoint_script = Some(parent.outputs[0].script_public_key.clone());
+    child.inputs[0].previous_outpoint_amount = Some(1);
+    child.inputs[0].signature_script = "0151".into();
+    child.inputs.push(RestTxInput {
+        previous_outpoint_hash: funding.transaction_id.clone(),
+        previous_outpoint_index: "0".into(),
+        ..Default::default()
+    });
+    let (epoch, plan) = identity_plan(&pool, &[parent.clone(), funding, child.clone()]).await;
+    let writer = PgPersister::new(pool.clone());
+    for cursor in 0..3 {
+        writer.apply_shadow_step(epoch, plan, cursor).await.unwrap();
+    }
+    finish_repair_fixture(&pool, epoch, plan).await;
+    let before = state(&pool).await;
+    let step = writer
+        .prepare_shadow_funding_repair(&child.transaction_id)
+        .await
+        .unwrap();
+    let (epoch, plan) = funding_repair_plan(&pool, step).await;
+    let mut registry = tn12_indexer_decoder::registry::DecoderRegistry::new();
+    registry.register(std::sync::Arc::new(RepairParser));
+    let broken = PgPersister::with_decoders(pool.clone(), registry);
+    assert!(broken.apply_shadow_step(epoch, plan, 0).await.unwrap());
+    assert!(!broken.apply_shadow_step(epoch, plan, 0).await.unwrap());
+    assert_eq!(
+        state(&pool).await,
+        before,
+        "failed replay must roll back semantic effects and parent spends"
+    );
+    let retry: (String, i64, bool, bool) = sqlx::query_as("SELECT status,attempts,next_retry_at_ms>(extract(epoch FROM clock_timestamp())*1000)::bigint,decoded_at_ms IS NULL FROM indexer_deferred_decodes WHERE txid=$1")
+        .bind(hex::decode(&child.transaction_id).unwrap()).fetch_one(&pool).await.unwrap();
+    assert_eq!(retry, ("pending".into(), 1, false, true));
+    let actions: i64 = sqlx::query_scalar("SELECT count(*) FROM covenant_actions WHERE txid=$1")
+        .bind(hex::decode(&child.transaction_id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(actions, 0);
+    finish_repair_fixture(&pool, epoch, plan).await;
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=1020")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let parked: String = sqlx::query_scalar(
+        "SELECT last_attempt_revision FROM indexer_deferred_decodes WHERE txid=$1",
+    )
+    .bind(hex::decode(&child.transaction_id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        parked,
+        format!("shadow-repair:{}", tn12_indexer_decoder::revision())
+    );
+    for _ in 0..3 {
+        assert!(
+            writer
+                .shadow_identity_repair_candidates(0, 32)
+                .await
+                .unwrap()
+                .is_empty(),
+            "unchanged interpretation failures must not allocate repeated durable repair plans"
+        );
+    }
+    let unrelated = identity_body(4, None);
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('after-pending-repair')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,21,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control")
+        .bind(epoch).bind(vec![21u8;32]).bind(json!([{"kind":"apply","evidence":unrelated}])).fetch_one(&pool).await.unwrap();
+    assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
+    assert!(writer.has_utxo(&unrelated.transaction_id, 0).await.unwrap());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT status FROM indexer_deferred_decodes WHERE txid=$1"
+        )
+        .bind(hex::decode(&child.transaction_id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        "pending"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn bounded_repair_scan_skips_missing_roots_and_waits_for_maturity(pool: PgPool) {
+    let unresolved = identity_body(2, Some(99));
+    let mut funding = identity_body(1, None);
+    funding.version = 0;
+    funding.subnetwork_id = "0100000000000000000000000000000000000000".into();
+    funding.outputs[0].script_public_key = format!("20{}ac", "71".repeat(32));
+    let mut repairable = identity_body(3, Some(1));
+    repairable.inputs[0].previous_outpoint_script = None;
+    let (epoch, plan) =
+        identity_plan(&pool, &[unresolved.clone(), funding, repairable.clone()]).await;
+    let writer = PgPersister::new(pool.clone());
+    for ordinal in 0..3 {
+        writer
+            .apply_shadow_step(epoch, plan, ordinal)
+            .await
+            .unwrap();
+    }
+    assert!(
+        writer
+            .shadow_identity_repair_candidates(0, 1)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no candidate may interrupt an active plan"
+    );
+    finish_repair_fixture(&pool, epoch, plan).await;
+    assert!(
+        writer
+            .shadow_identity_repair_candidates(0, 1)
+            .await
+            .unwrap()
+            .is_empty(),
+        "recent transactions must mature before repair"
+    );
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=2000")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let first = writer
+        .shadow_identity_repair_candidates(0, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].1, unresolved.transaction_id);
+    assert!(writer
+        .preview_shadow_identity_repair(&first[0].1)
+        .await
+        .unwrap()
+        .is_none());
+    let second = writer
+        .shadow_identity_repair_candidates(first[0].0, 1)
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].1, repairable.transaction_id);
+    assert!(writer
+        .preview_shadow_identity_repair(&second[0].1)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(writer
+        .shadow_identity_repair_candidates(second[0].0, 1)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(writer
+        .shadow_identity_repair_candidates(0, 33)
+        .await
+        .is_err());
+    assert!(
+        writer
+            .preview_shadow_identity_repair("invalid-id")
+            .await
+            .is_err(),
+        "malformed evidence must not be classified as an ineligible candidate"
+    );
+}
 #[sqlx::test(migrations = "./migrations")]
 async fn missing_p2sh_identity_is_not_a_funding_repair(pool: PgPool) {
     let (epoch, plan) = identity_plan(&pool, &[identity_body(2, Some(1))]).await;

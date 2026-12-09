@@ -59,6 +59,9 @@ enum Command {
         batch_blocks: usize,
         #[arg(long)]
         once: bool,
+        /// Scan up to this many pending identities between live cycles (0 disables).
+        #[arg(long, default_value_t = 0)]
+        repair_candidates: usize,
     },
 }
 #[tokio::main]
@@ -196,61 +199,7 @@ async fn main() -> Result<()> {
             apply_plan(&cli.database_url, &pool, &cli.network, epoch, plan).await?;
         }
         Command::RepairFunding { wrpc_url, txid } => {
-            let (active, hash, score, revision): (Option<i64>,Vec<u8>,i64,i64) = sqlx::query_as(
-                "SELECT active_plan,checkpoint_hash,checkpoint_score,revision FROM shadow_v2.control")
-                .fetch_one(&pool).await?;
-            ensure!(
-                active.is_none(),
-                "drain the existing ingestion plan before funding repair"
-            );
-            let writer = PgPersister::for_wrpc(pool.clone(), cli.network.clone())?;
-            let step = writer.prepare_shadow_funding_repair(&txid).await?;
-            let child_score = step["evidence"]["body"]["accepting_block_blue_score"]
-                .as_i64()
-                .context("missing repair score")?;
-            ensure!(
-                score.saturating_sub(child_score) >= 1000,
-                "funding repair requires a mature transaction"
-            );
-            let mut source = ShadowSource::connect(&wrpc_url, &cli.network).await?;
-            let (anchor, _) = source.fresh_dev_anchor(&hex::encode(&hash)).await?;
-            ensure!(
-                anchor.blue_score == u64::try_from(score)?,
-                "repair checkpoint differs from source"
-            );
-            let mut tx = pool.begin().await?;
-            let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire($1)")
-                .bind(format!("funding-repair-{}", std::process::id()))
-                .fetch_one(&mut *tx)
-                .await?;
-            let unchanged: bool = sqlx::query_scalar("SELECT active_plan IS NULL AND checkpoint_hash=$1 AND revision=$2 FROM shadow_v2.control")
-                .bind(&hash).bind(revision).fetch_one(&mut *tx).await?;
-            ensure!(unchanged, "state changed during funding repair admission");
-            let retention_pins: bool = sqlx::query_scalar("SELECT position('funding_repair' in pg_get_functiondef('shadow_v2.immutable_record()'::regprocedure)) > 0")
-                .fetch_one(&mut *tx).await?;
-            ensure!(
-                retention_pins,
-                "install updated retention guards before funding repair"
-            );
-            // Retention takes this same control lock; repeat the full preview
-            // so pruned proofs cannot enter an unrecoverable active plan.
-            let checked = writer.prepare_shadow_funding_repair(&txid).await?;
-            ensure!(checked == step, "funding proof changed during admission");
-
-            let plan: i64 = sqlx::query_scalar(
-                "SELECT shadow_v2.begin_plan($1,$2,$2,$3,ARRAY['ingestor','projection'],$4)",
-            )
-            .bind(epoch)
-            .bind(hash)
-            .bind(score)
-            .bind(serde_json::json!([step]))
-            .fetch_one(&mut *tx)
-            .await?;
-            sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()")
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            apply_plan(&cli.database_url, &pool, &cli.network, epoch, plan).await?;
+            repair_funding(&cli.database_url, &pool, &cli.network, &wrpc_url, &txid).await?;
         }
         Command::Run {
             wrpc_url,
@@ -258,7 +207,9 @@ async fn main() -> Result<()> {
             poll_ms,
             batch_blocks,
             once,
+            repair_candidates,
         } => {
+            ensure!(repair_candidates <= 32, "repair-candidates must be 0..32");
             ensure!(
                 (100..=60_000).contains(&poll_ms),
                 "poll-ms must be 100..60000"
@@ -273,6 +224,8 @@ async fn main() -> Result<()> {
                 SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
             );
             let mut delay = poll_ms;
+            let mut repair_cursor = 0i64;
+            let mut last_repair = std::time::Instant::now();
             loop {
                 // Cancellation drops any in-flight SQL transaction; durable plans
                 // remain unavailable until a new owner verifies and resumes them.
@@ -281,7 +234,22 @@ async fn main() -> Result<()> {
                     _=tokio::signal::ctrl_c()=>break,
                 };
                 match outcome {
-                    Ok(()) => delay = poll_ms,
+                    Ok(()) => {
+                        delay = poll_ms;
+                        if repair_candidates > 0
+                            && !once
+                            && last_repair.elapsed() >= Duration::from_secs(5)
+                        {
+                            last_repair = std::time::Instant::now();
+                            let repaired = tokio::select! {
+                                result=repair_pending_batch(&cli.database_url,&pool,&cli.network,&wrpc_url,repair_candidates,&mut repair_cursor)=>result,
+                                _=tokio::signal::ctrl_c()=>break,
+                            };
+                            if let Err(error) = repaired {
+                                tracing::error!(error=%format!("{error:#}"),"identity repair stopped; normal cycle will reconcile durable state");
+                            }
+                        }
+                    }
                     Err(error) => {
                         if once {
                             return Err(error);
@@ -493,4 +461,122 @@ async fn project(pool: &PgPool) -> Result<()> {
         repo::backfill_kcc20_owner_action_history_batch(pool, 500).await?;
     }
     anyhow::bail!("owner history projection pass budget exceeded; resume required")
+}
+
+async fn repair_pending_batch(
+    url: &str,
+    pool: &PgPool,
+    network: &str,
+    endpoint: &str,
+    limit: usize,
+    cursor: &mut i64,
+) -> Result<()> {
+    // Candidate scanning never owns recovery. Missing evidence is skipped, but
+    // SQL/integrity errors cannot become a successful or resolved transaction.
+    let writer = PgPersister::for_wrpc(pool.clone(), network.to_owned())?;
+    let candidate = tokio::time::timeout(Duration::from_secs(3), async {
+        let rows = writer
+            .shadow_identity_repair_candidates(*cursor, limit)
+            .await?;
+        if rows.is_empty() {
+            *cursor = 0;
+            return Ok::<Option<String>, anyhow::Error>(None);
+        }
+        for (sequence, txid) in rows {
+            *cursor = sequence;
+            if writer
+                .preview_shadow_identity_repair(&txid)
+                .await?
+                .is_some()
+            {
+                return Ok(Some(txid));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .context("repair preview exceeded three-second budget")??;
+    if let Some(txid) = candidate {
+        // Never cancel an admitted plan merely because the preview budget expired.
+        // SQL statement and projection pass limits bound execution; durable progress
+        // is resumed after process death. Reconcile live intake before another repair.
+        repair_funding(url, pool, network, endpoint, &txid).await?;
+    }
+    Ok(())
+}
+
+async fn repair_funding(
+    url: &str,
+    pool: &PgPool,
+    network: &str,
+    endpoint: &str,
+    txid: &str,
+) -> Result<()> {
+    let (active, hash, score, revision): (Option<i64>, Vec<u8>, i64, i64) = sqlx::query_as(
+        "SELECT active_plan,checkpoint_hash,checkpoint_score,revision FROM shadow_v2.control",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        active.is_none(),
+        "drain the existing ingestion plan before funding repair"
+    );
+    let writer = PgPersister::for_wrpc(pool.clone(), network.to_owned())?;
+    let step = writer.prepare_shadow_funding_repair(txid).await?;
+    let child_score = step["evidence"]["body"]["accepting_block_blue_score"]
+        .as_i64()
+        .context("missing repair score")?;
+    ensure!(
+        score.saturating_sub(child_score) >= 1000,
+        "funding repair requires a mature transaction"
+    );
+    let (anchor, _) = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut source = ShadowSource::connect(endpoint, network).await?;
+        source.fresh_dev_anchor(&hex::encode(&hash)).await
+    })
+    .await
+    .context("repair source verification exceeded three-second budget")??;
+    ensure!(
+        anchor.blue_score == u64::try_from(score)?,
+        "repair checkpoint differs from source"
+    );
+    let mut tx = pool.begin().await?;
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire($1)")
+        .bind(format!("funding-repair-{}", std::process::id()))
+        .fetch_one(&mut *tx)
+        .await?;
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT active_plan IS NULL AND checkpoint_hash=$1 AND revision=$2 FROM shadow_v2.control",
+    )
+    .bind(&hash)
+    .bind(revision)
+    .fetch_one(&mut *tx)
+    .await?;
+    ensure!(unchanged, "state changed during funding repair admission");
+    let retention_pins: bool = sqlx::query_scalar("SELECT position('funding_repair' in pg_get_functiondef('shadow_v2.immutable_record()'::regprocedure)) > 0")
+        .fetch_one(&mut *tx).await?;
+    ensure!(
+        retention_pins,
+        "install updated retention guards before funding repair"
+    );
+    // Retention takes this same control lock; repeat the full preview
+    // so pruned proofs cannot enter an unrecoverable active plan.
+    let checked = writer.prepare_shadow_funding_repair(txid).await?;
+    ensure!(checked == step, "funding proof changed during admission");
+
+    let plan: i64 = sqlx::query_scalar(
+        "SELECT shadow_v2.begin_plan($1,$2,$2,$3,ARRAY['ingestor','projection'],$4)",
+    )
+    .bind(epoch)
+    .bind(hash)
+    .bind(score)
+    .bind(serde_json::json!([step]))
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    apply_plan(url, pool, network, epoch, plan).await?;
+    Ok(())
 }
