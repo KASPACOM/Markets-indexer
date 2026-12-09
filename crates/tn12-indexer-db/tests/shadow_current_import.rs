@@ -480,6 +480,12 @@ async fn imported_native_holder_can_transfer_and_reorg_without_fabricated_genesi
     )
     .unwrap();
     assert_eq!(public["claimSource"], "verified-current-utxo");
+    assert_eq!(public["template"], "KCC20");
+    assert_eq!(
+        public["constructor"]["currentStateBootstrap"]["historyComplete"],
+        false
+    );
+    assert_eq!(public["constructor"]["ticker"], "TEST");
     assert!(public["genesisTxidHex"].is_null());
     assert!(public["createdAtMs"].is_null());
     let events: Vec<String> = sqlx::query_scalar(
