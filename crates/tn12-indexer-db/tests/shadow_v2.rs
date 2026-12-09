@@ -421,3 +421,197 @@ async fn missing_identity_does_not_hide_conflicting_known_amount(pool: PgPool) {
 async fn missing_identity_does_not_hide_conflicting_known_script(pool: PgPool) {
     identity_conflicting_known_input_is_not_quarantined(pool, true).await;
 }
+
+async fn pending_plain_funding(pool: &PgPool) -> (RestTransaction, Value) {
+    let mut parent = identity_body(1, None);
+    parent.version = 0;
+    parent.subnetwork_id = "0100000000000000000000000000000000000000".into();
+    parent.outputs[0].script_public_key = format!("20{}ac", "71".repeat(32));
+    let mut child = identity_body(2, Some(1));
+    child.inputs[0].previous_outpoint_script = None;
+    let (epoch, plan) = identity_plan(pool, &[parent, child.clone()]).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    writer.apply_shadow_step(epoch, plan, 1).await.unwrap();
+    for c in ["ingestor", "projection"] {
+        sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
+            .bind(epoch)
+            .bind(plan)
+            .bind(c)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SELECT shadow_v2.publish($1,$2,(SELECT revision FROM shadow_v2.control))")
+        .bind(epoch)
+        .bind(plan)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT shadow_v2.release($1,$2)")
+        .bind(epoch)
+        .bind(plan)
+        .execute(pool)
+        .await
+        .unwrap();
+    let step = writer
+        .prepare_shadow_funding_repair(&child.transaction_id)
+        .await
+        .unwrap();
+    (child, step)
+}
+async fn funding_repair_plan(pool: &PgPool, step: Value) -> (i64, i64) {
+    let epoch = sqlx::query_scalar("SELECT shadow_v2.acquire('funding-test')")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let plan = sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,checkpoint_hash,checkpoint_score,ARRAY['ingestor','projection'],$2) FROM shadow_v2.control")
+        .bind(epoch).bind(json!([step])).fetch_one(pool).await.unwrap();
+    (epoch, plan)
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn retained_plain_funding_repairs_without_creating_parent_utxos(pool: PgPool) {
+    let (child, step) = pending_plain_funding(&pool).await;
+    let (epoch, plan) = funding_repair_plan(&pool, step).await;
+    let writer = PgPersister::new(pool.clone());
+    assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
+    assert!(!PgPersister::new(pool.clone())
+        .apply_shadow_step(epoch, plan, 0)
+        .await
+        .unwrap());
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 0);
+    assert!(writer.has_utxo(&child.transaction_id, 0).await.unwrap());
+    assert!(!writer.has_utxo(&hex::encode([1u8; 32]), 0).await.unwrap());
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.acceptance_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        receipts, 2,
+        "repair does not duplicate canonical intake receipts"
+    );
+    let state: (i64, bool) = sqlx::query_as("SELECT checkpoint_score,ready FROM shadow_v2.control")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        state,
+        (20, false),
+        "projection and publication still required"
+    );
+    for c in ["ingestor", "projection"] {
+        sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
+            .bind(epoch)
+            .bind(plan)
+            .bind(c)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SELECT shadow_v2.publish($1,$2,(SELECT revision FROM shadow_v2.control))")
+        .bind(epoch)
+        .bind(plan)
+        .execute(&pool)
+        .await
+        .unwrap();
+    shadow::release_repaired_plan(&pool, epoch, plan)
+        .await
+        .unwrap();
+    let state: (bool, bool, bool) = sqlx::query_as(
+        "SELECT ready,active_plan IS NULL,source_checked_at IS NULL FROM shadow_v2.control",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        state,
+        (false, true, true),
+        "repair release must wait for live admission, including after a checkpoint reorg"
+    );
+    let epoch = sqlx::query_scalar("SELECT shadow_v2.acquire('after-repair-reorg')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let plan = sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,21,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control")
+        .bind(epoch).bind(vec![21u8;32]).bind(json!([{"kind":"remove","evidence":{"hash":child.accepting_block_hash}}])).fetch_one(&pool).await.unwrap();
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    assert!(
+        !writer.has_utxo(&child.transaction_id, 0).await.unwrap(),
+        "normal removal reverses the repaired child"
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM indexer_deferred_decodes WHERE txid=$1")
+            .bind(hex::decode(&child.transaction_id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "reverted");
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn forged_funding_proof_rolls_back_repair_cursor(pool: PgPool) {
+    let (_, mut step) = pending_plain_funding(&pool).await;
+    step["evidence"]["parents"][0]["outputs"][0]["amount"] = json!(999);
+    let (epoch, plan) = funding_repair_plan(&pool, step).await;
+    let error = PgPersister::new(pool.clone())
+        .apply_shadow_step(epoch, plan, 0)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("funding proof changed"));
+    let state: (i64,i64) = sqlx::query_as("SELECT (SELECT cursor FROM shadow_v2.plans WHERE id=$1),(SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending')").bind(plan).fetch_one(&pool).await.unwrap();
+    assert_eq!(state, (0, 1));
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn missing_p2sh_identity_is_not_a_funding_repair(pool: PgPool) {
+    let (epoch, plan) = identity_plan(&pool, &[identity_body(2, Some(1))]).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    assert!(writer
+        .prepare_shadow_funding_repair(&hex::encode([2u8; 32]))
+        .await
+        .is_err());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn parent_retired_before_admission_does_not_create_active_repair(pool: PgPool) {
+    let (child, _) = pending_plain_funding(&pool).await;
+    sqlx::raw_sql(include_str!("../../../scripts/hetzner/retention.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.plans SET created_at=clock_timestamp()-interval '8 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.retention_floor SET plan_id=100,blue_score=100")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL shadow_v2.retire_unrelated='on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM shadow_v2.undo WHERE cursor=0 AND table_name='blocks'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM shadow_v2.steps WHERE ordinal=0")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(PgPersister::new(pool.clone())
+        .prepare_shadow_funding_repair(&child.transaction_id)
+        .await
+        .is_err());
+    let active: Option<i64> = sqlx::query_scalar("SELECT active_plan FROM shadow_v2.control")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(active.is_none());
+}
