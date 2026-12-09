@@ -565,6 +565,117 @@ async fn forged_funding_proof_rolls_back_repair_cursor(pool: PgPool) {
     let state: (i64,i64) = sqlx::query_as("SELECT (SELECT cursor FROM shadow_v2.plans WHERE id=$1),(SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending')").bind(plan).fetch_one(&pool).await.unwrap();
     assert_eq!(state, (0, 1));
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn repaired_parent_allows_descendant_replay_without_new_funding_proofs(pool: PgPool) {
+    let mut parent = identity_body(1, None);
+    parent.version = 0;
+    parent.subnetwork_id = "0100000000000000000000000000000000000000".into();
+    parent.outputs[0].script_public_key = format!("20{}ac", "71".repeat(32));
+    let mut root = identity_body(2, Some(1));
+    root.inputs[0].previous_outpoint_script = None;
+    let descendant = identity_body(3, Some(2));
+    let (epoch, plan) = identity_plan(&pool, &[parent, root.clone(), descendant.clone()]).await;
+    let writer = PgPersister::new(pool.clone());
+    for ordinal in 0..3 {
+        writer
+            .apply_shadow_step(epoch, plan, ordinal)
+            .await
+            .unwrap();
+    }
+    assert!(
+        writer
+            .prepare_shadow_funding_repair(&descendant.transaction_id)
+            .await
+            .is_err(),
+        "a missing covenant parent must still block replay"
+    );
+    finish_repair_fixture(&pool, epoch, plan).await;
+
+    for body in [&root, &descendant] {
+        let step = writer
+            .prepare_shadow_funding_repair(&body.transaction_id)
+            .await
+            .unwrap();
+        if body.transaction_id == descendant.transaction_id {
+            assert_eq!(step["evidence"]["parents"], json!([]));
+        }
+        let (epoch, plan) = funding_repair_plan(&pool, step).await;
+        assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
+        assert!(!PgPersister::new(pool.clone())
+            .apply_shadow_step(epoch, plan, 0)
+            .await
+            .unwrap());
+        finish_repair_fixture(&pool, epoch, plan).await;
+    }
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 0);
+    let root_status: String =
+        sqlx::query_scalar("SELECT status FROM covenant_utxos WHERE txid=$1 AND vout=0")
+            .bind(hex::decode(&root.transaction_id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(root_status, "spent");
+    let child_status: String =
+        sqlx::query_scalar("SELECT status FROM covenant_utxos WHERE txid=$1 AND vout=0")
+            .bind(hex::decode(&descendant.transaction_id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(child_status, "active");
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.acceptance_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(receipts, 3, "replay must not duplicate acceptance receipts");
+    let epoch = sqlx::query_scalar("SELECT shadow_v2.acquire('descendant-removal')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let plan = sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,21,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control")
+        .bind(epoch).bind(vec![21u8;32])
+        .bind(json!([{"kind":"remove","evidence":{"hash":descendant.accepting_block_hash}}]))
+        .fetch_one(&pool).await.unwrap();
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    let restored: (String, bool) = sqlx::query_as(
+        "SELECT status,spent_by_txid IS NULL FROM covenant_utxos WHERE txid=$1 AND vout=0",
+    )
+    .bind(hex::decode(&root.transaction_id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(restored, ("active".into(), true));
+    assert!(!writer
+        .has_utxo(&descendant.transaction_id, 0)
+        .await
+        .unwrap());
+}
+
+async fn finish_repair_fixture(pool: &PgPool, epoch: i64, plan: i64) {
+    for consumer in ["ingestor", "projection"] {
+        sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
+            .bind(epoch)
+            .bind(plan)
+            .bind(consumer)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SELECT shadow_v2.publish($1,$2,(SELECT revision FROM shadow_v2.control))")
+        .bind(epoch)
+        .bind(plan)
+        .execute(pool)
+        .await
+        .unwrap();
+    shadow::release_repaired_plan(pool, epoch, plan)
+        .await
+        .unwrap();
+}
 #[sqlx::test(migrations = "./migrations")]
 async fn missing_p2sh_identity_is_not_a_funding_repair(pool: PgPool) {
     let (epoch, plan) = identity_plan(&pool, &[identity_body(2, Some(1))]).await;

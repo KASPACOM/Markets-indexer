@@ -18,6 +18,10 @@ replay, resolution and the exact cursor together. Projection publication uses th
 existing V2 protocol. Release keeps API readiness false until the next normal
 live VSPC cycle reconciles any removals and publishes a verified generation.
 A crash resumes the durable repair without duplicating effects or receipts.
+Descendants may use the same lane without new funding proofs once all required
+covenant parents are present and earlier pending dependencies have resolved.
+Missing covenant state still rejects admission. Regression coverage must include
+root repair, descendant replay, duplicate execution and descendant removal.
 
 No network fetching occurs under a database writer lock. SQL, ownership,
 integrity and capacity failures remain explicit. Expected unsupported candidates

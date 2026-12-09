@@ -105,10 +105,8 @@ impl PgPersister {
             .bind(hex::decode(txid)?).fetch_one(&mut *tx).await?;
         let mut body: RestTransaction = serde_json::from_value(raw.clone())?;
         let proofs = hydrate(&mut tx, &mut body, None).await?;
-        anyhow::ensure!(
-            !proofs.is_empty(),
-            "no retained plain funding evidence for this obligation"
-        );
+        // A descendant can become replayable after its covenant parent is
+        // repaired without needing any additional ordinary funding proof.
         anyhow::ensure!(
             shadow_identity::missing_parent(&mut tx, &body)
                 .await?
@@ -157,13 +155,12 @@ impl PgPersister {
             .bind(&txid).bind(&block).fetch_one(&mut **conn).await?;
         anyhow::ensure!(accepted, "repair lacks canonical ingestion receipt");
         let mut body = original;
-        let proofs = hydrate(&mut **conn, &mut body, Some(&evidence["parents"])).await?;
+        hydrate(&mut **conn, &mut body, Some(&evidence["parents"])).await?;
         anyhow::ensure!(
-            !proofs.is_empty()
-                && shadow_identity::missing_parent(&mut **conn, &body)
-                    .await?
-                    .is_none(),
-            "repair is no longer funding-only"
+            shadow_identity::missing_parent(&mut **conn, &body)
+                .await?
+                .is_none(),
+            "repair still has unresolved covenant identity"
         );
         self.persist_tx_effects(conn, &body, None, true, None)
             .await?;
