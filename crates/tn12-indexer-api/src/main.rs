@@ -5659,7 +5659,11 @@ async fn kcc20_freshness(
     let freshness = repo::kcc20_fast_freshness(p.pool())
         .await
         .map_err(internal)?;
-    Ok(Json(serde_json::to_value(freshness).map_err(internal)?))
+    let mut freshness = serde_json::to_value(freshness).map_err(internal)?;
+    shadow::adapt_freshness(p.pool(), &mut freshness)
+        .await
+        .map_err(internal)?;
+    Ok(Json(freshness))
 }
 
 fn filter_listings_with_total(

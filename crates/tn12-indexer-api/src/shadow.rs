@@ -173,36 +173,6 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     if !ready {
         return unavailable();
     }
-    if fresh_dev && path == "/kcc20/freshness" {
-        // Legacy telemetry expects REST repair cursors that V2 does not run.
-        // Preserve the projection payload, but derive overall readiness from
-        // this verified VSPC generation. Do not invent a REST observation.
-        let freshness = match tn12_indexer_db::repo::kcc20_fast_freshness(&state.pool).await {
-            Ok(value) => value,
-            Err(_) => return unavailable(),
-        };
-        let projections = &freshness.projections;
-        let pending = projections.market.pending
-            || projections.token_page.pending
-            || projections.activity_feed.pending
-            || projections.owner_orders.pending
-            || projections.owner_portfolio_assets.pending;
-        let mut value = serde_json::to_value(freshness).expect("freshness is serializable");
-        value["ok"] = json!(!pending);
-        value["stale"] = json!(pending);
-        value["suggestedPollMs"] = json!(if pending { 15000 } else { 5000 });
-        value["source"] = json!("vspc-checkpoint");
-        value["sourceAgeSeconds"] = json!(source_age);
-        value["generation"] = json!(generation);
-        value["historyComplete"] = json!(false);
-        value["scanner"]["cursorKey"] = json!("shadow_v2_checkpoint");
-        value["scanner"]["cursorBlueScore"] = json!(row.get::<Option<i64>, _>("checkpoint_score"));
-        let response = Json(value).into_response();
-        if tx.commit().await.is_err() {
-            return unavailable();
-        }
-        return response;
-    }
     // Existing time-filtered contracts keep their JSON shape. Requests that
     // explicitly reach before the verified forward boundary fail, not truncate.
     let query =
@@ -405,4 +375,51 @@ pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
         })),
     )
         .into_response()
+}
+
+/// Adapt the legacy freshness payload inside its normal handler so CORS and
+/// the outer fence's coverage headers still finalize the response.
+pub async fn adapt_freshness(pool: &PgPool, value: &mut serde_json::Value) -> anyhow::Result<()> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regnamespace('shadow_v2') IS NOT NULL")
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Ok(());
+    }
+    let row = sqlx::query("SELECT ready,active_plan,seed_manifest,generation,checkpoint_score,history_start_score,history_start_ms,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control").fetch_one(pool).await?;
+    let manifest = row.get::<Option<serde_json::Value>, _>("seed_manifest");
+    if !manifest.as_ref().is_some_and(|m| {
+        m["format"] == "tn10-fresh-dev/1"
+            && m["data_scope"] == "fresh-dev-observed"
+            && m["preexisting_state_complete"] == false
+    }) {
+        return Ok(());
+    }
+    let source_age = row.get::<Option<f64>, _>("source_age_seconds");
+    let ready = row.get::<bool, _>("ready")
+        && row.get::<Option<i64>, _>("active_plan").is_none()
+        && source_age.is_some_and(|age| (-5.0..=60.0).contains(&age));
+    let projections = &value["projections"];
+    let pending = [
+        "market",
+        "tokenPage",
+        "activityFeed",
+        "ownerOrders",
+        "ownerPortfolioAssets",
+    ]
+    .iter()
+    .any(|name| projections[*name]["pending"] != false);
+    value["ok"] = json!(ready && !pending);
+    value["stale"] = json!(!ready || pending);
+    value["suggestedPollMs"] = json!(if ready && !pending { 5000 } else { 15000 });
+    value["source"] = json!("vspc-checkpoint");
+    value["sourceAgeSeconds"] = json!(source_age);
+    value["generation"] = json!(row.get::<i64, _>("generation"));
+    value["historyComplete"] = json!(false);
+    value["historyStartBlueScore"] = json!(row.get::<Option<i64>, _>("history_start_score"));
+    value["historyStartMs"] = json!(row.get::<Option<i64>, _>("history_start_ms"));
+    value["scanner"]["cursorKey"] = json!("shadow_v2_checkpoint");
+    value["scanner"]["cursorBlueScore"] = json!(row.get::<Option<i64>, _>("checkpoint_score"));
+    // REST fields remain absent/false: V2 never observed a REST repair cursor.
+    Ok(())
 }

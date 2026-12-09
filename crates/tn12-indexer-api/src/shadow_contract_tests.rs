@@ -827,10 +827,12 @@ async fn fresh_dev_freshness_uses_vspc_without_fabricating_rest_observations(poo
     sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,source_checked_at=clock_timestamp(),checkpoint_hash=$1,checkpoint_score=10,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
         .bind(vec![1u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
     let app = Router::new()
-        .route(
-            "/kcc20/freshness",
-            get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
-        )
+        .route("/kcc20/freshness", get(kcc20_freshness))
+        .with_state(test_state(
+            Some(pool.clone()),
+            api_payments::ApiPaymentPolicyCatalog::new(false, "testnet-10", 0),
+        ))
+        .layer(tower_http::cors::CorsLayer::permissive())
         .layer(middleware::from_fn_with_state(
             shadow::ShadowApi::new(pool.clone()).unwrap(),
             shadow::fence,
@@ -840,12 +842,15 @@ async fn fresh_dev_freshness_uses_vspc_without_fabricating_rest_observations(poo
         .oneshot(
             Request::builder()
                 .uri("/kcc20/freshness")
+                .header("Origin", "https://dev-markets.kaspa.com")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
+    assert_eq!(response.headers()["x-history-source"], "fresh-dev-observed");
     let body: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
             .unwrap();
