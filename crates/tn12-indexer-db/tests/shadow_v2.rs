@@ -191,3 +191,192 @@ async fn fresh_dev_requires_empty_tn10_and_stays_unready(pool: PgPool) {
         .unwrap();
     assert_eq!(after, control, "retry must not overwrite an existing scope");
 }
+
+fn identity_body(id: u8, parent: Option<u8>) -> RestTransaction {
+    use tn12_indexer_core::{RestTxInput, RestTxOutput};
+    RestTransaction {
+        transaction_id: hex::encode([id; 32]),
+        version: 1,
+        is_accepted: true,
+        accepting_block_hash: Some(hex::encode([id; 32])),
+        accepting_block_blue_score: Some(id as u64),
+        accepting_block_time: Some(1000 + id as u64),
+        inputs: parent
+            .into_iter()
+            .map(|p| RestTxInput {
+                previous_outpoint_hash: hex::encode([p; 32]),
+                previous_outpoint_index: "0".into(),
+                previous_outpoint_script: Some(format!("aa20{}87", "71".repeat(32))),
+                ..Default::default()
+            })
+            .collect(),
+        outputs: vec![RestTxOutput {
+            index: 0,
+            amount: 1,
+            script_public_key: format!("aa20{}87", "71".repeat(32)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+async fn identity_plan(pool: &PgPool, bodies: &[RestTransaction]) -> (i64, i64) {
+    sqlx::raw_sql(shadow::MIGRATION)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_hash=$1,history_start_hash=$1,source_validated=true")
+        .bind(vec![0u8;32]).execute(pool).await.unwrap();
+    sqlx::query("SELECT shadow_v2.install_guards()")
+        .execute(pool)
+        .await
+        .unwrap();
+    let epoch = sqlx::query_scalar("SELECT shadow_v2.acquire('identity-test')")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let steps: Vec<Value> = bodies
+        .iter()
+        .map(|b| json!({"kind":"apply","evidence":b}))
+        .collect();
+    let plan = sqlx::query_scalar(
+        "SELECT shadow_v2.begin_plan($1,$2,$3,20,ARRAY['ingestor','projection'],$4)",
+    )
+    .bind(epoch)
+    .bind(vec![0u8; 32])
+    .bind(vec![20u8; 32])
+    .bind(json!(steps))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (epoch, plan)
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn missing_identity_and_descendants_do_not_stall_unrelated_shadow_steps(pool: PgPool) {
+    let bodies = [
+        identity_body(2, Some(1)),
+        identity_body(3, Some(2)),
+        identity_body(4, Some(3)),
+        identity_body(5, None),
+    ];
+    let (epoch, plan) = identity_plan(&pool, &bodies).await;
+    for ordinal in 0..4 {
+        // A new writer simulates process reconstruction between every step.
+        PgPersister::new(pool.clone())
+            .apply_shadow_step(epoch, plan, ordinal)
+            .await
+            .unwrap();
+    }
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 3);
+    let raw: Value =
+        sqlx::query_scalar("SELECT raw_transaction FROM indexer_deferred_decodes WHERE txid=$1")
+            .bind(vec![2u8; 32])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(raw, serde_json::to_value(&bodies[0]).unwrap());
+    let effects: i64 = sqlx::query_scalar("SELECT count(*) FROM covenant_utxos WHERE txid=ANY($1)")
+        .bind(vec![vec![2u8; 32], vec![3u8; 32], vec![4u8; 32]])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(effects, 0);
+    assert!(PgPersister::new(pool.clone())
+        .has_utxo(&bodies[3].transaction_id, 0)
+        .await
+        .unwrap());
+    assert!(!PgPersister::new(pool.clone())
+        .apply_shadow_step(epoch, plan, 0)
+        .await
+        .unwrap());
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shadow_v2.acceptance_events WHERE kind='accepted'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(receipts, 4);
+    let cursor: i64 = sqlx::query_scalar("SELECT cursor FROM shadow_v2.plans WHERE id=$1")
+        .bind(plan)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cursor, 4);
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn missing_identity_capacity_failure_keeps_cursor_and_evidence_atomic(pool: PgPool) {
+    sqlx::query("UPDATE indexer_deferred_decode_capacity SET byte_limit=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (epoch, plan) = identity_plan(&pool, &[identity_body(2, Some(1))]).await;
+    let err = PgPersister::new(pool.clone())
+        .apply_shadow_step(epoch, plan, 0)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("capacity exhausted"));
+    let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT cursor FROM shadow_v2.plans WHERE id=$1),(SELECT count(*) FROM indexer_deferred_decodes),(SELECT count(*) FROM shadow_v2.acceptance_events)").bind(plan).fetch_one(&pool).await.unwrap();
+    assert_eq!(counts, (0, 0, 0));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn raw_identity_reorg_reacceptance_preserves_evidence(pool: PgPool) {
+    let body = identity_body(2, Some(1));
+    let (epoch, plan) = identity_plan(&pool, std::slice::from_ref(&body)).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    for c in ["ingestor", "projection"] {
+        sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
+            .bind(epoch)
+            .bind(plan)
+            .bind(c)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SELECT shadow_v2.publish($1,$2,(SELECT revision FROM shadow_v2.control))")
+        .bind(epoch)
+        .bind(plan)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT shadow_v2.release($1,$2)")
+        .bind(epoch)
+        .bind(plan)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('reorg-test')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut again = body.clone();
+    again.accepting_block_hash = Some(hex::encode([9u8; 32]));
+    again.accepting_block_blue_score = Some(21);
+    let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,$2,$3,21,ARRAY['ingestor','projection'],$4)")
+        .bind(epoch).bind(vec![20u8;32]).bind(vec![9u8;32]).bind(json!([{"kind":"remove","evidence":{"hash":body.accepting_block_hash}},{"kind":"apply","evidence":again}])).fetch_one(&pool).await.unwrap();
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM indexer_deferred_decodes WHERE block_hash=$1")
+            .bind(vec![2u8; 32])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "reverted");
+    writer.apply_shadow_step(epoch, plan, 1).await.unwrap();
+    let statuses: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM indexer_deferred_decodes ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(statuses, vec!["reverted", "pending"]);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM covenant_actions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
