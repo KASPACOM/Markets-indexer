@@ -1,0 +1,10 @@
+[Unit]
+Description=Bound Markets DEV unrelated evidence retention
+
+[Timer]
+OnBootSec=120
+OnUnitInactiveSec=60
+Unit=markets-retention.service
+
+[Install]
+WantedBy=timers.target

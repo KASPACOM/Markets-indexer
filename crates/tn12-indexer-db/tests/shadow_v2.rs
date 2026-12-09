@@ -1,6 +1,6 @@
 //! Synthetic fixture parity and atomic cursor tests on the real persistence path.
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{ConnectOptions, PgPool};
 use tn12_indexer_core::RestTransaction;
 use tn12_indexer_db::{shadow, Persister, PgPersister};
 
@@ -145,4 +145,49 @@ async fn failed_shadow_effect_does_not_advance_cursor(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(cursor, 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn fresh_dev_requires_empty_tn10_and_stays_unready(pool: PgPool) {
+    // SQLx test DBs have a distinct connect URL. Never use a shared database.
+    let url = pool.connect_options().to_url_lossy().to_string();
+    let instance = "00000000-0000-0000-0000-000000000001";
+    assert!(
+        shadow::initialize_fresh_dev(&url, "mainnet", instance, &[1; 32], 10, 1000, "decoder")
+            .await
+            .is_err()
+    );
+    shadow::initialize_fresh_dev(&url, "testnet-10", instance, &[1; 32], 10, 1000, "decoder")
+        .await
+        .unwrap();
+    let control: Value = sqlx::query_scalar("SELECT to_jsonb(c) FROM shadow_v2.control c")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(control["ready"], false);
+    assert_eq!(control["source_validated"], false);
+    assert_eq!(control["seed_manifest"]["data_scope"], "fresh-dev-observed");
+    assert_eq!(
+        control["seed_manifest"]["preexisting_state_complete"],
+        false
+    );
+    assert_eq!(control["history_start_ms"], 1000);
+    shadow::verify(&pool, "testnet-10", instance).await.unwrap();
+    shadow::verify_decoder(&pool, "decoder").await.unwrap();
+    assert!(shadow::initialize_fresh_dev(
+        &url,
+        "testnet-10",
+        instance,
+        &[2; 32],
+        20,
+        2000,
+        "decoder"
+    )
+    .await
+    .is_err());
+    let after: Value = sqlx::query_scalar("SELECT to_jsonb(c) FROM shadow_v2.control c")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(after, control, "retry must not overwrite an existing scope");
 }

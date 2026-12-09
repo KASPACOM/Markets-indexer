@@ -2503,6 +2503,16 @@ async fn tx_sync(
         );
     };
 
+    // V2 follows the canonical feed continuously. Its sync endpoint reports
+    // observed progress without invoking V1's independent REST writer.
+    let is_shadow = sqlx::query_scalar::<_,bool>("SELECT to_regnamespace('shadow_v2') IS NOT NULL")
+        .fetch_one(persister.pool()).await;
+    match is_shadow {
+        Ok(true) => return shadow::sync_status(persister.pool(), &txid, q.force).await,
+        Ok(false) => {},
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+
     let Some((generation,false)) = sync_queue::observe(persister.pool()).await else {
         return enqueue_tx_sync(&state,&txid,q.force).await;
     };

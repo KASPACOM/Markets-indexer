@@ -96,3 +96,47 @@ pub async fn verify_decoder(pool: &PgPool, revision: &str) -> Result<()> {
     ensure!(matches, "seed decoder revision or TN10 genesis mismatch");
     Ok(())
 }
+
+/// Operator-approved DEV reset. Initialization refuses every existing schema;
+/// this path cannot relabel a restored or partially populated database as fresh.
+pub async fn initialize_fresh_dev(
+    url: &str,
+    network: &str,
+    instance_id: &str,
+    anchor_hash: &[u8],
+    anchor_score: i64,
+    anchor_ms: i64,
+    decoder: &str,
+) -> Result<()> {
+    ensure!(
+        network == "testnet-10"
+            && anchor_hash.len() == 32
+            && anchor_score >= 0
+            && anchor_ms > 0
+            && !decoder.is_empty(),
+        "invalid fresh DEV identity or anchor"
+    );
+    initialize(url, network, instance_id).await?;
+    let pool = PgPoolOptions::new().max_connections(2).connect(url).await?;
+    let manifest = serde_json::json!({
+        "format": "tn10-fresh-dev/1",
+        "data_scope": "fresh-dev-observed",
+        "preexisting_state_complete": false,
+        "decoder_revision": decoder,
+        "source_identity": {
+            "source_id": format!("fresh-dev:{instance_id}"),
+            "network": network,
+            "genesis_hash": "f896a3034873be1739fc4359236899fd3d65d2bc94f9780df0d0da3eb1cc4370",
+            "decoder_revision": decoder
+        }
+    });
+    let changed = sqlx::query("UPDATE shadow_v2.control SET checkpoint_hash=$1,checkpoint_score=$2,history_start_hash=$1,history_start_score=$2,history_start_ms=$3,seed_manifest=$4 WHERE seed_manifest IS NULL AND checkpoint_hash IS NULL AND active_plan IS NULL AND revision=0 AND NOT ready AND NOT source_validated")
+        .bind(anchor_hash).bind(anchor_score).bind(anchor_ms).bind(manifest)
+        .execute(&pool).await?;
+    ensure!(
+        changed.rows_affected() == 1,
+        "fresh DEV initialization changed concurrently"
+    );
+    pool.close().await;
+    Ok(())
+}

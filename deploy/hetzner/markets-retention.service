@@ -1,0 +1,15 @@
+[Unit]
+Description=Retire proven unrelated Markets DEV transport evidence
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/markets-indexer/runtime.env
+ExecStart=/opt/markets-indexer/venv/bin/python /opt/markets-indexer/scripts/hetzner/retain.py --days 7 --limit 128 --batches 8 --apply
+MemoryMax=1G
+CPUQuota=100%
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+TimeoutStartSec=180

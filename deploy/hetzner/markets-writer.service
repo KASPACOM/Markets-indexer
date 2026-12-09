@@ -1,0 +1,19 @@
+[Unit]
+Description=Markets TN10 V2 DEV writer
+Requires=docker.service
+After=docker.service network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/markets-indexer/image.env
+ExecStartPre=/usr/bin/python3 /opt/markets-indexer/scripts/hetzner/storage_guard.py
+ExecStart=/usr/bin/docker run --rm --name markets-writer --network host --read-only --cap-drop ALL --security-opt no-new-privileges --memory 8g --memory-swap 8g --cpus 8 --pids-limit 256 --log-opt max-size=20m --log-opt max-file=3 --env-file /etc/markets-indexer/runtime.env ${MARKETS_IMAGE} run --batch-blocks 16 --poll-ms 100
+ExecStop=/usr/bin/docker stop --time 30 markets-writer
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

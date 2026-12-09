@@ -17,6 +17,10 @@ def export(args):
     with psycopg.connect(os.environ[args.source_env]) as c:
         c.execute('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
         verify_export_decoder(c,args.decoder_revision)
+        if c.execute("SELECT to_regclass('shadow_v2.retention_floor') IS NOT NULL").fetchone()[0]:
+            floor=c.execute('SELECT plan_id FROM shadow_v2.retention_floor').fetchone()[0]
+            if args.after_plan < floor:
+                raise ValueError('archive crosses retained recovery boundary; use a newer snapshot')
         network,instance=c.execute('SELECT network,instance_id::text FROM shadow_v2.identity').fetchone();manifest['network']=network;manifest['instance_id']=instance
         plans=c.execute("SELECT id,encode(base_hash,'hex'),encode(target_hash,'hex'),target_score FROM shadow_v2.plans WHERE id>%s AND status='completed' ORDER BY id LIMIT %s",(args.after_plan,args.limit)).fetchall()
         previous=None

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Markets DEV storage every thirty seconds
+
+[Timer]
+OnBootSec=15
+OnUnitInactiveSec=30
+Unit=markets-storage-guard.service
+
+[Install]
+WantedBy=timers.target

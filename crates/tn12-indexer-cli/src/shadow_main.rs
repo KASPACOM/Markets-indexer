@@ -22,6 +22,16 @@ struct Cli {
 enum Command {
     /// Provision an EMPTY database. Seed import and activation are separate.
     Init,
+    /// Create an EMPTY TN10 DEV dataset observing only new data after the anchor.
+    FreshDev {
+        #[arg(long, env = "SHADOW_WRPC_URL")]
+        wrpc_url: String,
+        #[arg(long)]
+        anchor_hash: String,
+        /// Acknowledge that old token state/history is absent and must be recreated.
+        #[arg(long)]
+        accept_incomplete_existing_state: bool,
+    },
     /// Report durable progress. Never changes readiness or owns recovery.
     Status,
     /// Replay one checksum-verified archive plan without contacting a node.
@@ -51,6 +61,36 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     if matches!(cli.command, Command::Init) {
         return shadow::initialize(&cli.database_url, &cli.network, &cli.instance_id).await;
+    }
+    if let Command::FreshDev {
+        wrpc_url,
+        anchor_hash,
+        accept_incomplete_existing_state,
+    } = &cli.command
+    {
+        ensure!(
+            *accept_incomplete_existing_state,
+            "fresh-dev requires --accept-incomplete-existing-state; recreate old DEV tokens"
+        );
+        ensure!(cli.network == "testnet-10", "fresh DEV requires TN10");
+        let decoder = option_env!("SHADOW_DECODER_REVISION")
+            .context("fresh DEV requires a compiled decoder identity")?;
+        let mut source = ShadowSource::connect(wrpc_url, &cli.network).await?;
+        let (anchor, time) = source.fresh_dev_anchor(anchor_hash).await?;
+        shadow::initialize_fresh_dev(
+            &cli.database_url,
+            &cli.network,
+            &cli.instance_id,
+            &hex::decode(anchor.block_hash)?,
+            i64::try_from(anchor.blue_score)?,
+            i64::try_from(time)?,
+            decoder,
+        )
+        .await?;
+        println!(
+            "Fresh DEV scope recorded; old state is absent. Run live admission before serving."
+        );
+        return Ok(());
     }
     let pool = PgPoolOptions::new()
         .max_connections(2)
@@ -191,7 +231,7 @@ async fn main() -> Result<()> {
                 tokio::select! { _=tokio::time::sleep(Duration::from_millis(delay))=>{}, _=tokio::signal::ctrl_c()=>break }
             }
         }
-        Command::Init => unreachable!(),
+        Command::Init | Command::FreshDev { .. } => unreachable!(),
     }
     pool.close().await;
     Ok(())
