@@ -174,7 +174,11 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
             .and_then(|v| v.parse::<i64>().ok())
             .is_some_and(|v| v >= start_ms);
     let transaction_lookup = matches!(parts.as_slice(), ["tx", _] | ["tx", _, "context"]);
-    if !fresh_dev && !current_only && !bounded_history && !transaction_lookup {
+    if !(fresh_dev && fresh_dev_read_route(&parts))
+        && !current_only
+        && !bounded_history
+        && !transaction_lookup
+    {
         return (StatusCode::CONFLICT, Json(json!({"error":"history_outside_coverage",
             "historyStartBlueScore":start,"historyStartMs":start_ms,
             "reason":"route requires historical coverage not certified by the current-state seed"}))).into_response();
@@ -228,6 +232,62 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     }
     response
 }
+// Every added route needs review: some legacy GET handlers write payment state.
+fn fresh_dev_read_route(parts: &[&str]) -> bool {
+    matches!(
+        parts,
+        ["snapshot" | "covenants" | "events" | "docs" | "swagger"]
+            | ["swagger-ui", ..]
+            | ["api-docs", "openapi.json"]
+            | ["explorer", "summary" | "search"]
+            | ["covenants", _]
+            | ["covenants", _, "actions" | "utxos"]
+            | ["covenants", "by-id", _]
+            | ["covenants", "by-id", _, "actions" | "utxos"]
+            | ["addresses", _, "covenants" | "events" | "utxos"]
+            | [
+                "addresses",
+                _,
+                "kcc20",
+                "orders" | "balances" | "portfolio" | "portfolio-assets" | "trades" | "actions"
+            ]
+            | [
+                "kcc20",
+                "wrappers"
+                    | "freshness"
+                    | "markets"
+                    | "discovery"
+                    | "market-snapshots"
+                    | "listings"
+                    | "bids"
+            ]
+            | [
+                "kcc20",
+                _,
+                "summary"
+                    | "holders"
+                    | "utxos"
+                    | "orderbook"
+                    | "stats"
+                    | "candles"
+                    | "activity"
+                    | "quote"
+                    | "listings"
+                    | "bids"
+                    | "trades"
+            ]
+            | ["kcc20", _, "orders", _]
+            | ["kcc20", "wrappers" | "fee-markets", "by-canonical", _]
+            | ["kcc20", "fee-markets", _, "receipts"]
+            | ["kcc20", "snapshot", "controllers", _, "claims", _]
+            | ["kcom", "campaigns", _]
+            | ["kcom", "campaigns", _, "participants", _]
+            | ["fomo", "rounds"]
+            | ["fomo", "rounds", _]
+            | ["tx", _, "settlement-status"]
+    )
+}
+
 fn unavailable() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,

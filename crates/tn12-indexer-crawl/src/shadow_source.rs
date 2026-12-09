@@ -459,6 +459,12 @@ mod tests {
         }
     }
     async fn node(network: &str) -> (String, tokio::task::JoinHandle<()>) {
+        node_with_removal(network, false).await
+    }
+    async fn node_with_removal(
+        network: &str,
+        removed: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let network = network.to_owned();
@@ -481,7 +487,7 @@ mod tests {
                             id,
                             op,
                             Serializable(GetVirtualChainFromBlockResponse::new(
-                                vec![],
+                                if removed { vec![hash(1)] } else { vec![] },
                                 vec![hash(2), hash(3), hash(4)],
                                 (2..=4)
                                     .map(|n| RpcAcceptedTransactionIds {
@@ -559,5 +565,27 @@ mod tests {
         let (url, server) = node("testnet-11").await;
         assert!(ShadowSource::connect(&url, "testnet-10").await.is_err());
         server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn fresh_dev_anchor_requires_source_chain_membership() {
+        for removed in [false, true] {
+            let (endpoint, task) = node_with_removal("testnet-10", removed).await;
+            let mut source = ShadowSource::connect(&endpoint, "testnet-10")
+                .await
+                .unwrap();
+            let result = source.fresh_dev_anchor(&hash(1).to_string()).await;
+            if removed {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not on the selected chain"));
+            } else {
+                let (anchor, time) = result.unwrap();
+                assert_eq!(anchor.block_hash, hash(1).to_string());
+                assert_eq!(anchor.blue_score, 1);
+                assert_eq!(time, 1000);
+            }
+            task.abort();
+        }
     }
 }

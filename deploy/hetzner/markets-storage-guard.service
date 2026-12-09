@@ -1,0 +1,7 @@
+[Unit]
+Description=Markets DEV filesystem safety interlock
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/markets-indexer/scripts/hetzner/storage_guard.py --enforce
+TimeoutStartSec=90

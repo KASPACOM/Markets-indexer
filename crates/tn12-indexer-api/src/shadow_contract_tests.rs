@@ -484,6 +484,10 @@ async fn fresh_dev_read_scope_preserves_filters_and_recovery_fences(pool: PgPool
     );
     let app = Router::new()
         .route("/covenants", get(list_covenants))
+        .route(
+            "/payments/proof/kcc20-discovery",
+            get(|| async { StatusCode::IM_A_TEAPOT }),
+        )
         .with_state(state);
     let paths = [
         "/covenants?limit=1&offset=0&sort=created_desc&classification=covenant",
@@ -526,6 +530,17 @@ async fn fresh_dev_read_scope_preserves_filters_and_recovery_fences(pool: PgPool
     for (method, path, status) in [
         ("GET", "/covenants?from=999", StatusCode::CONFLICT),
         ("POST", "/covenants", StatusCode::METHOD_NOT_ALLOWED),
+        (
+            "GET",
+            "/payments/proof/kcc20-discovery",
+            StatusCode::CONFLICT,
+        ),
+        ("GET", "/unknown-new-route", StatusCode::CONFLICT),
+        (
+            "HEAD",
+            "/payments/proof/kcc20-discovery",
+            StatusCode::CONFLICT,
+        ),
     ] {
         let response = app
             .clone()
