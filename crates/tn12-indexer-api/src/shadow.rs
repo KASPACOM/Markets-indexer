@@ -17,6 +17,7 @@ pub struct ShadowApi {
     pub pool: PgPool,
     admission: Arc<Semaphore>,
     deadline: Duration,
+    allow_incomplete_reads: bool,
 }
 impl ShadowApi {
     pub fn new(pool: PgPool) -> anyhow::Result<Self> {
@@ -31,7 +32,16 @@ impl ShadowApi {
             pool,
             admission: Arc::new(Semaphore::new((capacity / 2).min(4) as usize)),
             deadline: Duration::from_secs(10),
+            allow_incomplete_reads: false,
         })
+    }
+    pub fn with_incomplete_reads(mut self, network: &str, enabled: bool) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !enabled || network == "testnet-10",
+            "incomplete reads are restricted to testnet-10"
+        );
+        self.allow_incomplete_reads = enabled;
+        Ok(self)
     }
     #[cfg(test)]
     pub fn with_test_deadline(mut self, deadline: Duration) -> Self {
@@ -144,7 +154,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     }
     if path == "/metrics" {
         let metrics=format!("shadow_ready {}\nshadow_generation {}\nshadow_epoch {}\nshadow_revision {}\nshadow_retained_evidence_bytes {}\n",u8::from(ready),generation,row.get::<i64,_>("epoch"),row.get::<i64,_>("revision"),row.get::<i64,_>("retained_bytes"));
-        let metrics = format!("{metrics}shadow_source_age_seconds {}\nshadow_checkpoint_blue_score {}\nshadow_max_retained_evidence_bytes {}\n", source_age.unwrap_or(-1.0), row.get::<Option<i64>,_>("checkpoint_score").unwrap_or(0), row.get::<i64,_>("max_retained_bytes"));
+        let metrics = format!("{metrics}shadow_source_age_seconds {}\nshadow_checkpoint_blue_score {}\nshadow_max_retained_evidence_bytes {}\nshadow_allow_incomplete_reads {}\n", source_age.unwrap_or(-1.0), row.get::<Option<i64>,_>("checkpoint_score").unwrap_or(0), row.get::<i64,_>("max_retained_bytes"),u8::from(state.allow_incomplete_reads));
         let identity: Result<(i64,i64),_> = sqlx::query_as("SELECT count(*),COALESCE(max((extract(epoch FROM clock_timestamp())*1000)::bigint-first_seen_at_ms)/1000,0)::bigint FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%'").fetch_one(&mut *tx).await;
         let metrics=match identity {
             Ok((pending,age))=>format!("{metrics}shadow_identity_pending {pending}\nshadow_identity_oldest_age_seconds {age}\n"),
@@ -164,7 +174,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         return (
             status,
             Json(
-                json!({"ready":ready,"generation":generation,"historyComplete":false,
+                json!({"ready":ready,"generation":generation,"historyComplete":false,"incompleteReadsEnabled":state.allow_incomplete_reads,
             "historyStartBlueScore":start,"historySource":history_source,"historyStartMs":start_ms,"preexistingStateComplete":!fresh_dev,
             "checkpointBlueScore":row.get::<Option<i64>,_>("checkpoint_score"),
             "sourceAgeSeconds":source_age,
@@ -193,10 +203,11 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
                     .into_response()
             }
         };
-    if query
-        .get("from")
-        .and_then(|v| v.parse::<i64>().ok())
-        .is_some_and(|v| v < start_ms)
+    if !state.allow_incomplete_reads
+        && query
+            .get("from")
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some_and(|v| v < start_ms)
     {
         return (StatusCode::CONFLICT,Json(json!({"error":"history_outside_coverage","historyStartBlueScore":start,"historyStartMs":start_ms}))).into_response();
     }
@@ -218,7 +229,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
             .is_some_and(|v| v >= start_ms);
     let transaction_lookup =
         sync_post || matches!(parts.as_slice(), ["tx", _] | ["tx", _, "context"]);
-    if !(fresh_dev && fresh_dev_read_route(&parts))
+    if !((fresh_dev || state.allow_incomplete_reads) && fresh_dev_read_route(&parts))
         && !current_only
         && !bounded_history
         && !transaction_lookup
@@ -260,7 +271,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     }
     match identity_read_complete(&mut tx, &parts, start).await {
         Ok(true) => {}
-        Ok(false) => {
+        Ok(false) if !state.allow_incomplete_reads => {
             let mut response=(StatusCode::SERVICE_UNAVAILABLE,Json(json!({"error":"identity_dependency_pending","coverage":"incomplete","reason":"This query overlaps unresolved transaction identity; ingestion continues."}))).into_response();
             response
                 .headers_mut()
@@ -277,6 +288,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
                 .insert("access-control-allow-origin", HeaderValue::from_static("*"));
             return response;
         }
+        Ok(false) => {}
         Err(_) => return unavailable(),
     }
     let mut response = next.run(request).await;
@@ -294,6 +306,18 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         if let Ok(value) = HeaderValue::from_str(&value) {
             response.headers_mut().insert(name, value);
         }
+    }
+    if state.allow_incomplete_reads {
+        response
+            .headers_mut()
+            .insert("x-indexer-coverage", HeaderValue::from_static("incomplete"));
+        response.headers_mut().insert(
+            "x-indexer-read-mode",
+            HeaderValue::from_static("dev-incomplete"),
+        );
+        response
+            .headers_mut()
+            .insert("cache-control", HeaderValue::from_static("no-store"));
     }
     response
 }
