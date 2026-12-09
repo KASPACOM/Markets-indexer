@@ -380,3 +380,44 @@ async fn raw_identity_reorg_reacceptance_preserves_evidence(pool: PgPool) {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+async fn identity_conflicting_known_input_is_not_quarantined(pool: PgPool, script_conflict: bool) {
+    use tn12_indexer_core::RestTxInput;
+    let mut parent = identity_body(1, None);
+    parent.outputs[0].script_public_key = format!(
+        "aa20{}87",
+        hex::encode(tn12_indexer_core::blake2b_256(&[0x51]))
+    );
+    let mut body = identity_body(3, Some(2));
+    body.inputs.push(RestTxInput {
+        previous_outpoint_hash: parent.transaction_id.clone(),
+        previous_outpoint_index: "0".into(),
+        signature_script: "0151".into(),
+        previous_outpoint_amount: Some(if script_conflict { 1 } else { 99 }),
+        previous_outpoint_script: Some(if script_conflict {
+            format!("aa20{}87", "99".repeat(32))
+        } else {
+            parent.outputs[0].script_public_key.clone()
+        }),
+        ..Default::default()
+    });
+    let (epoch, plan) = identity_plan(&pool, &[parent, body]).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    let error = writer.apply_shadow_step(epoch, plan, 1).await.unwrap_err();
+    assert!(format!("{error:#}").contains(if script_conflict {
+        "script conflicts"
+    } else {
+        "amount conflicts"
+    }));
+    let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT cursor FROM shadow_v2.plans WHERE id=$1),(SELECT count(*) FROM indexer_deferred_decodes),(SELECT count(*) FROM shadow_v2.acceptance_events)").bind(plan).fetch_one(&pool).await.unwrap();
+    assert_eq!(counts, (1, 0, 1));
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn missing_identity_does_not_hide_conflicting_known_amount(pool: PgPool) {
+    identity_conflicting_known_input_is_not_quarantined(pool, false).await;
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn missing_identity_does_not_hide_conflicting_known_script(pool: PgPool) {
+    identity_conflicting_known_input_is_not_quarantined(pool, true).await;
+}

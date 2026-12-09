@@ -1030,6 +1030,7 @@ async fn identity_pending_fences_aggregates_but_allows_proven_later_native_genes
         assert_eq!(response.status(), status, "{path}");
     }
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/metrics")

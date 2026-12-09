@@ -70,9 +70,27 @@ pub(super) async fn retain(
         let parent = hex::decode(&input.previous_outpoint_hash)?;
         let vout = input.previous_outpoint_index.parse::<i32>()?;
         anyhow::ensure!(parent.len() == 32 && vout >= 0, "invalid deferred outpoint");
-        let row:Option<(Vec<u8>,Option<Vec<u8>>,Option<Vec<u8>>)>=sqlx::query_as("SELECT script_pubkey,spent_by_txid,spent_block FROM covenant_utxos WHERE txid=$1 AND vout=$2")
+        let row:Option<(Vec<u8>,i64,String,Option<Vec<u8>>,Option<Vec<u8>>,bool)>=sqlx::query_as("SELECT u.script_pubkey,u.amount_sompi,u.status,u.spent_by_txid,u.spent_block,b.is_chain_block FROM covenant_utxos u JOIN blocks b ON b.hash=u.created_block WHERE u.txid=$1 AND u.vout=$2")
             .bind(parent).bind(vout).fetch_optional(&mut **conn).await?;
-        if let Some((script, spender, spent_block)) = row {
+        if let Some((script, amount, status, spender, spent_block, canonical)) = row {
+            anyhow::ensure!(
+                canonical
+                    && ((status == "active" && spender.is_none() && spent_block.is_none())
+                        || (status == "spent" && spender.is_some() && spent_block.is_some())),
+                "deferred input has inconsistent canonical state"
+            );
+            if let Some(expected) = input.previous_outpoint_amount {
+                anyhow::ensure!(
+                    i64::try_from(expected)? == amount,
+                    "deferred input amount conflicts with stored output"
+                );
+            }
+            if let Some(expected) = input.previous_outpoint_script.as_deref() {
+                anyhow::ensure!(
+                    hex::decode(expected.strip_prefix("0000").unwrap_or(expected))? == script,
+                    "deferred input script conflicts with stored output"
+                );
+            }
             anyhow::ensure!(
                 spender.as_ref().is_none_or(|id| id == &txid)
                     && spent_block.as_ref().is_none_or(|id| id == &block),
