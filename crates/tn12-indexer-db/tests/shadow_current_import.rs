@@ -502,3 +502,182 @@ async fn imported_native_holder_can_transfer_and_reorg_without_fabricated_genesi
         .unwrap();
     assert_eq!(actions, 0);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn imported_fee_holder_can_create_ask_with_exact_revealed_state(pool: PgPool) {
+    initialize(&pool).await;
+    let imported = holder();
+    let reveal = hex::decode(&imported.redeem_script_hex).unwrap();
+    let registry = tn12_indexer_decoder::default_registry();
+    let expected_input = registry
+        .find_for_reveal(&reveal)
+        .unwrap()
+        .decode_constructor(&reveal)
+        .unwrap();
+    let artifact: Value = serde_json::from_str(include_str!(
+        "../../tn12-indexer-decoder/fixtures/kcc20-orderbook-fee-ask-v1/KCC20OrderbookFeeAskV1.placeholder.json"
+    )).unwrap();
+    let mut ask_script: Vec<u8> = serde_json::from_value(artifact["bytecode"].clone()).unwrap();
+    let state_start = artifact["state_layout"]["start"].as_u64().unwrap() as usize;
+    let state_end = state_start + artifact["state_layout"]["len"].as_u64().unwrap() as usize;
+    assert_eq!((state_start, state_end), (1, 568));
+    // Holder and ask share this reviewed state schema and fee-policy template set.
+    ask_script[state_start..state_end].copy_from_slice(&reveal[state_start..state_end]);
+    ask_script[79..87].copy_from_slice(&2i64.to_le_bytes());
+    ask_script[88..96].copy_from_slice(&3i64.to_le_bytes());
+    let expected_ask = registry
+        .find_for_reveal(&ask_script)
+        .unwrap()
+        .decode_constructor(&ask_script)
+        .unwrap();
+    let successor = output_for_script(ask_script.clone(), 0x32, 0x47);
+    let mut signature = Vec::new();
+    push_data(&mut signature, &[0x55; 65]);
+    push_data(&mut signature, &2i64.to_le_bytes());
+    push_data(&mut signature, &3i64.to_le_bytes());
+    push_data(
+        &mut signature,
+        &hex::decode(expected_input["payout_script_hash"].as_str().unwrap()).unwrap(),
+    );
+    push_data(&mut signature, &0i64.to_le_bytes());
+    signature.push(0x4f); // no holder change: the full balance becomes the ask
+    push_data(&mut signature, &ask_script[..state_start]);
+    push_data(&mut signature, &ask_script[state_end..]);
+    push_data(&mut signature, &[0x18, 0x5d, 0xd4, 0x89]); // pinned createAsk dispatch tag
+    push_data(&mut signature, &reveal);
+    let transfer = RestTransaction {
+        transaction_id: successor.txid.clone(),
+        version: 1,
+        is_accepted: true,
+        block_hash: vec!["b2".repeat(32)],
+        block_time: 12_000,
+        accepting_block_hash: Some("b2".repeat(32)),
+        accepting_block_blue_score: Some(12),
+        accepting_block_time: Some(12_000),
+        inputs: vec![RestTxInput {
+            previous_outpoint_hash: imported.txid.clone(),
+            previous_outpoint_index: "0".into(),
+            previous_outpoint_address: Some(imported.address.clone()),
+            previous_outpoint_amount: Some(imported.amount),
+            previous_outpoint_script: Some(imported.script_public_key.clone()),
+            signature_script: hex::encode(signature),
+            ..Default::default()
+        }],
+        outputs: vec![RestTxOutput {
+            index: 0,
+            amount: imported.amount,
+            script_public_key: successor.script_public_key.clone(),
+            script_public_key_address: Some(successor.address.clone()),
+            covenant_id: Some(imported.covenant_id.clone()),
+            covenant: Some(RestCovenantBinding {
+                covenant_id: Some(imported.covenant_id.clone()),
+                authorizing_input: Some(0),
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    sqlx::query("SELECT shadow_v2.install_guards()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('current-fee-ask-test')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let steps = json!([
+        {"kind":"current","evidence":{"anchor":anchor(),"outputs":[imported.clone()]}},
+        {"kind":"anchor","evidence":{"hash":"b2".repeat(32),"score":12,"time":12000,"daa":1002,"parents":["a1".repeat(32)]}},
+        {"kind":"apply","evidence":transfer}
+    ]);
+    let plan: i64 = sqlx::query_scalar(
+        "SELECT shadow_v2.begin_plan($1,$2,$3,12,ARRAY['ingestor','projection'],$4)",
+    )
+    .bind(epoch)
+    .bind(vec![0xa1u8; 32])
+    .bind(vec![0xb2u8; 32])
+    .bind(steps)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let writer = PgPersister::new(pool.clone()).with_bounded_writer_lock_wait();
+    assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
+    assert!(writer.apply_shadow_step(epoch, plan, 1).await.unwrap());
+    // Before the fix, this real spend fails with "versioned fee input state
+    // disagrees with authenticated reveal" because import injected a JSON field.
+    assert!(writer.apply_shadow_step(epoch, plan, 2).await.unwrap());
+    let spent_state: Value = sqlx::query_scalar(
+        "SELECT state FROM covenant_utxos WHERE txid=$1 AND vout=0 AND status='spent'",
+    )
+    .bind(hex::decode(&imported.txid).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(spent_state, expected_input);
+    let active =
+        repo::covenant_active_utxos(&pool, &imported.covenant_id, 10, 0, None, None, None, false)
+            .await
+            .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].txid_hex, successor.txid);
+    assert_eq!(active[0].state.as_ref(), Some(&expected_ask));
+    assert!(repo::kcc20_holders(&pool, &imported.covenant_id, 10, 0)
+        .await
+        .unwrap()
+        .is_empty());
+    let actions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM covenant_actions WHERE action='spend' AND entrypoint='createAsk'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(actions, 1);
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn current_import_rejects_wrapper_market_binding_mismatch(pool: PgPool) {
+    initialize(&pool).await;
+    let artifact: Value = serde_json::from_str(include_str!(
+        "../../tn12-indexer-decoder/fixtures/kcc20-wrapper-fee-v2/KCC20WrapperFeeV2.placeholder.json"
+    )).unwrap();
+    let script: Vec<u8> = serde_json::from_value(artifact["bytecode"].clone()).unwrap();
+    let registry = tn12_indexer_decoder::default_registry();
+    let decoded = registry
+        .find_for_reveal(&script)
+        .unwrap()
+        .decode_constructor(&script)
+        .unwrap();
+    let output = output_for_script(script, 0x36, 0x48);
+    assert_ne!(decoded["authenticatedMarketId"], output.covenant_id);
+    rejected_without_effects(
+        &pool,
+        vec![output],
+        anchor(),
+        "current wrapper market binding mismatch",
+    )
+    .await;
+}
+
+#[test]
+fn current_fee_role_states_keep_exact_decoder_shape() {
+    for artifact in [
+        include_str!("../../tn12-indexer-decoder/fixtures/kcc20-orderbook-fee-holder-v1/KCC20OrderbookFeeHolderV1.placeholder.json"),
+        include_str!("../../tn12-indexer-decoder/fixtures/kcc20-orderbook-fee-root-v1/KCC20OrderbookFeeRootV1.placeholder.json"),
+        include_str!("../../tn12-indexer-decoder/fixtures/kcc20-fee-escrow-v1/KCC20FeeEscrowV1.placeholder.json"),
+    ] {
+        let artifact: Value = serde_json::from_str(artifact).unwrap();
+        let script: Vec<u8> = serde_json::from_value(artifact["bytecode"].clone()).unwrap();
+        let registry=tn12_indexer_decoder::default_registry();
+        let expected=registry.find_for_reveal(&script).unwrap().decode_constructor(&script).unwrap();
+        assert!(expected.get("authenticatedMarketId").is_none());
+        let output=output_for_script(script,0x39,0x49);
+        let decoded=tn12_indexer_db::persist::current_import::decode_outputs(&[output]).unwrap();
+        assert_eq!(decoded[0].state,expected);
+    }
+}
