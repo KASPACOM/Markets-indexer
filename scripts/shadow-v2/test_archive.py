@@ -70,6 +70,14 @@ class Archives(unittest.TestCase):
             archive.export(argparse.Namespace(source_env='SHADOW_DATABASE_URL',after_plan=0,limit=100,
                 output=str(self.directory.parent/'wrong-decoder'),decoder_revision='wrong'))
 
+    def test_export_rejects_retired_range(self):
+        with psycopg.connect(os.environ['SHADOW_DATABASE_URL']) as c:
+            c.execute('CREATE TABLE shadow_v2.retention_floor(plan_id bigint)')
+            c.execute('INSERT INTO shadow_v2.retention_floor VALUES(%s)',(self.plan,))
+        with self.assertRaisesRegex(ValueError,'retained recovery boundary'):
+            archive.export(argparse.Namespace(source_env='SHADOW_DATABASE_URL',after_plan=0,limit=100,
+                output=str(self.directory.parent/'retired-range'),decoder_revision='synthetic-test'))
+
     def test_exact_completed_receipt_skips_replay(self):
         m=self.manifest();data=(self.directory/m['plans'][0]['file']).read_bytes()
         with psycopg.connect(os.environ['SHADOW_DATABASE_URL']) as c:

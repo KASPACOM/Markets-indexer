@@ -68,13 +68,6 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     if request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
-    if request.method() != Method::GET && request.method() != Method::HEAD {
-        return (
-            StatusCode::METHOD_NOT_ALLOWED,
-            Json(json!({"error":"shadow_read_only"})),
-        )
-            .into_response();
-    }
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(_) => return unavailable(),
@@ -86,9 +79,13 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     {
         return unavailable();
     }
-    let row=match sqlx::query("SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,epoch,source_checked_at::text FROM shadow_v2.control FOR SHARE")
+    let row=match sqlx::query("SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control FOR SHARE")
         .fetch_one(&mut *tx).await {Ok(row)=>row,Err(_)=>return unavailable()};
-    let ready = row.get::<bool, _>("ready") && row.get::<Option<i64>, _>("active_plan").is_none();
+    let source_age = row.get::<Option<f64>, _>("source_age_seconds");
+    let source_fresh = source_age.is_some_and(|age| (-5.0..=60.0).contains(&age));
+    let ready = row.get::<bool, _>("ready")
+        && row.get::<Option<i64>, _>("active_plan").is_none()
+        && source_fresh;
     let generation = row.get::<i64, _>("generation");
     let manifest = row.get::<Option<serde_json::Value>, _>("seed_manifest");
     let fresh_dev = manifest.as_ref().is_some_and(|m| {
@@ -108,8 +105,22 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         .get::<Option<i64>, _>("history_start_ms")
         .unwrap_or(i64::MAX);
     let path = request.uri().path();
+    let parts: Vec<_> = path.trim_matches('/').split('/').collect();
+    let sync_post =
+        request.method() == Method::POST && matches!(parts.as_slice(), ["tx", _, "sync"]);
+    if request.method() != Method::GET
+        && request.method() != Method::HEAD
+        && !(fresh_dev && sync_post)
+    {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            Json(json!({"error":"shadow_read_only"})),
+        )
+            .into_response();
+    }
     if path == "/metrics" {
         let metrics=format!("shadow_ready {}\nshadow_generation {}\nshadow_epoch {}\nshadow_revision {}\nshadow_retained_evidence_bytes {}\n",u8::from(ready),generation,row.get::<i64,_>("epoch"),row.get::<i64,_>("revision"),row.get::<i64,_>("retained_bytes"));
+        let metrics = format!("{metrics}shadow_source_age_seconds {}\nshadow_checkpoint_blue_score {}\nshadow_max_retained_evidence_bytes {}\n", source_age.unwrap_or(-1.0), row.get::<Option<i64>,_>("checkpoint_score").unwrap_or(0), row.get::<i64,_>("max_retained_bytes"));
         return ([("content-type", "text/plain; version=0.0.4")], metrics).into_response();
     }
     if matches!(
@@ -126,7 +137,11 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
             Json(
                 json!({"ready":ready,"generation":generation,"historyComplete":false,
             "historyStartBlueScore":start,"historySource":history_source,"historyStartMs":start_ms,"preexistingStateComplete":!fresh_dev,
-            "reason":if ready {"ok"} else {"recovery_in_progress"}}),
+            "checkpointBlueScore":row.get::<Option<i64>,_>("checkpoint_score"),
+            "sourceAgeSeconds":source_age,
+            "retainedEvidenceBytes":row.get::<i64,_>("retained_bytes"),
+            "maxRetainedEvidenceBytes":row.get::<i64,_>("max_retained_bytes"),
+            "reason":if !source_fresh {"source_stale"} else if ready {"ok"} else {"recovery_in_progress"}}),
             ),
         )
             .into_response();
@@ -158,7 +173,6 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     }
     // A missing lower bound is not proof of complete history. Keep the
     // current-state allowlist explicit so newly added routes fail closed.
-    let parts: Vec<_> = path.trim_matches('/').split('/').collect();
     let current_only = matches!(
         parts.as_slice(),
         ["utxos"]
@@ -173,7 +187,8 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
             .get("from")
             .and_then(|v| v.parse::<i64>().ok())
             .is_some_and(|v| v >= start_ms);
-    let transaction_lookup = matches!(parts.as_slice(), ["tx", _] | ["tx", _, "context"]);
+    let transaction_lookup =
+        sync_post || matches!(parts.as_slice(), ["tx", _] | ["tx", _, "context"]);
     if !(fresh_dev && fresh_dev_read_route(&parts))
         && !current_only
         && !bounded_history
@@ -206,7 +221,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         .fetch_one(&mut *tx)
         .await
         .unwrap_or(false);
-        if !covered {
+        if !covered && !sync_post {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"error":"transaction_outside_verified_coverage"})),
@@ -292,6 +307,48 @@ fn unavailable() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({"error":"shadow_recovery_in_progress"})),
+    )
+        .into_response()
+}
+
+/// Compatibility receipt for POST /tx/:id/sync. Canonical ingestion remains
+/// exclusively owned by the node-following writer; this never queues or applies.
+pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
+    if force {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"forced_redecode_requires_operator"})),
+        )
+            .into_response();
+    }
+    let id = match hex::decode(txid) {
+        Ok(id) if id.len() == 32 => id,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let accepted = match sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN blocks b ON b.hash=e.block_hash WHERE e.txid=$1 AND e.kind='accepted' AND b.is_chain_block)")
+        .bind(id).fetch_one(pool).await { Ok(v)=>v, Err(_)=>return unavailable() };
+    let actions = if accepted {
+        match tn12_indexer_db::repo::actions_by_txid_if_decoded(pool, txid).await {
+            Ok(actions) => actions,
+            Err(_) => return unavailable(),
+        }
+    } else {
+        None
+    };
+    let decoded = accepted && actions.is_some();
+    let actions = actions.unwrap_or_default();
+    (
+        if decoded {
+            StatusCode::OK
+        } else {
+            StatusCode::ACCEPTED
+        },
+        Json(json!({
+            "txidHex":txid,"indexed":decoded,"ingested":accepted,"pending":!decoded,
+            "queued":false,"syncMode":"canonical-feed-observation","actionCount":actions.len(),
+            "actions":actions,"retryAfterMs":1000,
+            "decodingStatus":if decoded {"decoded"} else {"pending"}
+        })),
     )
         .into_response()
 }

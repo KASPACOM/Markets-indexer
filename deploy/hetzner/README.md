@@ -52,9 +52,19 @@ allowlist. A raw transaction lookup still requires stored acceptance evidence.
 
 Keep active state, all relevant covenant/KCC20 history, evidence dependencies and
 undecoded transactions. The target unrelated-data retention window is seven days.
-Automatic history pruning is **not enabled** by these units. It requires a durable
-replay/rollback boundary and relevance classification tests before deleting rows.
-The existing 20 GiB logical evidence budget stops ingestion when reached.
+The retention timer retires only completed transport steps older than seven days
+whose outputs are ordinary P2PK, whose inputs are either absent coinbase inputs
+or independently identified P2PK previous outputs, and which produced no semantic
+writes. Unknown scripts, payloads, covenant bindings and deferred work are kept.
+Public state, all relevant history and acceptance hashes stay intact.
+
+Each batch advances a persisted recovery floor in the deletion transaction.
+Plans/removals below that floor fail before execution, and archive export refuses
+retired ranges. Restore/replay beyond that boundary needs a newer base snapshot.
+Batch limits bound work; a scan cursor prevents unknown rows blocking later eligible
+records. The existing 20 GiB logical evidence budget still stops ingestion when
+relevant or unclassified evidence exhausts it. This is intentionally conservative:
+metadata and retained relevant history still grow and require capacity monitoring.
 
 The filesystem guard also stops the writer and API if less than 250 GiB is free
 or more than 80% of the filesystem is used. It checks every 30 seconds and before

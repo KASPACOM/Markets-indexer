@@ -36,7 +36,7 @@ async fn shadow_current_read_contracts_match_and_recovery_rejects_reads(pool: Pg
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,checkpoint_hash=$1,checkpoint_score=10,history_start_score=10,history_start_ms=1000")
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_checked_at=clock_timestamp(),source_validated=true,checkpoint_hash=$1,checkpoint_score=10,history_start_score=10,history_start_ms=1000")
         .bind(vec![0u8;32]).execute(&pool).await.unwrap();
     sqlx::query("SELECT shadow_v2.install_guards()")
         .execute(&pool)
@@ -117,7 +117,7 @@ async fn shadow_current_read_contracts_bound_admission_and_release_timed_out_fen
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,checkpoint_hash=$1,checkpoint_score=10,history_start_score=10,history_start_ms=1000")
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_checked_at=clock_timestamp(),source_validated=true,checkpoint_hash=$1,checkpoint_score=10,history_start_score=10,history_start_ms=1000")
         .bind(vec![0u8;32]).execute(&pool).await.unwrap();
     let small = sqlx::postgres::PgPoolOptions::new()
         .max_connections(2)
@@ -219,7 +219,7 @@ async fn shadow_current_read_contracts_transaction_paths_cannot_skip_evidence(po
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,checkpoint_hash=$1,history_start_ms=1000")
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_checked_at=clock_timestamp(),source_validated=true,checkpoint_hash=$1,history_start_ms=1000")
         .bind(vec![0u8;32]).execute(&pool).await.unwrap();
     // Typed Path uses the same percent decoding as events_by_txid. A sentinel
     // isolates middleware admission from the handler's database/JSON behavior.
@@ -313,7 +313,7 @@ async fn shadow_current_read_contracts_route_families_fail_closed(pool: PgPool) 
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,checkpoint_hash=$1,history_start_ms=1000")
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_checked_at=clock_timestamp(),source_validated=true,checkpoint_hash=$1,history_start_ms=1000")
         .bind(vec![0u8;32]).execute(&pool).await.unwrap();
     // A permissive handler must never be reached for unverified route families.
     let app = Router::new()
@@ -507,7 +507,7 @@ async fn fresh_dev_read_scope_preserves_filters_and_recovery_fences(pool: PgPool
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,checkpoint_hash=$1,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_checked_at=clock_timestamp(),source_validated=true,checkpoint_hash=$1,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
         .bind(vec![1u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
     let app = app.layer(middleware::from_fn_with_state(
         shadow::ShadowApi::new(pool.clone()).unwrap(),
@@ -569,4 +569,115 @@ async fn fresh_dev_read_scope_preserves_filters_and_recovery_fences(pool: PgPool
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn fresh_dev_sync_receipts_do_not_create_independent_writes(pool: PgPool) {
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,source_checked_at=clock_timestamp(),checkpoint_hash=$1,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
+        .bind(vec![1u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
+    sqlx::query("SELECT shadow_v2.install_guards()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let state = test_state(
+        Some(pool.clone()),
+        api_payments::ApiPaymentPolicyCatalog::new(false, "testnet-10", 0),
+    );
+    let app = Router::new()
+        .route("/tx/{txid}/sync", post(tx_sync))
+        .route("/readyz", get(readyz))
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(
+            shadow::ShadowApi::new(pool.clone()).unwrap(),
+            shadow::fence,
+        ));
+    let id = "ab".repeat(32);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/tx/{id}/sync"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body["pending"], true);
+    assert_eq!(body["indexed"], false);
+    assert_eq!(body["queued"], false);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM shadow_v2.control")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tn10_direct_sync_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    for path in [
+        format!("/tx/{id}/sync?force=true"),
+        format!("/tx/%61{}/sync", &id[1..]),
+        "/tx/bad/sync".into(),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    sqlx::query(
+        "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '61 seconds'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query(
+        "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp(),seed_manifest='{}'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/tx/{id}/sync"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
