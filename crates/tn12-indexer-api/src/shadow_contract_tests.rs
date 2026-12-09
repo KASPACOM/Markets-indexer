@@ -826,6 +826,24 @@ async fn fresh_dev_freshness_uses_vspc_without_fabricating_rest_observations(poo
         .unwrap();
     sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,source_checked_at=clock_timestamp(),checkpoint_hash=$1,checkpoint_score=10,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
         .bind(vec![1u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
+    // Migrations enqueue projection bootstrap work. This fixture represents a
+    // published generation after all five projection consumers have caught up.
+    let dirty_target: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(id), 0)::BIGINT FROM kcc20_projection_dirty")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    for projection in [
+        "market",
+        "token_page",
+        "activity_feed",
+        "owner_orders",
+        "owner_portfolio_assets",
+    ] {
+        repo::mark_kcc20_projection_refreshed_for(&pool, projection, dirty_target)
+            .await
+            .unwrap();
+    }
     let app = Router::new()
         .route("/kcc20/freshness", get(kcc20_freshness))
         .with_state(test_state(
@@ -861,6 +879,25 @@ async fn fresh_dev_freshness_uses_vspc_without_fabricating_rest_observations(poo
     assert_eq!(body["scanner"]["cursorBlueScore"], 10);
     assert_eq!(body["scanner"]["restObservationFresh"], false);
     assert!(body["scanner"]["restDatabaseBlueScore"].is_null());
+    sqlx::query("INSERT INTO kcc20_projection_dirty(reason, created_at_ms) VALUES ('freshness-regression', 1000)")
+        .execute(&pool).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/kcc20/freshness")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["stale"], true);
+    assert_eq!(body["projections"]["ownerOrders"]["pending"], true);
     sqlx::query(
         "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '61 seconds'",
     )

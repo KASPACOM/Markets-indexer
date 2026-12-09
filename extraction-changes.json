@@ -4,7 +4,7 @@
   "docs/architecture/tn10-shadow-v2.md": "fbab1653e81cf53e596cfefee3e632a47995108377bbc893d970d22f7a2106cb",
   "Cargo.lock": "97e24ff7cb26028aa1280f164a034eac417fafad67a68eb867fac9ce2c636866",
   "crates/tn12-indexer-api/src/shadow.rs": "bc684861f7c7d12df23078fdb06a080b8a04e8be0a0713b32060d6638ffbbfd1",
-  "crates/tn12-indexer-api/src/shadow_contract_tests.rs": "222c3cd249d97ae75f7cac8fa8ec6ba0a49d658a6112ac072716d3feaf2185b4",
+  "crates/tn12-indexer-api/src/shadow_contract_tests.rs": "4bb0a662ca02962ae41da92e4333b6bad6fdff6107cde8d3fe0e33adcd26a663",
   "scripts/shadow-v2/archive.py": "1edca68cde358c35e4e3e581914054f29fa6793ed29a6881c48618c0a0201507",
   "scripts/shadow-v2/snapshot.py": "4ccdfef8c557fe2933c8cc326cca7a7456ec5923a19ab8a0841432582b2dffc5",
   "scripts/shadow-v2/test_archive.py": "4e6afc52159573c8b87fb5531dd0955e38bfcc367c7648b7d4eaff1ed0a85def",
