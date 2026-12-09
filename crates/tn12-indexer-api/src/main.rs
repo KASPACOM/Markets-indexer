@@ -69,6 +69,9 @@ struct Cli {
     /// Enable read-only shadow serving for this exact database instance.
     #[arg(long, env = "SHADOW_INSTANCE_ID")]
     shadow_instance_id: Option<String>,
+    /// TN10 only: serve available data while explicitly reporting incomplete coverage.
+    #[arg(long, env = "SHADOW_ALLOW_INCOMPLETE_READS", default_value_t = false)]
+    shadow_allow_incomplete_reads: bool,
     /// Directory of captured REST transaction JSON files to replay on startup.
     #[arg(long)]
     fixture_dir: Option<PathBuf>,
@@ -406,6 +409,9 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    anyhow::ensure!(!cli.shadow_allow_incomplete_reads ||
+        (cli.shadow_instance_id.is_some() && cli.api_payment_network_id == "testnet-10"),
+        "incomplete reads require a fenced testnet-10 V2 instance");
 
     if cli.shadow_instance_id.is_some() {
         anyhow::ensure!(!cli.migrate && cli.fixture_dir.is_none() && !cli.api_payments_enabled
@@ -437,7 +443,7 @@ async fn main() -> Result<()> {
         tn12_indexer_db::shadow::verify(&pool, &cli.api_payment_network_id, instance).await?;
         tn12_indexer_db::shadow::verify_decoder(&pool, option_env!("SHADOW_DECODER_REVISION")
             .ok_or_else(|| anyhow::anyhow!("shadow API requires compiled SHADOW_DECODER_REVISION"))?).await?;
-        Some(shadow::ShadowApi::new(pool)?)
+        Some(shadow::ShadowApi::new(pool)?.with_incomplete_reads(&cli.api_payment_network_id, cli.shadow_allow_incomplete_reads)?)
     } else { None };
     let history_pool = match cli.history_database_url.as_deref() {
         Some(url) => Some(db_connect(url).await.context("connect history db")?),
