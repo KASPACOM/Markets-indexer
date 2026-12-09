@@ -41,12 +41,16 @@ mint_authority_summary AS MATERIALIZED (
     SELECT
         token.token_id,
         COALESCE((
-            SELECT SUM((active.state->>'remainingSupply')::NUMERIC)
+            -- Current imports keep mutable fields inside the verified authority
+            -- opening. Legacy decoded top-level values retain precedence.
+            SELECT SUM(COALESCE(active.state->>'remainingSupply',
+                                active.state#>>'{mintAuthorityExtension,remainingSupply}')::NUMERIC)
             FROM covenant_utxos active
             WHERE active.covenant_id = token.token_id
               AND active.status = 'active'
               AND active.state->>'isMintAuthority' = 'true'
-              AND active.state->>'remainingSupply' ~ '^[0-9]+$'
+              AND COALESCE(active.state->>'remainingSupply',
+                           active.state#>>'{mintAuthorityExtension,remainingSupply}') ~ '^[0-9]+$'
         ), 0) AS remaining_supply
     FROM token_ids token
 ),
@@ -54,7 +58,9 @@ active_mint_policy AS (
     SELECT
         active.covenant_id AS token_id,
         MIN((active.state->>'mintPolicy')::SMALLINT) AS active_mint_policy_value,
-        BOOL_OR(COALESCE((active.state->>'publicMintActive')::BOOLEAN, FALSE)) AS public_mint_active
+        BOOL_OR(COALESCE((active.state->>'publicMintActive')::BOOLEAN,
+                         (active.state#>>'{mintAuthorityExtension,publicMintActive}')::BOOLEAN,
+                         FALSE)) AS public_mint_active
     FROM token_ids token
     JOIN covenant_utxos active ON active.covenant_id = token.token_id
     WHERE active.status = 'active'
