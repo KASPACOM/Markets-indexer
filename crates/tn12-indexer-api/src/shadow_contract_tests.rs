@@ -356,6 +356,113 @@ async fn dev_incomplete_reads_preserve_available_data_and_recovery_fences(pool: 
 }
 
 #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn current_import_incompleteness_survives_empty_pending_queue_and_recovery(pool: PgPool) {
+    let fixture: Vec<RestTransaction> = serde_json::from_str(include_str!(
+        "../../tn12-indexer-db/tests/fixtures/tn10-dense-generic-32.json"
+    ))
+    .unwrap();
+    let mut observed = fixture[0].clone();
+    observed.inputs.clear();
+    observed.outputs.truncate(1);
+    PgPersister::new(pool.clone())
+        .persist_tx(&observed)
+        .await
+        .unwrap();
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,source_checked_at=clock_timestamp(),checkpoint_hash=$1,checkpoint_score=10,history_start_hash=$1,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
+        .bind(vec![0u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false,"current_imports_incomplete":true}))
+        .execute(&pool).await.unwrap();
+    sqlx::query("SELECT shadow_v2.install_guards()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        pending, 0,
+        "coverage remains incomplete even without deferred decodes"
+    );
+    let base = Router::new()
+        .route("/utxos", get(list_active_utxos))
+        .route("/readyz", get(|| async { "inner" }))
+        .with_state(test_state(
+            Some(pool.clone()),
+            api_payments::ApiPaymentPolicyCatalog::new(false, "testnet-10", 0),
+        ));
+    let strict = base.clone().layer(middleware::from_fn_with_state(
+        shadow::ShadowApi::new(pool.clone()).unwrap(),
+        shadow::fence,
+    ));
+    let flagged = base.clone().layer(middleware::from_fn_with_state(
+        shadow::ShadowApi::new(pool.clone())
+            .unwrap()
+            .with_incomplete_reads("testnet-10", true)
+            .unwrap(),
+        shadow::fence,
+    ));
+    let request = || {
+        Request::builder()
+            .uri("/utxos?limit=1")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let rejected = strict.oneshot(request()).await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rejected.headers()["x-indexer-coverage"], "incomplete");
+    let error: Value =
+        serde_json::from_slice(&to_bytes(rejected.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(error["error"], "current_import_coverage_incomplete");
+    let expected = base.oneshot(request()).await.unwrap();
+    assert_eq!(expected.status(), StatusCode::OK);
+    let response = flagged.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-indexer-coverage"], "incomplete");
+    assert_eq!(response.headers()["x-indexer-read-mode"], "dev-incomplete");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+        to_bytes(expected.into_body(), 1024 * 1024).await.unwrap()
+    );
+    let health = flagged
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let health: Value =
+        serde_json::from_slice(&to_bytes(health.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(health["currentImportsIncomplete"], true);
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('current-import-api-recovery')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT shadow_v2.begin_plan($1,$2,$3,11,ARRAY['ingestor','projection'],'[]')")
+        .bind(epoch)
+        .bind(vec![0u8; 32])
+        .bind(vec![1u8; 32])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let recovering = flagged.oneshot(request()).await.unwrap();
+    assert_eq!(
+        recovering.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "incomplete reads must still reject an unpublished recovery generation"
+    );
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
 async fn shadow_current_read_contracts_bound_admission_and_release_timed_out_fences(pool: PgPool) {
     sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
         .execute(&pool)
