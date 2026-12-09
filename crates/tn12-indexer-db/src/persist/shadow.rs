@@ -36,40 +36,62 @@ impl PgPersister {
                         && body.accepting_block_blue_score.is_some(),
                     "shadow apply lacks acceptance evidence"
                 );
-                sqlx::query("SAVEPOINT shadow_decode")
-                    .execute(&mut *conn)
-                    .await?;
-                let result = self
-                    .persist_tx_effects(&mut conn, &body, None, false, None)
-                    .await;
-                match result {
-                    Err(error)
-                        if error
-                            .downcast_ref::<tn12_indexer_decoder::InterpretationFailure>()
-                            .is_some()
-                            && error
-                                .downcast_ref::<tn12_indexer_decoder::IntegrityFailure>()
-                                .is_none() =>
-                    {
-                        sqlx::query("ROLLBACK TO SAVEPOINT shadow_decode")
-                            .execute(&mut *conn)
-                            .await?;
-                        self.persist_tx_effects(
-                            &mut conn,
-                            &body,
-                            None,
-                            false,
-                            Some(&format!("{error:#}")),
-                        )
+                let missing = shadow_identity::missing_parent(&mut conn, &body).await?;
+                if missing.is_some()
+                    || shadow_identity::pending_raw_dependency(&mut conn, &body).await?
+                {
+                    shadow_identity::retain(&mut conn, &body, missing.as_ref()).await?;
+                } else {
+                    sqlx::query("SAVEPOINT shadow_decode")
+                        .execute(&mut *conn)
                         .await?;
+                    let result = self
+                        .persist_tx_effects(&mut conn, &body, None, false, None)
+                        .await;
+                    match result {
+                        Err(error)
+                            if error
+                                .downcast_ref::<identity::MissingIdentityDependency>()
+                                .is_some() =>
+                        {
+                            sqlx::query("ROLLBACK TO SAVEPOINT shadow_decode")
+                                .execute(&mut *conn)
+                                .await?;
+                            shadow_identity::retain(
+                                &mut conn,
+                                &body,
+                                error.downcast_ref::<identity::MissingIdentityDependency>(),
+                            )
+                            .await?;
+                        }
+                        Err(error)
+                            if error
+                                .downcast_ref::<tn12_indexer_decoder::InterpretationFailure>()
+                                .is_some()
+                                && error
+                                    .downcast_ref::<tn12_indexer_decoder::IntegrityFailure>()
+                                    .is_none() =>
+                        {
+                            sqlx::query("ROLLBACK TO SAVEPOINT shadow_decode")
+                                .execute(&mut *conn)
+                                .await?;
+                            self.persist_tx_effects(
+                                &mut conn,
+                                &body,
+                                None,
+                                false,
+                                Some(&format!("{error:#}")),
+                            )
+                            .await?;
+                        }
+                        other => {
+                            other?;
+                        }
                     }
-                    other => {
-                        other?;
-                    }
+                    sqlx::query("RELEASE SAVEPOINT shadow_decode")
+                        .execute(&mut *conn)
+                        .await?;
                 }
-                sqlx::query("RELEASE SAVEPOINT shadow_decode")
-                    .execute(&mut *conn)
-                    .await?;
                 sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) VALUES($1,$2,'accepted',$3,$4)")
                     .bind(plan).bind(cursor).bind(hex::decode(&body.transaction_id)?)
                     .bind(hex::decode(body.accepting_block_hash.as_deref().unwrap())?).execute(&mut *conn).await?;

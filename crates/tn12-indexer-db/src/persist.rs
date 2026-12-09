@@ -5,6 +5,7 @@
 //! and REST shapes that still omit covenant binding metadata.
 
 mod shadow;
+mod shadow_identity;
 pub mod genesis;
 pub mod identity;
 
