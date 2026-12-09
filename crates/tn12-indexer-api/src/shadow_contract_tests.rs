@@ -415,7 +415,7 @@ async fn current_import_incompleteness_survives_empty_pending_queue_and_recovery
     let rejected = strict.oneshot(request()).await.unwrap();
     assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(rejected.headers()["x-indexer-coverage"], "incomplete");
-    let error: Value =
+    let error: serde_json::Value =
         serde_json::from_slice(&to_bytes(rejected.into_body(), 1024 * 1024).await.unwrap())
             .unwrap();
     assert_eq!(error["error"], "current_import_coverage_incomplete");
@@ -440,7 +440,7 @@ async fn current_import_incompleteness_survives_empty_pending_queue_and_recovery
         )
         .await
         .unwrap();
-    let health: Value =
+    let health: serde_json::Value =
         serde_json::from_slice(&to_bytes(health.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(health["currentImportsIncomplete"], true);
     let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('current-import-api-recovery')")
