@@ -38,3 +38,13 @@ handoff authorizes no provisioning, restart, live adoption, pruning or consumer
 cutover. The audit is executable using isolated fixtures. A future restart needs
 current source-history and seed checks; old deployment notes do not prove the
 old checkpoint or database is still available.
+
+## Functional follow-up checklist (2026-12-10)
+
+Source review and isolated reproductions: [functional audit](functional-20261210.md).
+These items supplement the historical baseline above.
+
+- [ ] **High: preserve coverage metadata at the backend boundary.** Incomplete claim history must not replace verified canonical claim state; retain explicit partial coverage on DEV display reads. Owner: kcc20-backend.
+- [ ] **Medium: consistent multi-page reads.** Preserve generation/version metadata and prevent mixed-generation wallet balances and other paginated projections. Include concurrent insert, removal and reorder regressions. Owner: kcc20-backend and Markets-indexer API contract.
+- [ ] **Active: authenticated transaction sync.** Replace the observation-only receipt with bounded durable intake that wakes the canonical writer and waits briefly for verified publication. Never enable the legacy independent writer against V2.
+- [ ] **Validation: populated contract parity.** Exercise deployment, mint, wallet balances, order placement/fill/cancel, sort/filter combinations and multi-page reads against funded fixtures. Empty endpoint responses are not parity evidence.
