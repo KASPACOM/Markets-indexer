@@ -147,7 +147,7 @@ async fn direct_sync_upgrade_installs_queue_on_older_idle_databases(pool: PgPool
         "UPDATE shadow_v2.control SET checkpoint_hash=$1,checkpoint_score=0,seed_manifest=$2",
     )
     .bind(vec![0u8; 32])
-    .bind(json!({"decoder_revision":decoder,"source_identity":{"decoder_revision":decoder}}))
+    .bind(json!({"decoder_revision":decoder,"source_identity":{"decoder_revision":decoder,"genesis_hash":"f896a3034873be1739fc4359236899fd3d65d2bc94f9780df0d0da3eb1cc4370"}}))
     .execute(&pool)
     .await
     .unwrap();

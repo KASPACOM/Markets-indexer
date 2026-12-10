@@ -26,5 +26,5 @@
   "crates/tn12-indexer-api/Cargo.toml": "cf1b70f2832b02793a6ef102059faec1d98ec7b952d8f33318f0eb3a6de5b9ab",
   "crates/tn12-indexer-crawl/src/lib.rs": "a58771f12f8cc77627e7c4352f00a4d86d973d31169172d1492cfcd284372c51",
   "crates/tn12-indexer-db/src/persist/rest_replay_fence.rs": "930793288407a466d5e1974732d65978608afeeffa1af3141fe3202f0465417f",
-  "crates/tn12-indexer-cli/tests/shadow_replay.rs": "fb51e815b5cd6940217062e7e94539e753bd66d12ec9534b16b3c0e796305921"
+  "crates/tn12-indexer-cli/tests/shadow_replay.rs": "d6720caaac5fcfbbec25dfc22b31b49756a1ce07ec7c63d59dca23df4aec3549"
 }
