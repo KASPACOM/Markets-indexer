@@ -482,7 +482,16 @@ pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
             );
             body["txidHex"] = json!(txid);
             body["pending"] = json!(!decoded);
-            body["queued"] = json!(!decoded);
+            let queued = if decoded {
+                false
+            } else {
+                match sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM shadow_v2.tx_sync_requests WHERE txid=$1 AND expires_at>clock_timestamp())")
+                    .bind(&id).fetch_one(pool).await {
+                    Ok(queued) => queued,
+                    Err(_) => return unavailable(),
+                }
+            };
+            body["queued"] = json!(queued);
             body["syncMode"] = json!("canonical-feed-priority");
             body["retryAfterMs"] = json!(1000);
             body["decodingStatus"] = json!(if decoded { "decoded" } else { "pending" });
