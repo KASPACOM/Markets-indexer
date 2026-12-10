@@ -39,5 +39,6 @@ pub mod bounded_notification;
 pub mod durable_join;
 pub mod durable_consumer;
 pub mod shadow_source;
+pub mod shadow_pipeline;
 
 mod cached_prevout;

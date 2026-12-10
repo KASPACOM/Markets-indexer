@@ -13,6 +13,10 @@ use kaspa_wrpc_client::prelude::*;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tn12_indexer_db::persist::current_import::CurrentOutput;
@@ -29,6 +33,17 @@ const FRAME_BYTES: usize = crate::bounded_notification::SHADOW_CHAIN_FRAME_BYTES
 const FETCH_BYTES: usize = 64 * 1024 * 1024;
 const FETCH_BLOCKS: usize = 256;
 const CURRENT_ADDRESSES: usize = 256;
+static SHADOW_DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn charge_window(budget: &AtomicUsize, bytes: usize) -> Result<()> {
+    budget
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes)
+                .filter(|total| *total <= FETCH_BYTES)
+        })
+        .map_err(|_| anyhow::anyhow!("shadow source window byte budget exceeded"))?;
+    Ok(())
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("shadow window evicted required evidence from the bounded join cache")]
@@ -96,6 +111,8 @@ pub struct ShadowSource {
     id: u64,
     network: String,
     bytes: usize,
+    body_sources: Vec<ShadowSource>,
+    budget: Arc<AtomicUsize>,
 }
 pub struct ShadowPlan {
     pub target: ChainAnchor,
@@ -239,6 +256,8 @@ impl ShadowSource {
             id: 0,
             network: network.into(),
             bytes: 0,
+            body_sources: Vec::new(),
+            budget: Arc::new(AtomicUsize::new(0)),
         };
         let info: Serializable<GetServerInfoResponse> = source
             .call(
@@ -253,7 +272,54 @@ impl ShadowSource {
         Ok(source)
     }
 
-    async fn call<Q: BorshSerialize, R: BorshDeserialize>(
+    /// Optional split-runtime hydration pool. Every socket is network-verified.
+    /// A failed request discards this whole source before reconnecting.
+    pub async fn enable_parallel_fetch(&mut self, endpoint: &str) -> Result<()> {
+        ensure!(
+            self.body_sources.is_empty(),
+            "body pool already initialized"
+        );
+        for _ in 0..4 {
+            let mut source = Self::connect(endpoint, &self.network).await?;
+            source.budget = self.budget.clone();
+            self.body_sources.push(source);
+        }
+        Ok(())
+    }
+
+    async fn blocks(&mut self, hashes: &[RpcHash]) -> Result<Vec<RpcBlock>> {
+        if self.body_sources.is_empty() {
+            let mut blocks = Vec::new();
+            for hash in hashes {
+                blocks.push(self.block(&hash.to_string()).await?);
+            }
+            return Ok(blocks);
+        }
+        ensure!(hashes.len() <= 4, "body concurrency exceeds four");
+        let results = futures::future::join_all(
+            self.body_sources
+                .iter_mut()
+                .zip(hashes)
+                .map(|(source, hash)| async move { source.block(&hash.to_string()).await }),
+        )
+        .await;
+        let used = self
+            .body_sources
+            .iter()
+            .try_fold(self.bytes, |total, source| {
+                total
+                    .checked_add(source.bytes)
+                    .context("source byte overflow")
+            })?;
+        ensure!(
+            used <= FETCH_BYTES,
+            "shadow source window byte budget exceeded"
+        );
+        // join_all preserves request order even when sockets finish out of order.
+        results.into_iter().collect()
+    }
+
+    async fn call<Q: BorshSerialize, R: BorshDeserialize + Send + 'static>(
         &mut self,
         op: RpcApiOps,
         request: Q,
@@ -279,6 +345,8 @@ impl ShadowSource {
                     Message::Pong(_) => continue,
                     _ => anyhow::bail!("unexpected shadow RPC frame"),
                 };
+                // Charge every socket to the same window before deserialization.
+                charge_window(&self.budget, bytes.len())?;
                 self.bytes = self
                     .bytes
                     .checked_add(bytes.len())
@@ -293,12 +361,16 @@ impl ShadowSource {
                         && reply.header.id == Some(id),
                     "shadow response identity mismatch"
                 );
-                crate::bounded_notification::validate_shadow_response(op, reply.payload)?;
-                return Ok(
-                    std::result::Result::<R, workflow_rpc::error::ServerError>::try_from_slice(
-                        reply.payload,
-                    )??,
-                );
+                let payload = reply.payload.to_vec();
+                drop(reply);
+                drop(bytes);
+                let permit = SHADOW_DECODES.acquire().await?;
+                return tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    crate::bounded_notification::validate_shadow_response(op, &payload)?;
+                    Ok(std::result::Result::<R, workflow_rpc::error::ServerError>::try_from_slice(&payload)??)
+                }).await?;
+
             }
         })
         .await
@@ -324,6 +396,7 @@ impl ShadowSource {
     pub async fn fresh_dev_anchor(&mut self, hash: &str) -> Result<(ChainAnchor, u64)> {
         ensure!(self.network == "testnet-10", "fresh DEV requires TN10");
         self.bytes = 0;
+        self.budget.store(0, Ordering::Relaxed);
         let block = self.block(hash).await?;
         let response: Serializable<GetVirtualChainFromBlockResponse> = self
             .call(
@@ -362,6 +435,7 @@ impl ShadowSource {
         );
         let addresses = current_addresses(outputs)?;
         self.bytes = 0;
+        self.budget.store(0, Ordering::Relaxed);
         let block = self.block(&anchor.block_hash).await?;
         validate_current_floor(&block, anchor)?;
         let response: Serializable<GetUtxosByAddressesResponse> = self
@@ -526,6 +600,10 @@ impl ShadowSource {
         cache_bytes: usize,
     ) -> Result<Option<ShadowPlan>> {
         self.bytes = 0;
+        self.budget.store(0, Ordering::Relaxed);
+        for source in &mut self.body_sources {
+            source.bytes = 0;
+        }
         ensure!(anchor.network == self.network, "anchor network mismatch");
         let anchor_block = self.block(&anchor.block_hash).await?;
         ensure!(
@@ -580,48 +658,54 @@ impl ShadowSource {
             schedule_body(&mut queue, &mut scheduled, *hash)?;
         }
         let mut headers = Vec::new();
-        while let Some(rpc_hash) = queue.pop_front() {
-            let hash = rpc_hash.to_string();
-            let block = if rpc_hash == anchor_hash {
-                anchor_block.clone()
-            } else {
-                self.block(&hash).await?
-            };
-            let verbose = block
-                .verbose_data
-                .as_ref()
-                .context("node omitted selected parent evidence")?;
-            ensure!(!verbose.is_header_only, "node omitted transaction bodies");
-            // Expand only selected chain blocks. Their merge set holds the
-            // accepted bodies; recursively traversing all ancestors is forbidden.
-            let on_path = event
-                .added_chain_block_hashes
+        while !queue.is_empty() {
+            let hashes: Vec<_> = (0..4).filter_map(|_| queue.pop_front()).collect();
+            let requested: Vec<_> = hashes
                 .iter()
-                .chain(event.removed_chain_block_hashes.iter())
-                .any(|h| *h == rpc_hash);
-            if on_path {
-                schedule_body(&mut queue, &mut scheduled, verbose.selected_parent_hash)?;
-                if event
+                .copied()
+                .filter(|h| *h != anchor_hash)
+                .collect();
+            let mut fetched = self.blocks(&requested).await?.into_iter();
+            for rpc_hash in hashes {
+                let hash = rpc_hash.to_string();
+                let block = if rpc_hash == anchor_hash {
+                    anchor_block.clone()
+                } else {
+                    fetched.next().context("missing hydrated body")?
+                };
+                let verbose = block
+                    .verbose_data
+                    .as_ref()
+                    .context("node omitted selected parent evidence")?;
+                ensure!(!verbose.is_header_only, "node omitted transaction bodies");
+                // Expand only selected chain blocks. Their merge set holds the
+                // accepted bodies; recursively traversing all ancestors is forbidden.
+                let on_path = event
                     .added_chain_block_hashes
                     .iter()
-                    .any(|h| *h == rpc_hash)
-                {
-                    for hash in verbose
-                        .merge_set_blues_hashes
+                    .chain(event.removed_chain_block_hashes.iter())
+                    .any(|h| *h == rpc_hash);
+                if on_path {
+                    schedule_body(&mut queue, &mut scheduled, verbose.selected_parent_hash)?;
+                    if event
+                        .added_chain_block_hashes
                         .iter()
-                        .chain(verbose.merge_set_reds_hashes.iter())
+                        .any(|h| *h == rpc_hash)
                     {
-                        schedule_body(&mut queue, &mut scheduled, *hash)?;
+                        for hash in verbose
+                            .merge_set_blues_hashes
+                            .iter()
+                            .chain(verbose.merge_set_reds_hashes.iter())
+                        {
+                            schedule_body(&mut queue, &mut scheduled, *hash)?;
+                        }
+                        headers.push(json!({"hash":hash,"score":block.header.blue_score,"time":block.header.timestamp,"daa":block.header.daa_score,"parents":block.header.parents_by_level.first().map(|v|v.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default()}));
                     }
-                    headers.push(json!({"hash":hash,"score":block.header.blue_score,"time":block.header.timestamp,"daa":block.header.daa_score,"parents":block.header.parents_by_level.first().map(|v|v.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default()}));
                 }
-            }
-            cache.remember_block(&block, prefix)?;
-            if cache.has_evicted() {
-                return Err(WindowCacheEvicted.into());
-            }
-            if queue.is_empty() {
-                break;
+                cache.remember_block(&block, prefix)?;
+                if cache.has_evicted() {
+                    return Err(WindowCacheEvicted.into());
+                }
             }
         }
         let proof = cache

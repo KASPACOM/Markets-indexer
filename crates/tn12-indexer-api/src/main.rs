@@ -7,6 +7,7 @@
 #![recursion_limit = "512"]
 
 mod shadow;
+mod serving;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -69,6 +70,11 @@ struct Cli {
     /// Enable read-only shadow serving for this exact database instance.
     #[arg(long, env = "SHADOW_INSTANCE_ID")]
     shadow_instance_id: Option<String>,
+    /// Enable two-bank serving. --database-url is bank A; all API DSNs are read-only.
+    #[arg(long, env = "SERVING_CANONICAL_DATABASE_URL", hide_env_values = true)]
+    serving_canonical_database_url: Option<String>,
+    #[arg(long, env = "SERVING_B_DATABASE_URL", hide_env_values = true)]
+    serving_b_database_url: Option<String>,
     /// TN10 only: serve available data while explicitly reporting incomplete coverage.
     #[arg(long, env = "SHADOW_ALLOW_INCOMPLETE_READS", default_value_t = false)]
     shadow_allow_incomplete_reads: bool,
@@ -419,6 +425,9 @@ async fn main() -> Result<()> {
             && cli.api_payment_rest_url.is_none() && cli.kaspa_wrpc_url.is_none(),
             "shadow API forbids migrations, fixtures, payments and external/history sources");
     }
+    let split_serving = cli.serving_canonical_database_url.is_some();
+    anyhow::ensure!(split_serving == cli.serving_b_database_url.is_some()
+        && (!split_serving || cli.shadow_instance_id.is_some()), "serving requires canonical, bank A/B and instance identity");
     let persister = if let Some(url) = cli.database_url.as_deref() {
         let pool = db_connect(url).await.context("connect db")?;
         let is_shadow: bool = sqlx::query_scalar("SELECT to_regnamespace('shadow_v2') IS NOT NULL")
@@ -440,10 +449,12 @@ async fn main() -> Result<()> {
     };
     let shadow_api = if let Some(instance) = cli.shadow_instance_id.as_deref() {
         let pool = persister.as_ref().context("shadow API requires an explicit database")?.pool().clone();
-        tn12_indexer_db::shadow::verify(&pool, &cli.api_payment_network_id, instance).await?;
+        if split_serving { tn12_indexer_db::shadow::verify_serving(&pool, &cli.api_payment_network_id, instance).await?; }
+        else { tn12_indexer_db::shadow::verify(&pool, &cli.api_payment_network_id, instance).await?; }
         tn12_indexer_db::shadow::verify_decoder(&pool, option_env!("SHADOW_DECODER_REVISION")
             .ok_or_else(|| anyhow::anyhow!("shadow API requires compiled SHADOW_DECODER_REVISION"))?).await?;
-        Some(shadow::ShadowApi::new(pool)?.with_incomplete_reads(&cli.api_payment_network_id, cli.shadow_allow_incomplete_reads)?)
+        let guard = shadow::ShadowApi::new(pool)?.with_incomplete_reads(&cli.api_payment_network_id, cli.shadow_allow_incomplete_reads)?;
+        Some(if split_serving { guard.as_serving_bank() } else { guard })
     } else { None };
     let history_pool = match cli.history_database_url.as_deref() {
         Some(url) => Some(db_connect(url).await.context("connect history db")?),
@@ -542,6 +553,36 @@ async fn main() -> Result<()> {
         replay_fixture_dir(&state, dir).await?;
     }
 
+    let bank_b = if split_serving {
+        let pool = db_connect(cli.serving_b_database_url.as_deref().unwrap()).await?;
+        tn12_indexer_db::shadow::verify_serving(&pool, &cli.api_payment_network_id, cli.shadow_instance_id.as_deref().unwrap()).await?;
+        serving::require_read_only(&pool, "b").await?;
+        serving::require_read_only(state.persister.as_ref().unwrap().pool(), "a").await?;
+        let mut other = state.clone();
+        other.persister = Some(Arc::new(PgPersister::with_network_id(pool.clone(),state.network_id.clone())));
+        let guard = shadow::ShadowApi::new(pool)?.with_incomplete_reads(&cli.api_payment_network_id, cli.shadow_allow_incomplete_reads)?.as_serving_bank();
+        Some(build_router(other).layer(middleware::from_fn_with_state(guard,shadow::fence)))
+    } else { None };
+    let app = build_router(state);
+
+    let app = if let Some(shadow) = shadow_api {
+        app.layer(middleware::from_fn_with_state(shadow, shadow::fence))
+    } else { app };
+    let app = if let Some(bank_b) = bank_b {
+        let canonical = db_connect(cli.serving_canonical_database_url.as_deref().unwrap()).await?;
+        tn12_indexer_db::shadow::verify_format(&canonical,&cli.api_payment_network_id,cli.shadow_instance_id.as_deref().unwrap(),2).await?;
+        Router::new().fallback(serving::dispatch).with_state(serving::Serving::new(canonical,[app,bank_b]))
+            .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any).expose_headers(Any))
+    } else { app };
+    let listener = tokio::net::TcpListener::bind(&cli.bind)
+        .await
+        .with_context(|| format!("binding {}", cli.bind))?;
+    tracing::info!("listening on http://{}", cli.bind);
+    axum::serve(listener, app).await.context("axum serve")?;
+    Ok(())
+}
+
+fn build_router(state: AppState) -> Router {
     let swagger = Router::<AppState>::from(
         SwaggerUi::new("/swagger-ui").external_url_unchecked("/openapi.json", openapi::spec()),
     );
@@ -708,15 +749,7 @@ async fn main() -> Result<()> {
             trace_slow_request,
         ));
 
-    let app = if let Some(shadow) = shadow_api {
-        app.layer(middleware::from_fn_with_state(shadow, shadow::fence))
-    } else { app };
-    let listener = tokio::net::TcpListener::bind(&cli.bind)
-        .await
-        .with_context(|| format!("binding {}", cli.bind))?;
-    tracing::info!("listening on http://{}", cli.bind);
-    axum::serve(listener, app).await.context("axum serve")?;
-    Ok(())
+    app
 }
 
 /// Array-valued raw read routes cannot add a JSON envelope without breaking
