@@ -222,4 +222,21 @@ mod paging {
         extra.push(0);
         assert!(crate::bounded_notification::validate_shadow_response(op, &extra).is_err());
     }
+    #[tokio::test]
+    async fn empty_adaptive_reply_does_not_probe_growth() {
+        let (url, server) = node(Case::Empty).await;
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        let mut hint = ShadowBatchHint::new(16).unwrap();
+        hint.observed(4);
+        hint.successes = 63;
+        assert!(source
+            .prepare_adaptive(&anchor(), 10, &mut hint)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(hint.next, 4);
+        assert_eq!(hint.successes, 63);
+        drop(source);
+        assert_eq!(server.await.unwrap(), vec![(false, 10)]);
+    }
 }
