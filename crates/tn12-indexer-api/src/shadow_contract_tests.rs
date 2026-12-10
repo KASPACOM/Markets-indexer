@@ -1414,3 +1414,40 @@ async fn identity_pending_fences_aggregates_but_allows_proven_later_native_genes
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn fresh_dev_sync_wakes_writer_and_waits_without_holding_publication_fence(pool: PgPool) {
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION).execute(&pool).await.unwrap();
+    let id = vec![7u8;32];
+    let plan: i64 = sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],1,0) RETURNING id")
+        .bind(&id).fetch_one(&pool).await.unwrap();
+    sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,10,10,'{}',1000,true,1000)")
+        .bind(&id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) VALUES($1,0,'accepted',$2,$2)")
+        .bind(plan).bind(&id).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET ready=false,active_plan=$1,checkpoint_hash=$3,source_validated=true,source_checked_at=clock_timestamp(),seed_manifest=$2")
+        .bind(plan).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).bind(&id).execute(&pool).await.unwrap();
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool).await.unwrap();
+    listener.listen("shadow_v2_tx_sync").await.unwrap();
+    let publisher_pool = pool.clone();
+    let publisher = tokio::spawn(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(3), listener.recv()).await.unwrap().unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.tx_sync_requests").fetch_one(&publisher_pool).await.unwrap(),1);
+        let mut tx = publisher_pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout='500ms'").execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE shadow_v2.control SET ready=true,active_plan=NULL,generation=42,source_checked_at=clock_timestamp()")
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    });
+    let app = Router::new().route("/tx/{txid}/sync",post(tx_sync))
+        .with_state(test_state(Some(pool.clone()),api_payments::ApiPaymentPolicyCatalog::new(false,"testnet-10",0)))
+        .layer(middleware::from_fn_with_state(shadow::ShadowApi::new(pool.clone()).unwrap(),shadow::fence));
+    let response = app.oneshot(Request::builder().method("POST").uri(format!("/tx/{}/sync",hex::encode(id))).body(Body::empty()).unwrap()).await.unwrap();
+    publisher.await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    let body: serde_json::Value=serde_json::from_slice(&to_bytes(response.into_body(),1024*1024).await.unwrap()).unwrap();
+    assert_eq!(body["indexed"],true);
+    assert_eq!(body["queued"],false);
+    assert_eq!(body["generation"],42);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.tx_sync_requests").fetch_one(&pool).await.unwrap(),0);
+}
