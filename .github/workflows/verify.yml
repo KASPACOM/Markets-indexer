@@ -278,6 +278,8 @@ jobs:
     - main
     - docs/worker-split
     - feat/worker-split
+    - docs/source-serving-catchup
+    - feat/source-serving-catchup
   workflow_dispatch: null
 concurrency:
   group: markets-${{ github.workflow }}-${{ github.ref }}
