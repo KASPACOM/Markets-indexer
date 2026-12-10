@@ -1,7 +1,6 @@
 //! Bounded no-covenant-effect batches. Canonical evidence and every cursor remain durable.
 use super::*;
 use sqlx::Row;
-use std::fmt::Write;
 
 const MAX_STEPS: i64 = 128;
 const MAX_BODY_BYTES: i32 = 4096;
@@ -150,19 +149,38 @@ impl PgPersister {
         let cursors: Vec<i64> = (cursor..cursor + count).collect();
         sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) SELECT $1,e.cursor,'accepted',e.txid,e.hash FROM unnest($2::bigint[],$3::bytea[],$4::bytea[]) e(cursor,txid,hash)")
             .bind(plan).bind(&cursors).bind(txids).bind(hashes).execute(&mut *tx).await?;
-        // Simple-query statements execute in order. Only typed internal integer
-        // arguments are formatted, never source strings. Keep the existing
-        // finish_step function and its per-ordinal checks/journal semantics.
-        let mut progress = String::new();
-        for ordinal in cursors {
-            writeln!(
-                progress,
-                "SELECT shadow_v2.finish_step({epoch},{plan},{ordinal});"
-            )?;
-        }
-        sqlx::raw_sql(sqlx::AssertSqlSafe(progress))
-            .execute(&mut *tx)
-            .await?;
+        // The fence and writer lock remain held for this entire transaction.
+        // There are no public effects between these ordinals. Keep every step
+        // journal/revision while avoiding repeated updates of the same rows.
+        let recorded: i64 = sqlx::query_scalar(
+            "WITH bumped AS (
+                UPDATE shadow_v2.control
+                SET revision=revision+$4, heartbeat_at=clock_timestamp()
+                WHERE epoch=$1 AND active_plan=$2 AND owner_id IS NOT NULL
+                  AND $4 BETWEEN 1 AND 128
+                RETURNING revision
+             ), advanced AS (
+                UPDATE shadow_v2.plans p SET cursor=p.cursor+$4
+                FROM bumped
+                WHERE p.id=$2 AND p.status='applying' AND p.cursor=$3
+                  AND p.cursor+$4<=p.step_count
+                RETURNING p.cursor
+             ), recorded AS (
+                INSERT INTO shadow_v2.journal(plan_id,epoch,revision,cursor,phase)
+                SELECT $2,$1,b.revision-$4+n.i,$3+n.i,'step'
+                FROM bumped b CROSS JOIN advanced a
+                CROSS JOIN generate_series(1::bigint,$4::bigint) n(i)
+                ORDER BY n.i
+                RETURNING id
+             ) SELECT count(*) FROM recorded",
+        )
+        .bind(epoch)
+        .bind(plan)
+        .bind(cursor)
+        .bind(count)
+        .fetch_one(&mut *tx)
+        .await?;
+        anyhow::ensure!(recorded == count, "shadow plain progress update mismatch");
         tx.commit().await?;
         tracing::debug!(plan, cursor, count, "shadow plain transfer batch committed");
         Ok(count)
