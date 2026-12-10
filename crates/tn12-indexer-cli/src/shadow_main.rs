@@ -647,8 +647,15 @@ async fn apply_plan(
         let writer_pool = shadow::writer_pool(url, epoch, plan).await?;
         let writer = PgPersister::for_wrpc(writer_pool.clone(), network.to_owned())?
             .with_bounded_writer_lock_wait();
-        for ordinal in cursor..count {
-            writer.apply_shadow_step(epoch, plan, ordinal).await?;
+        let mut ordinal = cursor;
+        while ordinal < count {
+            let plain = writer.apply_shadow_plain_batch(epoch, plan, ordinal).await?;
+            if plain == 0 {
+                writer.apply_shadow_step(epoch, plan, ordinal).await?;
+                ordinal += 1;
+            } else {
+                ordinal += plain;
+            }
         }
         project(&writer_pool).await?;
         // Stop public-table mutations before verification and publication.
