@@ -4,7 +4,10 @@ use clap::{Parser, Subcommand};
 use serde_json::Value;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tn12_indexer_crawl::{durable_inbox::ChainAnchor, shadow_source::ShadowSource};
+use tn12_indexer_crawl::{
+    durable_inbox::ChainAnchor,
+    shadow_source::{ShadowBatchHint, ShadowSource},
+};
 use tn12_indexer_db::{
     persist::current_import::{decode_outputs, validate_available_families, CurrentImport},
     repo, shadow, PgPersister,
@@ -258,6 +261,7 @@ async fn main() -> Result<()> {
                 std::process::id(),
                 SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
             );
+            let mut batch_hint = ShadowBatchHint::new(batch_blocks)?;
             let mut delay = poll_ms;
             let mut repair_cursor = 0i64;
             let mut last_repair = std::time::Instant::now();
@@ -265,7 +269,7 @@ async fn main() -> Result<()> {
                 // Cancellation drops any in-flight SQL transaction; durable plans
                 // remain unavailable until a new owner verifies and resumes them.
                 let outcome = tokio::select! {
-                    result=cycle(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,batch_blocks)=>result,
+                    result=cycle(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,&mut batch_hint)=>result,
                     _=tokio::signal::ctrl_c()=>break,
                 };
                 match outcome {
@@ -537,7 +541,7 @@ async fn cycle(
     network: &str,
     endpoint: &str,
     confirmations: u64,
-    batch_blocks: usize,
+    batch_hint: &mut ShadowBatchHint,
 ) -> Result<()> {
     let (active, hash, score, ready): (Option<i64>, Vec<u8>, i64, bool) = sqlx::query_as(
         "SELECT active_plan,checkpoint_hash,checkpoint_score,ready FROM shadow_v2.control",
@@ -547,14 +551,14 @@ async fn cycle(
     let prepared = if active.is_none() {
         let mut source = ShadowSource::connect(endpoint, network).await?;
         let prepared = source
-            .prepare(
+            .prepare_adaptive(
                 &ChainAnchor {
                     network: network.into(),
                     block_hash: hex::encode(&hash),
                     blue_score: u64::try_from(score)?,
                 },
                 confirmations,
-                batch_blocks,
+                batch_hint,
             )
             .await?;
         sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()")
@@ -649,7 +653,9 @@ async fn apply_plan(
             .with_bounded_writer_lock_wait();
         let mut ordinal = cursor;
         while ordinal < count {
-            let plain = writer.apply_shadow_plain_batch(epoch, plan, ordinal).await?;
+            let plain = writer
+                .apply_shadow_plain_batch(epoch, plan, ordinal)
+                .await?;
             if plain == 0 {
                 writer.apply_shadow_step(epoch, plan, ordinal).await?;
                 ordinal += 1;
