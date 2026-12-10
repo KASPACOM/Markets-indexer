@@ -10,7 +10,13 @@ impl PgPersister {
         let result = self
             .apply_shadow_step_in(&mut conn, epoch, plan, cursor)
             .await?;
-        conn.commit().await?;
+        if result {
+            conn.commit().await?;
+        } else {
+            // A replayed cursor is a complete no-op, including the heartbeat
+            // touched while acquiring the fence.
+            conn.rollback().await?;
+        }
         Ok(result)
     }
 
