@@ -42,6 +42,7 @@ CREATE TABLE shadow_v2.acceptance_events (
     txid bytea, block_hash bytea NOT NULL, PRIMARY KEY(plan_id,cursor)
 );
 CREATE INDEX ON shadow_v2.acceptance_events(txid,plan_id DESC,cursor DESC) WHERE kind='accepted';
+CREATE INDEX direct_sync_removals ON shadow_v2.acceptance_events(block_hash,plan_id,cursor) WHERE kind='removed';
 -- Only retained genesis bodies used by API completeness checks, not transport history.
 CREATE TABLE shadow_v2.steps (
     plan_id bigint NOT NULL, ordinal bigint NOT NULL, kind text NOT NULL, evidence jsonb NOT NULL,

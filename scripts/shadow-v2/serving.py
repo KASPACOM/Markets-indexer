@@ -24,6 +24,7 @@ from snapshot import pg_environment, pg_tool, public_tables
 ROOT = Path(__file__).resolve().parents[2]
 BANK_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/004_serving_bank.sql'
 PAGE_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/005_serving_pages.sql'
+RECEIPT_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/006_serving_receipts.sql'
 METADATA_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/006_serving_metadata.sql'
 REORG_LOCK, BUILDER_LOCK = 73421001, 73421002
 BANK_LOCKS = {'a': 73421003, 'b': 73421004}
@@ -55,6 +56,7 @@ def migrate(source_env, bank_envs):
                         'migration requires matching serving bank')
                 require(one(bank,'SELECT bank FROM serving_v2.bank')['bank'] == label, 'wrong bank label')
                 bank.execute(PAGE_SQL.read_text())
+                bank.execute(RECEIPT_SQL.read_text())
                 bank.execute(METADATA_SQL.read_text())
 
 

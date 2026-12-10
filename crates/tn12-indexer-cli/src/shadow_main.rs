@@ -1,5 +1,6 @@
 //! Isolated V2 runtime. No source URL or database defaults can target V1.
 mod split_runtime;
+mod direct_sync;
 mod split_repair;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
@@ -35,6 +36,8 @@ enum Command {
     },
     /// Project an inactive serving bank; refuses canonical databases.
     ProjectServing,
+    /// Install direct-sync coordination on an idle format-1 database.
+    MigrateDirectSync,
     /// Explicit offline format migration. Requires an idle, verified dataset.
     MigrateSplit,
     /// Format-2 canonical ingestion; serving is advanced by a separate worker.
@@ -90,6 +93,9 @@ enum Command {
     },
     /// Follow the node's accepted chain using bounded pull requests.
     Run {
+        /// REST locator for direct TX sync; bodies and acceptance come from wRPC.
+        #[arg(long, env = "SHADOW_SYNC_REST_URL")]
+        sync_rest_url: Option<String>,
         #[arg(long, env = "SHADOW_WRPC_URL")]
         wrpc_url: String,
         #[arg(long, default_value_t = 10)]
@@ -180,9 +186,24 @@ async fn main() -> Result<()> {
         shadow::verify_decoder(&pool, revision).await?;
     }
     match cli.command {
+        Command::MigrateDirectSync => {
+            shadow::verify(&pool,&cli.network,&cli.instance_id).await?;
+            let mut tx=pool.begin().await?;
+            let idle:bool=sqlx::query_scalar("SELECT active_plan IS NULL AND owner_id IS NULL FROM shadow_v2.control FOR UPDATE").fetch_one(&mut *tx).await?;
+            ensure!(idle,"direct-sync migration requires an idle writer");
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/003_tx_sync.sql")).execute(&mut *tx).await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/004_direct_sync.sql")).execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
         Command::PrepareRepairs { once } => split_repair::prepare(&pool,&cli.network,once).await?,
         Command::MigrateSplit => {
             let mut tx = pool.begin().await?;
+            sqlx::query("SELECT 1 FROM shadow_v2.control FOR UPDATE").execute(&mut *tx).await?;
+            let installed:bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetch_one(&mut *tx).await?;
+            if installed {
+                let outstanding:i64=sqlx::query_scalar("SELECT count(*) FROM shadow_v2.direct_sync").fetch_one(&mut *tx).await?;
+                ensure!(outstanding==0,"historical catch-up must absorb direct transactions before format-2 migration");
+            }
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/003_tx_sync.sql"))
                 .execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/003_worker_split.sql"))
@@ -299,6 +320,7 @@ async fn main() -> Result<()> {
             repair_funding(&cli.database_url, &pool, &cli.network, &wrpc_url, &txid).await?;
         }
         Command::Run {
+            sync_rest_url,
             wrpc_url,
             confirmations,
             poll_ms,
@@ -323,6 +345,13 @@ async fn main() -> Result<()> {
             let mut batch_hint = ShadowBatchHint::new(batch_blocks)?;
             // Dedicated LISTEN connection: notifications only shorten idle sleep.
             // Durable queue polling survives lost notifications and restarts.
+            let sync_rest=sync_rest_url.map(tn12_indexer_crawl::RestClient::new).transpose()?;
+            if sync_rest.is_some(){
+                let installed:bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetch_one(&pool).await?;
+                ensure!(installed,"run migrate-direct-sync before enabling SHADOW_SYNC_REST_URL");
+            }
+            let mut direct_preparer=sync_rest.map(|rest|direct_sync::PreparedDirect::spawn(pool.clone(),rest,cli.network.clone(),wrpc_url.clone(),confirmations));
+            let mut direct_turn=true;
             let mut sync_listener = sqlx::postgres::PgListener::connect(&cli.database_url).await?;
             sync_listener.listen("shadow_v2_tx_sync").await?;
             let mut delay = poll_ms;
@@ -332,9 +361,13 @@ async fn main() -> Result<()> {
                 // Cancellation drops any in-flight SQL transaction; durable plans
                 // remain unavailable until a new owner verifies and resumes them.
                 let outcome = tokio::select! {
-                    result=cycle(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,&mut batch_hint)=>result,
+                    result=async {
+                        if direct_sync::tick(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,direct_preparer.as_mut(),direct_turn).await? { return Ok(()); }
+                        cycle(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,&mut batch_hint,direct_preparer.is_some()).await
+                    }=>result,
                     _=tokio::signal::ctrl_c()=>break,
                 };
+                direct_turn = !direct_turn;
                 let cycle_succeeded = outcome.is_ok();
                 match outcome {
                     Ok(()) => {
@@ -655,9 +688,10 @@ async fn cycle(
     endpoint: &str,
     confirmations: u64,
     batch_hint: &mut ShadowBatchHint,
+    direct_sync_enabled: bool,
 ) -> Result<()> {
-    let (active, hash, score, ready): (Option<i64>, Vec<u8>, i64, bool) = sqlx::query_as(
-        "SELECT active_plan,checkpoint_hash,checkpoint_score,ready FROM shadow_v2.control",
+    let (active, hash, score, ready, revision, advertised): (Option<i64>, Vec<u8>, i64, bool, i64, bool) = sqlx::query_as(
+        "SELECT active_plan,checkpoint_hash,checkpoint_score,ready,revision,COALESCE(to_jsonb(c)->>'direct_sync_enabled'='true',false) FROM shadow_v2.control c",
     )
     .fetch_one(pool)
     .await?;
@@ -678,8 +712,8 @@ async fn cycle(
             .execute(pool)
             .await?;
         match prepared {
-            Some(plan) => Some(plan),
-            None if !ready => Some(tn12_indexer_crawl::shadow_source::ShadowPlan {
+            Some(mut plan) => {direct_sync::reconcile_prepared(pool,&mut plan).await?;Some(plan)},
+            None if !ready || advertised != direct_sync_enabled => Some(tn12_indexer_crawl::shadow_source::ShadowPlan {
                 target: ChainAnchor {
                     network: network.into(),
                     block_hash: hex::encode(&hash),
@@ -698,10 +732,11 @@ async fn cycle(
         .fetch_one(&mut *coordination)
         .await?;
     let unchanged: bool = sqlx::query_scalar(
-        "SELECT active_plan IS NOT DISTINCT FROM $1 AND checkpoint_hash=$2 FROM shadow_v2.control",
+        "SELECT active_plan IS NOT DISTINCT FROM $1 AND checkpoint_hash=$2 AND revision=$3 FROM shadow_v2.control",
     )
     .bind(active)
     .bind(&hash)
+    .bind(revision)
     .fetch_one(&mut *coordination)
     .await?;
     ensure!(
@@ -734,7 +769,7 @@ async fn cycle(
             .await?;
     }
     coordination.commit().await?;
-    apply_plan(url, pool, network, epoch, plan, Some(endpoint)).await
+    apply_plan_with_sync_mode(url, pool, network, epoch, plan, Some(endpoint), Some(direct_sync_enabled)).await
 }
 
 async fn apply_plan(
@@ -744,6 +779,13 @@ async fn apply_plan(
     epoch: i64,
     plan: i64,
     endpoint: Option<&str>,
+) -> Result<()> {
+    apply_plan_with_sync_mode(url, pool, network, epoch, plan, endpoint, None).await
+}
+
+async fn apply_plan_with_sync_mode(
+    url: &str, pool: &PgPool, network: &str, epoch: i64, plan: i64,
+    endpoint: Option<&str>, direct_sync_enabled: Option<bool>,
 ) -> Result<()> {
     let (status, cursor, count): (String, i64, i64) =
         sqlx::query_as("SELECT status,cursor,step_count FROM shadow_v2.plans WHERE id=$1")
@@ -788,6 +830,8 @@ async fn apply_plan(
         let inconsistent:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM covenant_utxos u JOIN blocks b ON b.hash=u.created_block WHERE u.status='active' AND (u.spent_block IS NOT NULL OR u.spent_by_txid IS NOT NULL OR NOT b.is_chain_block))")
             .fetch_one(&mut *tx).await?;
         ensure!(!inconsistent, "active UTXO invariants failed");
+        direct_sync::verify_for_publication(&mut tx,network,endpoint,plan).await?;
+        shadow::retire_direct_sync(&mut tx,plan).await?;
         // These are the two sequential consumers in this runtime; neither is
         // advanced by publication itself.
         for consumer in ["ingestor", "projection"] {
@@ -811,8 +855,16 @@ async fn apply_plan(
             .await?;
         tx.commit().await?;
     }
-    shadow::release_repaired_plan(pool, epoch, plan).await?;
-    tracing::info!(epoch, plan, steps = count, "shadow generation published");
+    if status == "sealed" {
+        let mut tx=pool.begin().await?;
+        let ours:bool=sqlx::query_scalar("SELECT epoch=$1 AND active_plan=$2 FROM shadow_v2.control FOR UPDATE").bind(epoch).bind(plan).fetch_one(&mut *tx).await?;
+        ensure!(ours,"sealed direct publication ownership changed");
+        direct_sync::verify_for_publication(&mut tx,network,endpoint,plan).await?;
+        tx.commit().await?;
+    }
+    shadow::release_repaired_plan_with_sync_mode(pool, epoch, plan, direct_sync_enabled).await?;
+    let ready: bool = sqlx::query_scalar("SELECT ready FROM shadow_v2.control").fetch_one(pool).await?;
+    tracing::info!(epoch, plan, steps = count, ready, "shadow generation committed");
     Ok(())
 }
 

@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 from psycopg.rows import dict_row
 from psycopg.conninfo import make_conninfo, conninfo_to_dict
 from urllib.parse import quote, urlencode
-from serving import reverse_projection, verify_constraints, seed, build_once, transfer_proofs
+from serving import reverse_projection, verify_constraints, seed, build_once, migrate, transfer_proofs
 
 ROOT = Path(__file__).resolve().parents[2]
 H0, H1 = bytes(32), bytes([1]) * 32
@@ -161,6 +161,18 @@ class WorkerSplit(unittest.TestCase):
                     self.assertEqual(bank.execute('SELECT bank,sequence,building,verified FROM serving_v2.bank').fetchone(),(label,0,False,True))
                     self.assertFalse(bank.execute('SELECT ready FROM shadow_v2.control').fetchone()[0])
                     self.assertEqual(bank.execute('SELECT to_regclass(\'shadow_v2.undo\')').fetchone()[0],None)
+                    self.assertIsNotNone(bank.execute("SELECT to_regclass('shadow_v2.direct_sync_removals')").fetchone()[0])
+                    # Emulate an existing bank, then upgrade without reseeding it.
+                    bank.execute('DROP INDEX shadow_v2.direct_sync_removals')
+                    bank.execute("INSERT INTO shadow_v2.acceptance_events VALUES(1,0,'removed',NULL,%s)",(H1,))
+            migrate(keys[0],keys[1:])
+            migrate(keys[0],keys[1:])
+            for name in names:
+                with psycopg.connect(self.dsn,dbname=name,autocommit=True) as bank:
+                    self.assertIsNotNone(bank.execute("SELECT to_regclass('shadow_v2.direct_sync_removals')").fetchone()[0])
+                    self.assertEqual(bank.execute('SELECT block_hash FROM shadow_v2.acceptance_events').fetchall(),[(H1,)])
+                    self.assertEqual(bank.execute('SELECT sequence,building,verified FROM serving_v2.bank').fetchone(),(0,False,True))
+                    self.assertFalse(bank.execute('SELECT ready FROM shadow_v2.control').fetchone()[0])
         finally:
             for key,value in old.items():
                 if value is None: os.environ.pop(key,None)
@@ -252,6 +264,19 @@ class ServingBank(unittest.TestCase):
     def delta(self,seq,table,before,after):
         self.c.execute('SELECT serving_v2.apply_delta(%s,%s,%s,%s)',
             (seq,table,Jsonb(before) if before is not None else None,Jsonb(after) if after is not None else None))
+
+    def test_removed_receipt_lookup_uses_block_index(self):
+        # A receipt for an old TX must not scan unrelated later removals.
+        self.c.execute("INSERT INTO shadow_v2.acceptance_events SELECT n,0,'removed',NULL,decode(md5(n::text),'hex') FROM generate_series(1,10000) n")
+        self.c.execute("INSERT INTO shadow_v2.acceptance_events VALUES(10001,0,'removed',NULL,%s)",(H1,))
+        self.c.execute('ANALYZE shadow_v2.acceptance_events')
+        query="SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events WHERE kind='removed' AND block_hash=%s AND (plan_id,cursor)>(%s,%s))"
+        self.assertTrue(self.c.execute(query,(H1,1,0)).fetchone()['exists'])
+        self.assertFalse(self.c.execute(query,(H1,10001,0)).fetchone()['exists'])
+        plan=self.c.execute('EXPLAIN (FORMAT JSON) '+query,(H1,1,0)).fetchone()['QUERY PLAN']
+        def indexes(node):
+            return [node.get('Index Name')]+[name for child in node.get('Plans',[]) for name in indexes(child)]
+        self.assertIn('direct_sync_removals',indexes(plan[0]['Plan']))
 
     def page(self, rows):
         return self.c.execute('SELECT serving_v2.apply_page(%s)', (Jsonb(rows),)).fetchone()

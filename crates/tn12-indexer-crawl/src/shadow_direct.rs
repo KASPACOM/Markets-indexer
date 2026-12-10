@@ -1,0 +1,141 @@
+//! Transaction-specific source adapter. REST is a locator; node bodies and
+//! acceptance order are the same evidence used by the continuous scanner.
+use super::*;
+use crate::RestClient;
+use tn12_indexer_core::RestTransaction;
+
+impl ShadowSource {
+    pub async fn direct_block_is_canonical(&mut self, hash: &str, score: u64) -> Result<bool> {
+        self.budget.store(0, Ordering::Relaxed);
+        let reply: Serializable<GetBlockResponse> = self
+            .call(
+                RpcApiOps::GetBlock,
+                Serializable(GetBlockRequest::new(hash.parse()?, false)),
+            )
+            .await?;
+        let block = reply.0.block;
+        ensure!(
+            block.header.hash.to_string() == hash,
+            "direct header identity mismatch"
+        );
+        ensure!(
+            block.header.blue_score == score,
+            "direct block score mismatch"
+        );
+        let verbose = block
+            .verbose_data
+            .context("direct block lacks membership evidence")?;
+        ensure!(
+            verbose.hash.to_string() == hash && verbose.blue_score == score,
+            "direct block verbose identity mismatch"
+        );
+        Ok(verbose.is_chain_block)
+    }
+
+    pub async fn direct_transaction(
+        &mut self,
+        rest: &RestClient,
+        txid: &str,
+        confirmations: u64,
+    ) -> Result<(RestTransaction, Value)> {
+        let (mut body, mut anchor) = self.direct_body(rest, txid, confirmations).await?;
+        ensure!(body.inputs.len() <= 32, "direct sync input budget exceeded");
+        let mut parents = Vec::new();
+        let mut evidence_bytes = serde_json::to_vec(&body)?.len();
+        // Hydrate only authentication fields. Never apply historical parent
+        // outputs: a parent body is not proof that its siblings remain unspent.
+        for input in &mut body.inputs {
+            if input.previous_outpoint_script.is_some() && input.previous_outpoint_amount.is_some()
+            {
+                continue;
+            }
+            let (parent, _) = self
+                .direct_body(rest, &input.previous_outpoint_hash, confirmations)
+                .await?;
+            let index: u64 = input.previous_outpoint_index.parse()?;
+            let output = parent
+                .outputs
+                .iter()
+                .find(|o| o.index == index)
+                .context("direct sync parent output missing")?;
+            input.previous_outpoint_script = Some(output.script_public_key.clone());
+            input.previous_outpoint_amount = Some(output.amount);
+            input.previous_outpoint_address = output.script_public_key_address.clone();
+            evidence_bytes = evidence_bytes
+                .checked_add(serde_json::to_vec(&parent)?.len())
+                .context("direct evidence overflow")?;
+            ensure!(
+                evidence_bytes <= 4 * 1024 * 1024,
+                "direct parent evidence byte budget exceeded"
+            );
+            parents.push(parent);
+        }
+        ensure!(
+            serde_json::to_vec(&body)?.len() <= 1024 * 1024,
+            "direct transaction byte budget exceeded"
+        );
+        anchor["direct_parent_evidence"] = serde_json::to_value(parents)?;
+        Ok((body, anchor))
+    }
+
+    async fn direct_body(
+        &mut self,
+        rest: &RestClient,
+        txid: &str,
+        confirmations: u64,
+    ) -> Result<(RestTransaction, Value)> {
+        let locator = rest.get_transaction_with_explicit_acceptance(txid).await?;
+        ensure!(
+            locator.transaction_id == txid && locator.is_accepted,
+            "direct transaction not accepted"
+        );
+        let hash = locator
+            .accepting_block_hash
+            .context("direct transaction lacks accepting block")?;
+        self.budget.store(0, Ordering::Relaxed);
+        let block = self.block(&hash).await?;
+        let verbose = block
+            .verbose_data
+            .as_ref()
+            .context("direct block lacks selected-parent evidence")?;
+        ensure!(
+            verbose.is_chain_block && verbose.hash == block.header.hash,
+            "direct accepting block is not canonical"
+        );
+        let parent = self
+            .block(&verbose.selected_parent_hash.to_string())
+            .await?;
+        let anchor = ChainAnchor {
+            network: self.network.clone(),
+            block_hash: parent.header.hash.to_string(),
+            blue_score: parent.header.blue_score,
+        };
+        let plan = self
+            .prepare(&anchor, confirmations, 1)
+            .await?
+            .context("direct acceptance not yet confirmed")?;
+        ensure!(
+            plan.target.block_hash == hash,
+            "direct acceptance changed during verification"
+        );
+        let steps = plan.steps.as_array().context("direct proof lacks steps")?;
+        ensure!(
+            !steps.iter().any(|s| s["kind"] == "remove"),
+            "direct proof contains a reorg"
+        );
+        let evidence = steps
+            .iter()
+            .find(|s| s["kind"] == "apply" && s["evidence"]["transaction_id"] == txid)
+            .context("requested transaction missing from node acceptance group")?;
+        let body: RestTransaction = serde_json::from_value(evidence["evidence"].clone())?;
+        ensure!(
+            body.is_accepted && body.accepting_block_hash.as_deref() == Some(hash.as_str()),
+            "direct acceptance body mismatch"
+        );
+        let anchor = steps
+            .iter()
+            .find(|s| s["kind"] == "anchor" && s["evidence"]["hash"] == hash)
+            .context("direct proof lacks accepting header")?;
+        Ok((body, anchor["evidence"].clone()))
+    }
+}
