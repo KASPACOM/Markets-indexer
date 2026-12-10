@@ -9,7 +9,8 @@ import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
 from psycopg.rows import dict_row
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import make_conninfo, conninfo_to_dict
+from urllib.parse import quote, urlencode
 from serving import reverse_projection, verify_constraints, seed, build_once
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -190,7 +191,13 @@ class WorkerSplit(unittest.TestCase):
             for key in keys[1:]:
                 name='split_full_'+uuid.uuid4().hex;banks.append(name)
                 self.admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8'").format(sql.Identifier(name)))
-                os.environ[key]=make_conninfo(self.dsn,dbname=name)
+                # The Rust projector accepts PostgreSQL URLs, not libpq keyword DSNs.
+                parameters=conninfo_to_dict(self.dsn)
+                parameters.pop('dbname',None)
+                user=quote(parameters.pop('user','postgres'),safe='')
+                password=parameters.pop('password',None)
+                credentials=user+(':'+quote(password,safe='') if password is not None else '')
+                os.environ[key]='postgresql://'+credentials+'@/'+quote(name,safe='')+'?'+urlencode(parameters)
             seed(keys[0],keys[1:])
             with psycopg.connect(os.environ[keys[0]],autocommit=True,row_factory=dict_row) as source:
                 for cycle in (1,2):
