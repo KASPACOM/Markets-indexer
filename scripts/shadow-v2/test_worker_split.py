@@ -195,13 +195,20 @@ class WorkerSplit(unittest.TestCase):
             with psycopg.connect(os.environ[keys[0]],autocommit=True,row_factory=dict_row) as source:
                 for cycle in (1,2):
                     epoch=fixture.scalar("SELECT shadow_v2.acquire('full-schema')")
-                    plan=fixture.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,'[]')",(epoch,H0,H0))
+                    plan=fixture.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,%s)",
+                        (epoch,H0,H0,Jsonb([{'kind':'anchor','evidence':{'hash':H0.hex()}}])))
+                    with fixture.c.transaction():
+                        fixture.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+                        fixture.c.execute('UPDATE covenant_utxos SET amount_sompi=%s WHERE txid=%s',(5+cycle,H1))
+                        fixture.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(epoch,plan))
                     fixture.c.execute("SELECT shadow_v2.consumer_done(%s,%s,'ingestor')",(epoch,plan))
                     revision=fixture.scalar('SELECT revision FROM shadow_v2.control')
                     fixture.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,%s)',(epoch,plan,revision))
                     self.assertTrue(build_once(source,keys[1:],os.environ['SHADOW_SPLIT_TEST_BINARY']))
                     self.assertEqual(source.execute('SELECT bank,sequence,ready FROM shadow_v2.serving').fetchone(),
                         {'bank':'a' if cycle==1 else 'b','sequence':cycle,'ready':True})
+                    with psycopg.connect(os.environ[keys[cycle]]) as bank:
+                        self.assertEqual(bank.execute('SELECT amount_sompi FROM covenant_utxos WHERE txid=%s',(H1,)).fetchone()[0],5+cycle)
         finally:
             for key,value in old.items():
                 if value is None: os.environ.pop(key,None)

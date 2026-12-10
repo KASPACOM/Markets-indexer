@@ -607,13 +607,15 @@ impl ShadowSource {
             preview.0.accepted_transaction_ids.is_empty(),
             "hash-only chain reply contained acceptance data"
         );
+        // Even a reorg beyond this worker's bounded replay capacity invalidates
+        // published state. Fence reads before rejecting the oversized window.
+        if !preview.0.removed_chain_block_hashes.is_empty() {
+            self.invalidate_serving().await?;
+        }
         ensure!(
             preview.0.removed_chain_block_hashes.len() <= 128,
             "shadow removal window block budget exceeded"
         );
-        if !preview.0.removed_chain_block_hashes.is_empty() {
-            self.invalidate_serving().await?;
-        }
         if preview.0.added_chain_block_hashes.is_empty() {
             return Ok(preview.0);
         }
@@ -1164,6 +1166,15 @@ mod tests {
     }
     #[sqlx::test(migrations = false)]
     async fn shadow_removal_fences_serving_even_when_later_hydration_fails(pool: sqlx::PgPool) {
+        removal_fences_before_failure(pool, 1).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn shadow_oversized_removal_fences_serving_before_budget_rejection(pool: sqlx::PgPool) {
+        removal_fences_before_failure(pool, 129).await;
+    }
+
+    async fn removal_fences_before_failure(pool: sqlx::PgPool, removals: u8) {
         sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(ready boolean,invalidation_pending boolean,reorg_epoch bigint); INSERT INTO shadow_v2.serving VALUES(true,false,0)")
             .execute(&pool).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1190,7 +1201,7 @@ mod tests {
                         id,
                         op,
                         Serializable(GetVirtualChainFromBlockResponse::new(
-                            vec![hash(1)],
+                            (1..=removals).map(hash).collect(),
                             vec![hash(2)],
                             vec![],
                         )),
@@ -1220,6 +1231,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(row, (false, true, 1));
+        drop(source);
         server.await.unwrap();
     }
 
