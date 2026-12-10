@@ -6,7 +6,9 @@ use std::time::Duration;
 pub const MIGRATION: &str = concat!(
     include_str!("../shadow-migrations/001_coordination.sql"),
     "\n",
-    include_str!("../shadow-migrations/003_tx_sync.sql")
+    include_str!("../shadow-migrations/003_tx_sync.sql"),
+    "\n",
+    include_str!("../shadow-migrations/004_direct_sync.sql")
 );
 
 /// A serving bank never carries canonical write authority or full journal data.
@@ -179,6 +181,10 @@ pub async fn release_repaired_plan(pool: &PgPool, epoch: i64, plan: i64) -> Resu
         .bind(plan)
         .execute(&mut *tx)
         .await?;
+    let installed:bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetch_one(&mut *tx).await?;
+    if installed {
+        sqlx::query("UPDATE shadow_v2.control SET ready=false WHERE NOT direct_sync_verified").execute(&mut *tx).await?;
+    }
     if repaired {
         sqlx::query("UPDATE shadow_v2.control SET ready=false,source_checked_at=NULL")
             .execute(&mut *tx)
@@ -209,4 +215,15 @@ pub async fn pending_tx_sync(pool: &PgPool) -> Result<bool> {
         .await?;
     tx.commit().await?;
     Ok(pending)
+}
+
+/// Retirement happens only after the entire continuous plan has applied. A
+/// same-checkpoint direct plan cannot retire its own ahead acceptance.
+pub async fn retire_direct_sync(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>, plan:i64)->Result<()> {
+    let installed:bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetch_one(&mut **tx).await?;
+    if installed {
+        sqlx::query("DELETE FROM shadow_v2.direct_sync d USING shadow_v2.plans p WHERE p.id=$1 AND p.cursor=p.step_count AND d.score<=p.target_score AND EXISTS(SELECT 1 FROM shadow_v2.steps s WHERE s.plan_id=p.id AND s.kind='apply' AND COALESCE(s.evidence->>'_direct_sync','false')<>'true' AND s.evidence->>'transaction_id'=encode(d.txid,'hex') AND s.evidence->>'accepting_block_hash'=encode(d.block_hash,'hex'))")
+            .bind(plan).execute(&mut **tx).await?;
+    }
+    Ok(())
 }
