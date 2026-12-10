@@ -167,6 +167,136 @@ fn schedule_body(
     Ok(())
 }
 
+struct Hydration {
+    cache: DurableJoin,
+    queue: VecDeque<RpcHash>,
+    scheduled: BTreeSet<RpcHash>,
+    headers: BTreeMap<RpcHash, Value>,
+}
+
+impl Hydration {
+    fn new(
+        limit: usize,
+        event: &VirtualChainChangedNotification,
+        anchor: &RpcBlock,
+    ) -> Result<Self> {
+        let mut state = Self {
+            cache: DurableJoin::new(limit)?,
+            queue: VecDeque::new(),
+            scheduled: BTreeSet::from([anchor.header.hash]),
+            headers: BTreeMap::new(),
+        };
+        for hash in event
+            .removed_chain_block_hashes
+            .iter()
+            .chain(event.added_chain_block_hashes.iter())
+        {
+            schedule_body(&mut state.queue, &mut state.scheduled, *hash)?;
+        }
+        Ok(state)
+    }
+
+    fn remember(
+        &mut self,
+        block: RpcBlock,
+        event: &VirtualChainChangedNotification,
+        prefix: Prefix,
+    ) -> Result<()> {
+        let hash = block.header.hash;
+        let verbose = block
+            .verbose_data
+            .as_ref()
+            .context("node omitted selected parent evidence")?;
+        ensure!(!verbose.is_header_only, "node omitted transaction bodies");
+        if event.added_chain_block_hashes.contains(&hash)
+            || event.removed_chain_block_hashes.contains(&hash)
+        {
+            schedule_body(
+                &mut self.queue,
+                &mut self.scheduled,
+                verbose.selected_parent_hash,
+            )?;
+            if event.added_chain_block_hashes.contains(&hash) {
+                for hash in verbose
+                    .merge_set_blues_hashes
+                    .iter()
+                    .chain(verbose.merge_set_reds_hashes.iter())
+                {
+                    schedule_body(&mut self.queue, &mut self.scheduled, *hash)?;
+                }
+                self.headers.insert(hash,json!({"hash":hash.to_string(),"score":block.header.blue_score,"time":block.header.timestamp,"daa":block.header.daa_score,"parents":block.header.parents_by_level.first().map(|v|v.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default()}));
+            }
+        }
+        self.cache.remember_block(&block, prefix)?;
+        if self.cache.has_evicted() {
+            return Err(WindowCacheEvicted.into());
+        }
+        Ok(())
+    }
+
+    async fn fetch(
+        &mut self,
+        mut idle: Vec<&mut ShadowSource>,
+        event: &VirtualChainChangedNotification,
+        prefix: Prefix,
+    ) -> Result<()> {
+        async fn fetch_one(
+            source: &mut ShadowSource,
+            hash: RpcHash,
+            ordinal: usize,
+        ) -> (&mut ShadowSource, usize, Result<RpcBlock>) {
+            let result = source.block(&hash.to_string()).await;
+            (source, ordinal, result)
+        }
+        let ahead_limit = idle.len() * 2;
+        let (mut dispatched, mut remembered) = (0usize, 0usize);
+        let mut ready = BTreeMap::new();
+        let mut pending = futures::stream::FuturesUnordered::new();
+        loop {
+            while !idle.is_empty()
+                && !self.queue.is_empty()
+                && dispatched - remembered < ahead_limit
+            {
+                pending.push(fetch_one(
+                    idle.pop().unwrap(),
+                    self.queue.pop_front().unwrap(),
+                    dispatched,
+                ));
+                dispatched += 1;
+            }
+            let Some((source, ordinal, block)) = pending.next().await else {
+                break;
+            };
+            idle.push(source);
+            ready.insert(ordinal, block);
+            // Preserve first-body provenance and dependency admission order.
+            // A slow peer can retain at most twice the pool width in completed
+            // plus in-flight replies, all inside the shared window byte cap.
+            while let Some(block) = ready.remove(&remembered) {
+                remembered += 1;
+                let result = block.and_then(|block| self.remember(block, event, prefix));
+                if let Err(mut error) = result {
+                    // Cache shrinking reuses these sockets. Drain every issued
+                    // reply before retrying, including ones behind the bad row.
+                    for (_, result) in ready {
+                        if let Err(rpc_error) = result {
+                            error = rpc_error;
+                        }
+                    }
+                    while let Some((_, _, result)) = pending.next().await {
+                        if let Err(rpc_error) = result {
+                            error = rpc_error;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
 fn current_addresses(outputs: &[CurrentOutput]) -> Result<Vec<RpcAddress>> {
     ensure!(
         !outputs.is_empty() && outputs.len() <= crate::bounded_notification::MAX_CURRENT_UTXOS,
@@ -336,44 +466,26 @@ impl ShadowSource {
             self.body_sources.is_empty(),
             "body pool already initialized"
         );
-        for _ in 0..4 {
+        let concurrency = match std::env::var("SHADOW_BODY_CONCURRENCY") {
+            Ok(value) => value.parse::<usize>()?,
+            Err(std::env::VarError::NotPresent) => 4,
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            matches!(concurrency, 4 | 8),
+            "body concurrency must be 4 or 8"
+        );
+        for _ in 0..concurrency {
             let mut source = Self::connect(endpoint, &self.network).await?;
             source.budget = self.budget.clone();
             self.body_sources.push(source);
         }
-        Ok(())
-    }
-
-    async fn blocks(&mut self, hashes: &[RpcHash]) -> Result<Vec<RpcBlock>> {
-        if self.body_sources.is_empty() {
-            let mut blocks = Vec::new();
-            for hash in hashes {
-                blocks.push(self.block(&hash.to_string()).await?);
-            }
-            return Ok(blocks);
-        }
-        ensure!(hashes.len() <= 4, "body concurrency exceeds four");
-        let results = futures::future::join_all(
-            self.body_sources
-                .iter_mut()
-                .zip(hashes)
-                .map(|(source, hash)| async move { source.block(&hash.to_string()).await }),
-        )
-        .await;
-        let used = self
-            .body_sources
-            .iter()
-            .try_fold(self.bytes, |total, source| {
-                total
-                    .checked_add(source.bytes)
-                    .context("source byte overflow")
-            })?;
-        ensure!(
-            used <= FETCH_BYTES,
-            "shadow source window byte budget exceeded"
+        tracing::info!(
+            concurrency,
+            decode_concurrency = 2,
+            "shadow body fetch policy"
         );
-        // join_all preserves request order even when sockets finish out of order.
-        results.into_iter().collect()
+        Ok(())
     }
 
     async fn call<Q: BorshSerialize, R: BorshDeserialize + Send + 'static>(
@@ -385,6 +497,7 @@ impl ShadowSource {
         let id = self.id;
         let mut request_bytes = borsh::to_vec(&BorshReqHeader::new(Some(id), op))?;
         request_bytes.extend(borsh::to_vec(&request)?);
+        let started = std::time::Instant::now();
         tokio::time::timeout(Duration::from_secs(15), async {
             self.socket.send(Message::Binary(request_bytes)).await?;
             loop {
@@ -419,14 +532,22 @@ impl ShadowSource {
                     "shadow response identity mismatch"
                 );
                 let payload = reply.payload.to_vec();
+                let wire_bytes = bytes.len();
+                let rpc_wait_us = started.elapsed().as_micros() as u64;
                 drop(reply);
                 drop(bytes);
                 let permit = SHADOW_DECODES.acquire().await?;
-                return tokio::task::spawn_blocking(move || {
+                let decode_started = std::time::Instant::now();
+                let decode_queue_us = started.elapsed().as_micros() as u64 - rpc_wait_us;
+                let result = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     crate::bounded_notification::validate_shadow_response(op, &payload)?;
                     Ok(std::result::Result::<R, workflow_rpc::error::ServerError>::try_from_slice(&payload)??)
                 }).await?;
+                tracing::debug!(?op, wire_bytes, rpc_wait_us, decode_queue_us,
+                    decode_us = decode_started.elapsed().as_micros() as u64,
+                    "shadow source RPC phases");
+                return result;
 
             }
         })
@@ -671,12 +792,16 @@ impl ShadowSource {
             source.bytes = 0;
         }
         ensure!(anchor.network == self.network, "anchor network mismatch");
+        let started = std::time::Instant::now();
         let anchor_block = self.block(&anchor.block_hash).await?;
+        let anchor_ms = started.elapsed().as_millis() as u64;
         ensure!(
             anchor_block.header.blue_score == anchor.blue_score,
             "source checkpoint score mismatch"
         );
+        let chain_started = std::time::Instant::now();
         let mut r = self.chain_page(anchor, confirmations, batch_blocks).await?;
+        let chain_ms = chain_started.elapsed().as_millis() as u64;
         ensure!(
             (1..=16).contains(&batch_blocks),
             "batch blocks must be 1..16"
@@ -711,69 +836,28 @@ impl ShadowSource {
             accepted_transaction_ids: r.accepted_transaction_ids.into(),
         };
         let prefix: Prefix = self.network.parse::<NetworkId>()?.into();
-        let mut cache = DurableJoin::new(cache_bytes)?;
-        let mut queue = VecDeque::new();
-        let mut scheduled = BTreeSet::new();
-        let anchor_hash: RpcHash = anchor.block_hash.parse()?;
-        schedule_body(&mut queue, &mut scheduled, anchor_hash)?;
-        for hash in event
-            .removed_chain_block_hashes
-            .iter()
-            .chain(event.added_chain_block_hashes.iter())
-        {
-            schedule_body(&mut queue, &mut scheduled, *hash)?;
-        }
-        let mut headers = Vec::new();
-        while !queue.is_empty() {
-            let hashes: Vec<_> = (0..4).filter_map(|_| queue.pop_front()).collect();
-            let requested: Vec<_> = hashes
-                .iter()
-                .copied()
-                .filter(|h| *h != anchor_hash)
-                .collect();
-            let mut fetched = self.blocks(&requested).await?.into_iter();
-            for rpc_hash in hashes {
-                let hash = rpc_hash.to_string();
-                let block = if rpc_hash == anchor_hash {
-                    anchor_block.clone()
-                } else {
-                    fetched.next().context("missing hydrated body")?
-                };
-                let verbose = block
-                    .verbose_data
-                    .as_ref()
-                    .context("node omitted selected parent evidence")?;
-                ensure!(!verbose.is_header_only, "node omitted transaction bodies");
-                // Expand only selected chain blocks. Their merge set holds the
-                // accepted bodies; recursively traversing all ancestors is forbidden.
-                let on_path = event
-                    .added_chain_block_hashes
-                    .iter()
-                    .chain(event.removed_chain_block_hashes.iter())
-                    .any(|h| *h == rpc_hash);
-                if on_path {
-                    schedule_body(&mut queue, &mut scheduled, verbose.selected_parent_hash)?;
-                    if event
-                        .added_chain_block_hashes
-                        .iter()
-                        .any(|h| *h == rpc_hash)
-                    {
-                        for hash in verbose
-                            .merge_set_blues_hashes
-                            .iter()
-                            .chain(verbose.merge_set_reds_hashes.iter())
-                        {
-                            schedule_body(&mut queue, &mut scheduled, *hash)?;
-                        }
-                        headers.push(json!({"hash":hash,"score":block.header.blue_score,"time":block.header.timestamp,"daa":block.header.daa_score,"parents":block.header.parents_by_level.first().map(|v|v.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default()}));
-                    }
-                }
-                cache.remember_block(&block, prefix)?;
-                if cache.has_evicted() {
-                    return Err(WindowCacheEvicted.into());
-                }
-            }
-        }
+        let hydration_started = std::time::Instant::now();
+        let mut hydration = Hydration::new(cache_bytes, &event, &anchor_block)?;
+        hydration.remember(anchor_block, &event, prefix)?;
+        // Returning a socket to the idle pool as soon as its reply is decoded
+        // avoids a four-request barrier. All replies still share the predecode
+        // byte budget; only the final canonical proof determines apply order.
+        let mut pool = std::mem::take(&mut self.body_sources);
+        let sources = if pool.is_empty() {
+            vec![&mut *self]
+        } else {
+            pool.iter_mut().collect()
+        };
+        let result = hydration.fetch(sources, &event, prefix).await;
+        self.body_sources = pool;
+        result?;
+        let hydration_ms = hydration_started.elapsed().as_millis() as u64;
+        let Hydration {
+            cache,
+            mut headers,
+            scheduled,
+            ..
+        } = hydration;
         let proof = cache
             .prepare_contiguous_change(&self.network, anchor, &event)?
             .context("node window lacks continuous selected-parent path or accepted bodies")?;
@@ -783,7 +867,8 @@ impl ShadowSource {
             steps.push(json!({"kind":"remove","evidence":{"hash":hash}}));
         }
         // Empty chain blocks must also become durable before checkpoint advance.
-        for header in headers {
+        for hash in event.added_chain_block_hashes.iter() {
+            let header = headers.remove(hash).context("missing canonical header")?;
             steps.push(json!({"kind":"anchor","evidence":header}));
         }
         if let Some(window) = &proof.event().window {
@@ -795,6 +880,17 @@ impl ShadowSource {
         ensure!(
             serde_json::to_vec(&steps)?.len() <= 32 * 1024 * 1024,
             "shadow prepared plan exceeds budget"
+        );
+        tracing::info!(
+            anchor_ms,
+            chain_ms,
+            hydration_ms,
+            total_ms = started.elapsed().as_millis() as u64,
+            wire_bytes = self.budget.load(Ordering::Relaxed),
+            cache_bytes = cache.charged_bytes(),
+            bodies = scheduled.len(),
+            blocks = event.added_chain_block_hashes.len(),
+            "shadow source preparation phases"
         );
         Ok(Some(ShadowPlan { target, steps }))
     }
