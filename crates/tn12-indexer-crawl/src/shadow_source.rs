@@ -180,6 +180,12 @@ fn match_current_outputs(
     Ok(())
 }
 
+// The pinned node keeps an addition only when sink_score - block_score is
+// strictly greater than min_confirmation_count. Never weaken the caller's floor.
+fn prefix_confirmations(requested: u64, sink: u64, last_score: u64) -> u64 {
+    requested.max(sink.saturating_sub(last_score).saturating_sub(1))
+}
+
 impl ShadowSource {
     pub async fn connect(endpoint: &str, network: &str) -> Result<Self> {
         let (socket, _) = tokio::time::timeout(
@@ -386,6 +392,72 @@ impl ShadowSource {
         }
     }
 
+    /// Discover a bounded prefix without requesting every transaction ID in
+    /// the node's much larger historical page. The cutoff is only a fetch hint;
+    /// the final response still supplies all canonical acceptance evidence.
+    async fn chain_page(
+        &mut self,
+        anchor: &ChainAnchor,
+        confirmations: u64,
+        batch_blocks: usize,
+    ) -> Result<GetVirtualChainFromBlockResponse> {
+        let preview: Serializable<GetVirtualChainFromBlockResponse> = self
+            .call(
+                RpcApiOps::GetVirtualChainFromBlock,
+                Serializable(GetVirtualChainFromBlockRequest::new(
+                    anchor.block_hash.parse()?,
+                    false,
+                    Some(confirmations),
+                )),
+            )
+            .await?;
+        ensure!(
+            preview.0.accepted_transaction_ids.is_empty(),
+            "hash-only chain reply contained acceptance data"
+        );
+        ensure!(
+            preview.0.removed_chain_block_hashes.len() <= 128,
+            "shadow removal window block budget exceeded"
+        );
+        if preview.0.added_chain_block_hashes.is_empty() {
+            return Ok(preview.0);
+        }
+        let last = preview.0.added_chain_block_hashes
+            [batch_blocks.min(preview.0.added_chain_block_hashes.len()) - 1];
+        let hint: Serializable<GetBlockResponse> = self
+            .call(
+                RpcApiOps::GetBlock,
+                Serializable(GetBlockRequest::new(last, false)),
+            )
+            .await?;
+        ensure!(
+            hint.0.block.header.hash == last,
+            "node returned another prefix header"
+        );
+        let sink: Serializable<GetSinkBlueScoreResponse> = self
+            .call(
+                RpcApiOps::GetSinkBlueScore,
+                Serializable(GetSinkBlueScoreRequest {}),
+            )
+            .await?;
+        let cutoff = prefix_confirmations(
+            confirmations,
+            sink.0.blue_score,
+            hint.0.block.header.blue_score,
+        );
+        let response: Serializable<GetVirtualChainFromBlockResponse> = self
+            .call(
+                RpcApiOps::GetVirtualChainFromBlock,
+                Serializable(GetVirtualChainFromBlockRequest::new(
+                    anchor.block_hash.parse()?,
+                    true,
+                    Some(cutoff),
+                )),
+            )
+            .await?;
+        Ok(response.0)
+    }
+
     async fn prepare_prefix(
         &mut self,
         anchor: &ChainAnchor,
@@ -400,17 +472,7 @@ impl ShadowSource {
             anchor_block.header.blue_score == anchor.blue_score,
             "source checkpoint score mismatch"
         );
-        let response: Serializable<GetVirtualChainFromBlockResponse> = self
-            .call(
-                RpcApiOps::GetVirtualChainFromBlock,
-                Serializable(GetVirtualChainFromBlockRequest::new(
-                    anchor.block_hash.parse()?,
-                    true,
-                    Some(confirmations),
-                )),
-            )
-            .await?;
-        let mut r = response.0;
+        let mut r = self.chain_page(anchor, confirmations, batch_blocks).await?;
         ensure!(
             (1..=16).contains(&batch_blocks),
             "batch blocks must be 1..16"
@@ -804,6 +866,9 @@ mod tests {
                 let op = header.op;
                 let bytes = match op {
                     RpcApiOps::GetServerInfo => response(id, op, Serializable(info(&network))),
+                    RpcApiOps::GetSinkBlueScore => {
+                        response(id, op, Serializable(GetSinkBlueScoreResponse::new(100)))
+                    }
                     RpcApiOps::GetVirtualChainFromBlock => {
                         assert!(
                             !forbid_chain_walk,
@@ -820,6 +885,7 @@ mod tests {
                                 if removed { vec![hash(1)] } else { vec![] },
                                 vec![hash(2), hash(3), hash(4)],
                                 (2..=4)
+                                    .filter(|_| request.0.include_accepted_transaction_ids)
                                     .map(|n| RpcAcceptedTransactionIds {
                                         accepting_block_hash: hash(n),
                                         accepted_transaction_ids: vec![],
