@@ -534,6 +534,7 @@ mod tests {
     use workflow_rpc::messages::borsh::BorshServerMessageHeader;
 
     include!("shadow_source_window_tests.rs");
+    include!("shadow_source_frame_tests.rs");
 
     fn hash(n: u8) -> RpcHash {
         hex::encode([n; 32]).parse().unwrap()
