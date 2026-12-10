@@ -15,7 +15,7 @@ fn body(n: u64) -> RestTransaction {
 }
 async fn block(pool: &PgPool) {
     sqlx::query("INSERT INTO blocks(hash,blue_score,timestamp_ms,is_chain_block,indexed_at_ms,daa_score,parent_hashes) VALUES($1,10,1000,true,1000,0,ARRAY[]::bytea[])")
-        .bind(vec![0xab;32]).execute(pool).await.unwrap();
+        .bind(vec![0xabu8;32]).execute(pool).await.unwrap();
 }
 async fn setup(pool: &PgPool, bodies: &[RestTransaction]) -> (PgPersister, i64, i64) {
     sqlx::raw_sql(shadow::MIGRATION)
@@ -41,7 +41,7 @@ async fn setup(pool: &PgPool, bodies: &[RestTransaction]) -> (PgPersister, i64, 
     )
     .bind(epoch)
     .bind(vec![0u8; 32])
-    .bind(vec![0xab; 32])
+    .bind(vec![0xabu8; 32])
     .bind(json!(steps))
     .fetch_one(pool)
     .await
@@ -135,7 +135,7 @@ async fn plain_batch_preserves_scalar_effects_evidence_bounds_and_reorg(pool: Pg
         "SELECT shadow_v2.begin_plan($1,$2,$3,0,ARRAY['ingestor','projection'],$4)",
     )
     .bind(e)
-    .bind(vec![0xab; 32])
+    .bind(vec![0xabu8; 32])
     .bind(vec![0u8; 32])
     .bind(json!([{"kind":"remove","evidence":{"hash":"ab".repeat(32)}}]))
     .fetch_one(&pool)
@@ -144,7 +144,7 @@ async fn plain_batch_preserves_scalar_effects_evidence_bounds_and_reorg(pool: Pg
     assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 0);
     writer.apply_shadow_step(e, p, 0).await.unwrap();
     let canonical: bool = sqlx::query_scalar("SELECT is_chain_block FROM blocks WHERE hash=$1")
-        .bind(vec![0xab; 32])
+        .bind(vec![0xabu8; 32])
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -174,7 +174,7 @@ async fn plain_batch_pending_nonidentity_parent_uses_scalar_path(pool: PgPool) {
     block(&pool).await;
     let b = body(1);
     sqlx::query("INSERT INTO indexer_deferred_decodes(txid,block_hash,blue_score,covenant_ids,raw_transaction,reason,status,decoder_revision) VALUES($1,$2,10,ARRAY[]::bytea[],$3,'unsupported_decoder','pending','test')")
-        .bind(hex::decode(&b.inputs[0].previous_outpoint_hash).unwrap()).bind(vec![0xab;32]).bind(json!(b)).execute(&pool).await.unwrap();
+        .bind(hex::decode(&b.inputs[0].previous_outpoint_hash).unwrap()).bind(vec![0xabu8;32]).bind(json!(b)).execute(&pool).await.unwrap();
     let (writer, e, p) = setup(&pool, &[b]).await;
     assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 0);
     assert_eq!(progress(&pool, p).await, (0, 0, 0));
@@ -215,8 +215,8 @@ async fn plain_batch_missing_block_and_nonplain_evidence_fall_back(pool: PgPool)
 async fn plain_batch_historical_replacement_and_stale_owner_are_rejected(pool: PgPool) {
     block(&pool).await;
     sqlx::query("INSERT INTO canonical_block_replacements(old_hash,new_hash,evidence,source_tip) VALUES($1,$2,'{}',20)")
-        .bind(vec![0xab; 32])
-        .bind(vec![0xcd; 32])
+        .bind(vec![0xabu8; 32])
+        .bind(vec![0xcdu8; 32])
         .execute(&pool)
         .await
         .unwrap();
