@@ -111,6 +111,27 @@ mod tests {
         }
     }
     #[sqlx::test(migrations = "./migrations")]
+    async fn stale_source_rejection_releases_writer_lock_before_return(pool: PgPool) {
+        let live = PgPersister::new(pool.clone());
+        let observed = live.rest_removal_revisions(&[vec![0x11; 32]]).await.unwrap();
+        let guarded = live.with_rest_removal_guard(observed);
+        live.revert_block(&[0x11; 32]).await.unwrap();
+        // Reserve a different connection before the rejected writer runs.
+        let mut observer = pool.begin().await.unwrap();
+        for _ in 0..16 {
+            let error = guarded.persist_tx(&body(0xaa, 0x11)).await.unwrap_err();
+            assert!(error.is::<StaleRestAcceptance>(), "{error:#}");
+            let available: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+                .bind(super::super::PERSIST_WRITER_LOCK_KEY)
+                .fetch_one(&mut *observer).await.unwrap();
+            assert!(available, "rejected writer retained its lock after returning");
+            observer.rollback().await.unwrap();
+            observer = pool.begin().await.unwrap();
+        }
+        observer.rollback().await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
     async fn unguarded_rest_reinsert_reproduces_live_acceptance_conflict(pool: PgPool) {
         let writer = PgPersister::new(pool);
         let old = body(0xaa, 0x11);

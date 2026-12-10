@@ -1,5 +1,6 @@
 """Disposable PostgreSQL contract tests for the opt-in split runtime."""
 import os
+import hashlib
 from pathlib import Path
 import unittest
 import uuid
@@ -9,7 +10,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 from psycopg.rows import dict_row
 from psycopg.conninfo import make_conninfo
-from serving import reverse_projection, verify_constraints, seed
+from serving import reverse_projection, verify_constraints, seed, build_once
 
 ROOT = Path(__file__).resolve().parents[2]
 H0, H1 = bytes(32), bytes([1]) * 32
@@ -165,6 +166,49 @@ class WorkerSplit(unittest.TestCase):
                 else: os.environ[key]=value
             for name in names:
                 self.admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(name)))
+
+    @unittest.skipUnless(os.environ.get('SHADOW_SPLIT_TEST_BINARY'), 'requires the built Rust projector')
+    def test_full_schema_seed_project_publish_and_second_cycle(self):
+        import test_database_safety
+        fixture=test_database_safety.DatabaseSafety('runTest')
+        banks=[]
+        keys=['SPLIT_FULL_SOURCE','SPLIT_FULL_A','SPLIT_FULL_B']
+        old={key:os.environ.get(key) for key in keys}
+        try:
+            fixture.setUp()
+            decoder=(ROOT/'decoder-compatibility.txt').read_text().strip()
+            manifest={'decoder_revision':decoder,'source_identity':{'decoder_revision':decoder,
+                'genesis_hash':'f896a3034873be1739fc4359236899fd3d65d2bc94f9780df0d0da3eb1cc4370'}}
+            fixture.c.execute('UPDATE shadow_v2.control SET seed_manifest=%s',(Jsonb(manifest),))
+            fixture.c.execute('CREATE TABLE _sqlx_migrations(version bigint PRIMARY KEY,description text NOT NULL,installed_on timestamptz NOT NULL DEFAULT now(),success boolean NOT NULL,checksum bytea NOT NULL,execution_time bigint NOT NULL)')
+            for path in sorted((ROOT/'crates/tn12-indexer-db/migrations').glob('*.sql')):
+                fixture.c.execute('INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(%s,%s,true,%s,0)',
+                    (int(path.name.split('_')[0]),path.stem,hashlib.sha384(path.read_bytes()).digest()))
+            with fixture.c.transaction():
+                fixture.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/003_worker_split.sql').read_text())
+            os.environ[keys[0]]=make_conninfo(self.dsn,dbname=fixture.name)
+            for key in keys[1:]:
+                name='split_full_'+uuid.uuid4().hex;banks.append(name)
+                self.admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8'").format(sql.Identifier(name)))
+                os.environ[key]=make_conninfo(self.dsn,dbname=name)
+            seed(keys[0],keys[1:])
+            with psycopg.connect(os.environ[keys[0]],autocommit=True,row_factory=dict_row) as source:
+                for cycle in (1,2):
+                    epoch=fixture.scalar("SELECT shadow_v2.acquire('full-schema')")
+                    plan=fixture.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,'[]')",(epoch,H0,H0))
+                    fixture.c.execute("SELECT shadow_v2.consumer_done(%s,%s,'ingestor')",(epoch,plan))
+                    revision=fixture.scalar('SELECT revision FROM shadow_v2.control')
+                    fixture.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,%s)',(epoch,plan,revision))
+                    self.assertTrue(build_once(source,keys[1:],os.environ['SHADOW_SPLIT_TEST_BINARY']))
+                    self.assertEqual(source.execute('SELECT bank,sequence,ready FROM shadow_v2.serving').fetchone(),
+                        {'bank':'a' if cycle==1 else 'b','sequence':cycle,'ready':True})
+        finally:
+            for key,value in old.items():
+                if value is None: os.environ.pop(key,None)
+                else: os.environ[key]=value
+            for name in banks:
+                self.admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(name)))
+            fixture.doCleanups()
 
 
 class ServingBank(unittest.TestCase):
