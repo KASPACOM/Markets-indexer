@@ -24,12 +24,17 @@ mod adaptive {
                 let op = header.op;
                 let bytes = match op {
                     RpcApiOps::GetServerInfo => response(id, op, Serializable(info("testnet-10"))),
+                    RpcApiOps::GetSinkBlueScore => {
+                        response(id, op, Serializable(GetSinkBlueScoreResponse::new(100)))
+                    }
                     RpcApiOps::GetVirtualChainFromBlock => {
                         let request =
                             Serializable::<GetVirtualChainFromBlockRequest>::try_from_slice(wire)
                                 .unwrap();
                         let start = (0..=18).find(|n| hash(*n) == request.0.start_hash).unwrap();
-                        anchors.push(start);
+                        if request.0.include_accepted_transaction_ids {
+                            anchors.push(start);
+                        }
                         response(
                             id,
                             op,
@@ -41,6 +46,7 @@ mod adaptive {
                                 },
                                 (start + 1..=18).map(hash).collect(),
                                 (start + 1..=18)
+                                    .filter(|_| request.0.include_accepted_transaction_ids)
                                     .map(|n| RpcAcceptedTransactionIds {
                                         accepting_block_hash: hash(n),
                                         accepted_transaction_ids: if matches!(

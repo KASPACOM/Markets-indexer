@@ -34,6 +34,10 @@ pub(crate) fn validate_shadow_response(op: RpcApiOps, bytes: &[u8]) -> Result<()
     ensure!(w.u8()? == 1, "node returned RPC error"); // Borsh Result::Ok
     w.payload(|w| match op {
         RpcApiOps::GetVirtualChainFromBlock => virtual_chain(w),
+        RpcApiOps::GetSinkBlueScore => {
+            w.version16(1)?;
+            w.skip(8)
+        }
         RpcApiOps::GetBlock => {
             w.version16(1)?;
             w.payload(block)
