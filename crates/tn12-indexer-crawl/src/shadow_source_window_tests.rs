@@ -186,4 +186,83 @@ mod adaptive {
         drop(source);
         assert_eq!(server.await.unwrap(), vec![1; 5]);
     }
+    #[test]
+    fn sizing_hint_retains_success_and_probes_growth_within_the_ceiling() {
+        assert!(ShadowBatchHint::new(0).is_err());
+        assert!(ShadowBatchHint::new(17).is_err());
+        let mut hint = ShadowBatchHint::new(16).unwrap();
+        hint.observed(4);
+        assert_eq!(hint.next, 4);
+        for _ in 0..63 {
+            hint.observed(4);
+            assert_eq!(hint.next, 4);
+        }
+        hint.observed(4);
+        assert_eq!(hint.next, 8);
+        // Failed growth lands on the smaller successful prefix and resets age.
+        hint.observed(4);
+        assert_eq!(hint.next, 4);
+        assert_eq!(hint.successes, 0);
+        for _ in 0..64 {
+            hint.observed(4);
+        }
+        for _ in 0..64 {
+            hint.observed(8);
+        }
+        assert_eq!(hint.next, 16);
+        for _ in 0..1000 {
+            hint.observed(16);
+        }
+        assert_eq!(hint.next, 16);
+        let mut odd = ShadowBatchHint::new(7).unwrap();
+        odd.observed(3);
+        for _ in 0..64 {
+            odd.observed(3);
+        }
+        assert_eq!(odd.next, 6);
+        for _ in 0..64 {
+            odd.observed(6);
+        }
+        assert_eq!(odd.next, 7);
+    }
+
+    #[tokio::test]
+    async fn successful_prefix_hint_avoids_repeating_failed_windows() {
+        let (url, server) = busy_node(Case::Busy).await;
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        let mut hint = ShadowBatchHint::new(16).unwrap();
+        let (first, used) = source
+            .prepare_sized_with_cache_budget(&anchor(1), 0, hint.next, 8192)
+            .await
+            .unwrap();
+        let first = first.unwrap();
+        assert_eq!(used, 2);
+        hint.observed(used);
+        let (second, used) = source
+            .prepare_sized_with_cache_budget(&first.target, 0, hint.next, 8192)
+            .await
+            .unwrap();
+        assert_eq!(used, 2);
+        assert_eq!(second.unwrap().target, anchor(5));
+        drop(source);
+        // First prefix discovers the limit; the next goes directly to it.
+        assert_eq!(server.await.unwrap(), vec![1, 1, 1, 1, 3]);
+    }
+
+    #[tokio::test]
+    async fn failed_adaptive_preparation_does_not_count_as_success() {
+        let (url, server) = busy_node(Case::WrongLink).await;
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        let mut hint = ShadowBatchHint::new(16).unwrap();
+        hint.observed(2);
+        hint.successes = 63;
+        assert!(source
+            .prepare_adaptive(&anchor(1), 0, &mut hint)
+            .await
+            .is_err());
+        assert_eq!(hint.next, 2);
+        assert_eq!(hint.successes, 63);
+        drop(source);
+        server.await.unwrap();
+    }
 }
