@@ -923,7 +923,7 @@ async fn fresh_dev_read_scope_preserves_filters_and_recovery_fences(pool: PgPool
 }
 
 #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
-async fn fresh_dev_sync_receipts_do_not_create_independent_writes(pool: PgPool) {
+async fn fresh_dev_sync_queues_without_independent_canonical_writes(pool: PgPool) {
     sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
         .execute(&pool)
         .await
@@ -964,7 +964,7 @@ async fn fresh_dev_sync_receipts_do_not_create_independent_writes(pool: PgPool) 
             .unwrap();
     assert_eq!(body["pending"], true);
     assert_eq!(body["indexed"], false);
-    assert_eq!(body["queued"], false);
+    assert_eq!(body["queued"], true);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT revision FROM shadow_v2.control")
             .fetch_one(&pool)
@@ -1088,7 +1088,7 @@ async fn fresh_dev_sync_distinguishes_decoded_deferred_and_removed(pool: PgPool)
         assert_eq!(body["ingested"], ingested);
         assert_eq!(body["indexed"], indexed);
         assert_eq!(body["pending"], !indexed);
-        assert_eq!(body["queued"], false);
+        assert_eq!(body["queued"], !indexed);
     }
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT revision FROM shadow_v2.control")

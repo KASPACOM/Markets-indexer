@@ -262,6 +262,10 @@ async fn main() -> Result<()> {
                 SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
             );
             let mut batch_hint = ShadowBatchHint::new(batch_blocks)?;
+            // Dedicated LISTEN connection: notifications only shorten idle sleep.
+            // Durable queue polling survives lost notifications and restarts.
+            let mut sync_listener = sqlx::postgres::PgListener::connect(&cli.database_url).await?;
+            sync_listener.listen("shadow_v2_tx_sync").await?;
             let mut delay = poll_ms;
             let mut repair_cursor = 0i64;
             let mut last_repair = std::time::Instant::now();
@@ -272,6 +276,7 @@ async fn main() -> Result<()> {
                     result=cycle(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,&mut batch_hint)=>result,
                     _=tokio::signal::ctrl_c()=>break,
                 };
+                let cycle_succeeded = outcome.is_ok();
                 match outcome {
                     Ok(()) => {
                         delay = poll_ms;
@@ -300,7 +305,29 @@ async fn main() -> Result<()> {
                 if once {
                     break;
                 }
-                tokio::select! { _=tokio::time::sleep(Duration::from_millis(delay))=>{}, _=tokio::signal::ctrl_c()=>break }
+                if cycle_succeeded {
+                    let mut sleep_ms = delay;
+                    match shadow::pending_tx_sync(&pool).await {
+                        Ok(true) => sleep_ms = 100,
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(error=%error,"sync queue unavailable; continuing normal ingestion")
+                        }
+                    }
+                    tokio::select! {
+                        _=tokio::time::sleep(Duration::from_millis(sleep_ms))=>{},
+                        notification=sync_listener.recv()=>{
+                            if let Err(error)=notification {
+                                tracing::warn!(error=%error,"sync wake failed; falling back to polling");
+                                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                            }
+                        },
+                        _=tokio::signal::ctrl_c()=>break,
+                    }
+                } else {
+                    // Requests cannot bypass source/integrity error backoff.
+                    tokio::select! { _=tokio::time::sleep(Duration::from_millis(delay))=>{}, _=tokio::signal::ctrl_c()=>break }
+                }
             }
         }
         Command::Init | Command::FreshDev { .. } => unreachable!(),
