@@ -50,6 +50,7 @@ jobs:
     - run: python scripts/shadow-v2/test_worker_split.py
     - run: python scripts/shadow-v2/test_coordination.py
     - run: python scripts/shadow-v2/test_database_safety.py
+    - run: python scripts/shadow-v2/test_direct_sync.py
     - run: python scripts/shadow-v2/test_snapshot.py
     - run: python scripts/shadow-v2/test_archive.py
     - run: python scripts/hetzner/test_retention.py
@@ -91,6 +92,7 @@ jobs:
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
     - run: cargo test --locked -p tn12-indexer-db --test shadow_plain -- --nocapture
     - run: cargo test --locked -p tn12-indexer-db --test shadow_v2
+    - run: cargo test --locked -p tn12-indexer-db --test shadow_direct_sync
     - run: cargo test --locked -p tn12-indexer-crawl bounded_notification
     - run: cargo test --locked -p tn12-indexer-crawl shadow_
     - run: cargo test --locked -p tn12-indexer-cli --bin tn10-shadow-indexer
@@ -98,6 +100,12 @@ jobs:
     - run: cargo test --locked -p tn12-indexer-api serving::tests
     - run: cargo test --locked -p tn12-indexer-api shadow_current_read_contracts
     - run: cargo build --locked -p tn12-indexer-cli --bin tn10-shadow-indexer
+    - run: cargo build --locked -p tn12-indexer-cli --example source_benchmark
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: source-benchmark-${{ github.run_attempt }}
+        path: target/debug/examples/source_benchmark
+        retention-days: 1
     - name: Retain the tested projector for isolated qualification
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
@@ -278,6 +286,8 @@ jobs:
     - main
     - docs/worker-split
     - feat/worker-split
+    - docs/source-serving-catchup
+    - feat/source-serving-catchup
   workflow_dispatch: null
 concurrency:
   group: markets-${{ github.workflow }}-${{ github.ref }}

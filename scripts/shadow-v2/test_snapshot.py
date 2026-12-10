@@ -255,6 +255,27 @@ snapshot.restore(argparse.Namespace(target_env='SHADOW_TEST_RESTORE',input=sys.a
             snapshot.backup(argparse.Namespace(source_env='SHADOW_TEST_TARGET',
                 output=str(Path(self.directory.name)/'wrong-decoder'),decoder_revision='wrong'))
 
+    def test_full_backup_preserves_ahead_obligations_and_restore_fences_reads(self):
+        self.published_backup()
+        migrations=HERE.parents[1]/'crates/tn12-indexer-db/shadow-migrations'
+        with psycopg.connect(os.environ['SHADOW_TEST_TARGET']) as c:
+            for name in ('003_tx_sync.sql','004_direct_sync.sql'):c.execute((migrations/name).read_text())
+            epoch=c.execute("SELECT shadow_v2.acquire('direct')").fetchone()[0]
+            plan=c.execute("SELECT shadow_v2.begin_plan(%s,%s,%s,10,ARRAY['ingestor','projection'],'[]')",(epoch,H,H)).fetchone()[0]
+            c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            c.execute("INSERT INTO shadow_v2.direct_sync(txid,block_hash,score,identity,decoder,plan_id) VALUES(%s,%s,100,'{}','synthetic-test',%s)",(H,H,plan))
+            for consumer in ('ingestor','projection'):c.execute('SELECT shadow_v2.consumer_done(%s,%s,%s)',(epoch,plan,consumer))
+            c.execute('SELECT shadow_v2.publish(%s,%s,0)',(epoch,plan))
+            c.execute('SELECT shadow_v2.release(%s,%s)',(epoch,plan))
+        with self.assertRaisesRegex(ValueError,'ahead acceptance obligations'):
+            snapshot.export_seed(argparse.Namespace(source_env='SHADOW_TEST_TARGET',inventory=str(self.inventory),output=str(Path(self.directory.name)/'incomplete-seed')))
+        backup=Path(self.directory.name)/'direct-backup'
+        snapshot.backup(argparse.Namespace(source_env='SHADOW_TEST_TARGET',output=str(backup),decoder_revision='synthetic-test'))
+        snapshot.restore(self.restore_args(backup))
+        with psycopg.connect(os.environ['SHADOW_TEST_RESTORE']) as c:
+            self.assertEqual(c.execute('SELECT txid,block_hash,score FROM shadow_v2.direct_sync').fetchone(),(H,H,100))
+            self.assertEqual(c.execute('SELECT ready,source_checked_at,direct_sync_verified FROM shadow_v2.control').fetchone(),(False,None,False))
+
     def test_backup_restore_without_source(self):
         backup=self.published_backup()
         # Remove both source databases: restore cannot fall back to either one.

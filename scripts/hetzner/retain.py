@@ -14,7 +14,7 @@ NATIVE = '00' * 20
 
 def unrelated(body):
     """Unknown scripts/payloads/lineage stay retained, including undecoded data."""
-    if not isinstance(body, dict) or body.get('version') != 0:
+    if not isinstance(body, dict) or body.get('_direct_sync') is True or body.get('version') != 0:
         return False
     outputs = body.get('outputs')
     inputs = body.get('inputs')
