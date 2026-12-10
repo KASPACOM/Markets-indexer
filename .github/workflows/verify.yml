@@ -46,6 +46,8 @@ jobs:
         '
     - run: pip install -r scripts/shadow-v2/requirements.txt
     - run: python3 -m unittest discover -s scripts/tests -p test_dev_parity.py -v
+    - run: python scripts/ci/verify_serving_inventory.py
+    - run: python scripts/shadow-v2/test_worker_split.py
     - run: python scripts/shadow-v2/test_coordination.py
     - run: python scripts/shadow-v2/test_database_safety.py
     - run: python scripts/shadow-v2/test_snapshot.py
@@ -93,6 +95,7 @@ jobs:
     - run: cargo test --locked -p tn12-indexer-crawl shadow_
     - run: cargo test --locked -p tn12-indexer-cli --bin tn10-shadow-indexer
     - run: cargo test --locked -p tn12-indexer-cli --test shadow_replay
+    - run: cargo test --locked -p tn12-indexer-api serving::tests
     - run: cargo test --locked -p tn12-indexer-api shadow_current_read_contracts
     - run: git rev-parse HEAD
     - name: Record tested revision
@@ -245,6 +248,8 @@ jobs:
     branches:
     - develop
     - main
+    - docs/worker-split
+    - feat/worker-split
   workflow_dispatch: null
 concurrency:
   group: markets-${{ github.workflow }}-${{ github.ref }}

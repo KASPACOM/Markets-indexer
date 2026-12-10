@@ -45,6 +45,34 @@ fn charge_window(budget: &AtomicUsize, bytes: usize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod split_budget_tests {
+    use super::*;
+    #[test]
+    fn shadow_parallel_sockets_share_one_predecode_byte_limit() {
+        let budget = Arc::new(AtomicUsize::new(FETCH_BYTES - 12 * 1024 * 1024));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let budget = budget.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    charge_window(&budget, 4 * 1024 * 1024).is_ok()
+                })
+            })
+            .collect();
+        let accepted = handles
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap()))
+            .sum::<usize>();
+        assert_eq!(accepted, 3);
+        assert_eq!(budget.load(Ordering::Relaxed), FETCH_BYTES);
+        assert!(charge_window(&budget, usize::MAX).is_err());
+        assert_eq!(budget.load(Ordering::Relaxed), FETCH_BYTES);
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("shadow window evicted required evidence from the bounded join cache")]
 struct WindowCacheEvicted;
@@ -998,79 +1026,137 @@ mod tests {
         removed: bool,
         forbid_chain_walk: bool,
     ) -> (String, tokio::task::JoinHandle<()>) {
+        node_with_connections(network, removed, forbid_chain_walk, 1).await
+    }
+    async fn node_with_connections(
+        network: &str,
+        removed: bool,
+        forbid_chain_walk: bool,
+        connections: usize,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let network = network.to_owned();
         let task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            while let Some(Ok(Message::Binary(bytes))) = socket.next().await {
-                let mut wire = bytes.as_slice();
-                let header = BorshReqHeader::<RpcApiOps, u64>::deserialize(&mut wire).unwrap();
-                let id = header.id.unwrap();
-                let op = header.op;
-                let bytes = match op {
-                    RpcApiOps::GetServerInfo => response(id, op, Serializable(info(&network))),
-                    RpcApiOps::GetSinkBlueScore => {
-                        response(id, op, Serializable(GetSinkBlueScoreResponse::new(100)))
-                    }
-                    RpcApiOps::GetVirtualChainFromBlock => {
-                        assert!(
-                            !forbid_chain_walk,
-                            "current import must not walk from the seed floor"
-                        );
-                        let request =
+            let mut workers = Vec::new();
+            for _ in 0..connections {
+                let (stream, _) = listener.accept().await.unwrap();
+                let network = network.clone();
+                workers.push(tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Binary(bytes))) = socket.next().await {
+                        let mut wire = bytes.as_slice();
+                        let header =
+                            BorshReqHeader::<RpcApiOps, u64>::deserialize(&mut wire).unwrap();
+                        let id = header.id.unwrap();
+                        let op = header.op;
+                        let bytes = match op {
+                            RpcApiOps::GetServerInfo => {
+                                response(id, op, Serializable(info(&network)))
+                            }
+                            RpcApiOps::GetSinkBlueScore => {
+                                response(id, op, Serializable(GetSinkBlueScoreResponse::new(100)))
+                            }
+                            RpcApiOps::GetVirtualChainFromBlock => {
+                                assert!(
+                                    !forbid_chain_walk,
+                                    "current import must not walk from the seed floor"
+                                );
+                                let request =
                             Serializable::<GetVirtualChainFromBlockRequest>::try_from_slice(wire)
                                 .unwrap();
-                        assert_eq!(request.0.start_hash, hash(1));
-                        response(
-                            id,
-                            op,
-                            Serializable(GetVirtualChainFromBlockResponse::new(
-                                if removed { vec![hash(1)] } else { vec![] },
-                                vec![hash(2), hash(3), hash(4)],
-                                (2..=4)
-                                    .filter(|_| request.0.include_accepted_transaction_ids)
-                                    .map(|n| RpcAcceptedTransactionIds {
-                                        accepting_block_hash: hash(n),
-                                        accepted_transaction_ids: vec![],
-                                    })
-                                    .collect(),
-                            )),
-                        )
+                                assert_eq!(request.0.start_hash, hash(1));
+                                response(
+                                    id,
+                                    op,
+                                    Serializable(GetVirtualChainFromBlockResponse::new(
+                                        if removed { vec![hash(1)] } else { vec![] },
+                                        vec![hash(2), hash(3), hash(4)],
+                                        (2..=4)
+                                            .filter(|_| request.0.include_accepted_transaction_ids)
+                                            .map(|n| RpcAcceptedTransactionIds {
+                                                accepting_block_hash: hash(n),
+                                                accepted_transaction_ids: vec![],
+                                            })
+                                            .collect(),
+                                    )),
+                                )
+                            }
+                            RpcApiOps::GetBlock => {
+                                let request =
+                                    Serializable::<GetBlockRequest>::try_from_slice(wire).unwrap();
+                                let n = (0..=4).find(|n| hash(*n) == request.0.hash).unwrap();
+                                if connections > 1 {
+                                    tokio::time::sleep(Duration::from_millis((5 - n as u64) * 5))
+                                        .await;
+                                }
+                                let mut block = block(n);
+                                if removed && n == 1 {
+                                    block.verbose_data.as_mut().unwrap().is_chain_block = false;
+                                }
+                                response(id, op, Serializable(GetBlockResponse { block }))
+                            }
+                            RpcApiOps::GetUtxosByAddresses => {
+                                let request =
+                                    Serializable::<GetUtxosByAddressesRequest>::try_from_slice(
+                                        wire,
+                                    )
+                                    .unwrap();
+                                assert_eq!(
+                                    request.0.addresses,
+                                    vec![current_fixture(8).1.address.unwrap()]
+                                );
+                                response(
+                                    id,
+                                    op,
+                                    Serializable(GetUtxosByAddressesResponse::new(vec![
+                                        current_fixture(8).1,
+                                    ])),
+                                )
+                            }
+                            _ => panic!("unexpected source operation"),
+                        };
+                        socket.send(Message::Binary(bytes)).await.unwrap();
                     }
-                    RpcApiOps::GetBlock => {
-                        let request =
-                            Serializable::<GetBlockRequest>::try_from_slice(wire).unwrap();
-                        let n = (0..=4).find(|n| hash(*n) == request.0.hash).unwrap();
-                        let mut block = block(n);
-                        if removed && n == 1 {
-                            block.verbose_data.as_mut().unwrap().is_chain_block = false;
-                        }
-                        response(id, op, Serializable(GetBlockResponse { block }))
-                    }
-                    RpcApiOps::GetUtxosByAddresses => {
-                        let request =
-                            Serializable::<GetUtxosByAddressesRequest>::try_from_slice(wire)
-                                .unwrap();
-                        assert_eq!(
-                            request.0.addresses,
-                            vec![current_fixture(8).1.address.unwrap()]
-                        );
-                        response(
-                            id,
-                            op,
-                            Serializable(GetUtxosByAddressesResponse::new(vec![
-                                current_fixture(8).1,
-                            ])),
-                        )
-                    }
-                    _ => panic!("unexpected source operation"),
-                };
-                socket.send(Message::Binary(bytes)).await.unwrap();
+                }));
+            }
+            for worker in workers {
+                worker.await.unwrap();
             }
         });
         (url, task)
+    }
+    #[tokio::test]
+    async fn shadow_parallel_hydration_preserves_node_order_and_reuses_sockets() {
+        let (url, server) = node_with_connections("testnet-10", false, false, 5).await;
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        source.enable_parallel_fetch(&url).await.unwrap();
+        let anchor = ChainAnchor {
+            network: "testnet-10".into(),
+            block_hash: hash(1).to_string(),
+            blue_score: 1,
+        };
+        for _ in 0..2 {
+            let plan = source.prepare(&anchor, 0, 3).await.unwrap().unwrap();
+            let hashes: Vec<_> = plan
+                .steps
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["kind"] == "anchor")
+                .map(|s| s["evidence"]["hash"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                hashes,
+                vec![
+                    hash(2).to_string(),
+                    hash(3).to_string(),
+                    hash(4).to_string()
+                ]
+            );
+        }
+        drop(source);
+        server.await.unwrap();
     }
     #[tokio::test]
     async fn shadow_source_consumes_only_a_continuous_bounded_prefix() {

@@ -155,3 +155,102 @@ pub async fn require_read_only(pool: &PgPool, bank: &str) -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        routing::get,
+    };
+    use tokio::sync::Notify;
+
+    async fn fixture(pool: &PgPool) {
+        sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(bank text,generation bigint,sequence bigint,reorg_epoch bigint,ready boolean,checkpoint_ms bigint); INSERT INTO shadow_v2.serving VALUES('a',1,1,0,true,(extract(epoch FROM clock_timestamp())*1000)::bigint)")
+            .execute(pool).await.unwrap();
+    }
+
+    fn request() -> Request {
+        Request::builder()
+            .uri("/balances")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn request_stays_on_pinned_bank_while_selector_advances(pool: PgPool) {
+        fixture(&pool).await;
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let a = Router::new().route(
+            "/balances",
+            get({
+                let started = started.clone();
+                let finish = finish.clone();
+                move || {
+                    let started = started.clone();
+                    let finish = finish.clone();
+                    async move {
+                        started.notify_one();
+                        finish.notified().await;
+                        "bank-a"
+                    }
+                }
+            }),
+        );
+        let b = Router::new().route("/balances", get(|| async { "bank-b" }));
+        let state = Serving::new(pool.clone(), [a, b]);
+        let first = tokio::spawn(pinned(state.clone(), request()));
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        let rewrite: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(73421003)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!rewrite, "pinned bank must not be rewritten");
+        let reorg: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(73421001)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!reorg, "reorg must wait for current verified reads");
+        sqlx::query("UPDATE shadow_v2.serving SET bank='b',generation=2,sequence=2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let second = pinned(state, request()).await.unwrap();
+        assert_eq!(second.headers()["x-indexer-serving-generation"], "2");
+        assert_eq!(to_bytes(second.into_body(), 1024).await.unwrap(), "bank-b");
+        finish.notify_one();
+        let first = first.await.unwrap().unwrap();
+        assert_eq!(first.headers()["x-indexer-serving-generation"], "1");
+        assert_eq!(to_bytes(first.into_body(), 1024).await.unwrap(), "bank-a");
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn old_checkpoint_and_reorg_never_serve_a_bank(pool: PgPool) {
+        fixture(&pool).await;
+        let a = Router::new().route(
+            "/balances",
+            get(|| async {
+                panic!("stale handler executed");
+                #[allow(unreachable_code)]
+                "bad"
+            }),
+        );
+        let state = Serving::new(pool.clone(), [a.clone(), a]);
+        sqlx::query("UPDATE shadow_v2.serving SET checkpoint_ms=checkpoint_ms-6000")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            pinned(state.clone(), request()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        sqlx::query("UPDATE shadow_v2.serving SET ready=false,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint").execute(&pool).await.unwrap();
+        assert_eq!(
+            pinned(state, request()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+}

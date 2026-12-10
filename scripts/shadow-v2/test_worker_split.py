@@ -1,0 +1,215 @@
+"""Disposable PostgreSQL contract tests for the opt-in split runtime."""
+import os
+from pathlib import Path
+import unittest
+import uuid
+
+import psycopg
+from psycopg import sql
+from psycopg.types.json import Jsonb
+from psycopg.rows import dict_row
+from psycopg.conninfo import make_conninfo
+from serving import reverse_projection, verify_constraints, seed
+
+ROOT = Path(__file__).resolve().parents[2]
+H0, H1 = bytes(32), bytes([1]) * 32
+
+
+class WorkerSplit(unittest.TestCase):
+    def setUp(self):
+        self.dsn = os.environ['SHADOW_TEST_ADMIN_DSN']
+        self.name = 'split_test_' + uuid.uuid4().hex
+        self.admin = psycopg.connect(self.dsn, autocommit=True)
+        self.admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8'").format(sql.Identifier(self.name)))
+        self.c = psycopg.connect(self.dsn, dbname=self.name, autocommit=True)
+        self.addCleanup(self.cleanup)
+        self.c.execute((ROOT / 'crates/tn12-indexer-db/shadow-migrations/001_coordination.sql').read_text())
+        self.c.execute("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10',%s)", (uuid.uuid4(),))
+        self.c.execute("UPDATE shadow_v2.control SET checkpoint_hash=%s,checkpoint_score=10,source_validated=true,seed_manifest=%s", (H0, Jsonb({'decoder_revision': 'fixture'})))
+        self.c.execute('CREATE TABLE public.fixture(id integer PRIMARY KEY, value text)')
+        self.c.execute('SELECT shadow_v2.install_guards()')
+        with self.c.transaction():
+            self.c.execute((ROOT / 'crates/tn12-indexer-db/shadow-migrations/003_worker_split.sql').read_text())
+
+    def cleanup(self):
+        self.c.close()
+        self.admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(self.name)))
+        self.admin.close()
+
+    def scalar(self, query, args=()):
+        return self.c.execute(query, args).fetchone()[0]
+
+    def begin(self, steps=None):
+        epoch = self.scalar("SELECT shadow_v2.acquire('test')")
+        plan = self.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,20,%s)", (epoch, H0, H1, Jsonb(steps or [])))
+        return epoch, plan
+
+    def finish(self, epoch, plan):
+        self.c.execute("SELECT shadow_v2.consumer_done(%s,%s,'ingestor')", (epoch, plan))
+        rev = self.scalar('SELECT revision FROM shadow_v2.control')
+        self.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,%s)', (epoch, plan, rev))
+
+    def test_completion_never_publishes_api_readiness(self):
+        epoch, plan = self.begin()
+        self.finish(epoch, plan)
+        self.assertEqual(self.c.execute('SELECT active_plan,ready,checkpoint_hash FROM shadow_v2.control').fetchone(), (None, False, H1))
+        self.assertEqual(self.c.execute('SELECT plan_id,target_hash,decoder_revision FROM shadow_v2.completions').fetchone(), (plan, H1, 'fixture'))
+        self.assertFalse(self.scalar('SELECT ready FROM shadow_v2.serving'))
+
+    def test_legacy_publication_is_rejected(self):
+        epoch, plan = self.begin()
+        with self.assertRaisesRegex(psycopg.Error, 'canonical completion'):
+            self.c.execute('SELECT shadow_v2.publish(%s,%s,0)', (epoch, plan))
+        with self.assertRaisesRegex(psycopg.Error, 'canonical completion'):
+            self.c.execute('SELECT shadow_v2.release(%s,%s)', (epoch, plan))
+
+    def test_effects_undo_and_completion_rollback_together(self):
+        epoch, plan = self.begin([{'kind': 'anchor', 'evidence': {}}])
+        with self.assertRaisesRegex(RuntimeError, 'crash'):
+            with self.c.transaction():
+                self.c.execute('SELECT shadow_v2.fence(%s,%s)', (epoch, plan))
+                self.c.execute("INSERT INTO fixture VALUES(1,'first')")
+                self.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)', (epoch, plan))
+                self.finish(epoch, plan)
+                raise RuntimeError('crash')
+        self.assertEqual(self.scalar('SELECT count(*) FROM fixture'), 0)
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.undo'), 0)
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.completions'), 0)
+        self.assertEqual(self.scalar('SELECT cursor FROM shadow_v2.plans'), 0)
+
+    def test_pool_connection_cannot_reuse_transaction_authority(self):
+        epoch, plan = self.begin()
+        with self.c.transaction():
+            self.c.execute('SELECT shadow_v2.fence(%s,%s)', (epoch, plan))
+            self.c.execute("INSERT INTO fixture VALUES(1,'first')")
+        with self.assertRaisesRegex(psycopg.Error, 'stale owner'):
+            self.c.execute("INSERT INTO fixture VALUES(2,'leaked')")
+
+    def test_reorg_invalidates_serving_before_effects(self):
+        self.c.execute('UPDATE shadow_v2.serving SET ready=true')
+        epoch, plan = self.begin([{'kind': 'remove', 'evidence': {'hash': H0.hex()}}])
+        self.assertFalse(self.scalar('SELECT ready FROM shadow_v2.serving'))
+        self.assertEqual(self.scalar('SELECT reorg_epoch FROM shadow_v2.serving'), 1)
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.undo'), 0)
+
+    def test_completion_requires_exact_revision_and_ingestor(self):
+        epoch, plan = self.begin()
+        with self.assertRaisesRegex(psycopg.Error, 'consumer'):
+            self.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,0)', (epoch, plan))
+        self.c.execute("SELECT shadow_v2.consumer_done(%s,%s,'ingestor')", (epoch, plan))
+        with self.assertRaisesRegex(psycopg.Error, 'revision'):
+            self.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,999)', (epoch, plan))
+        self.finish(epoch, plan)
+        with self.assertRaises(psycopg.Error):
+            self.finish(epoch, plan)
+
+    def test_api_pin_blocks_reorg_but_not_ordinary_completion(self):
+        with psycopg.connect(self.dsn,dbname=self.name,autocommit=True) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT pg_advisory_xact_lock_shared(73421001)')
+            epoch,plan=self.begin()
+            self.finish(epoch,plan)
+            self.c.execute("SET lock_timeout='100ms'")
+            epoch=self.scalar("SELECT shadow_v2.acquire('next')")
+            with self.assertRaises(psycopg.errors.LockNotAvailable):
+                self.c.execute('SELECT shadow_v2.begin_canonical(%s,%s,%s,10,%s)',
+                    (epoch,H1,H0,Jsonb([{'kind':'remove','evidence':{'hash':H1.hex()}}])))
+            reader.execute('ROLLBACK')
+            self.c.execute('SELECT shadow_v2.begin_canonical(%s,%s,%s,10,%s)',
+                (epoch,H1,H0,Jsonb([{'kind':'remove','evidence':{'hash':H1.hex()}}])))
+
+    def test_seed_two_banks_from_one_checkpoint(self):
+        self.c.execute('CREATE TABLE public.covenants(covenant_id bytea PRIMARY KEY,genesis_txid bytea)')
+        self.c.execute('SELECT shadow_v2.install_guards()')
+        names=[]
+        keys=['SPLIT_TEST_SOURCE','SPLIT_TEST_A','SPLIT_TEST_B']
+        old={key:os.environ.get(key) for key in keys}
+        try:
+            os.environ[keys[0]]=make_conninfo(self.dsn,dbname=self.name)
+            for key in keys[1:]:
+                name='split_seed_'+uuid.uuid4().hex;names.append(name)
+                self.admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8'").format(sql.Identifier(name)))
+                os.environ[key]=make_conninfo(self.dsn,dbname=name)
+            seed(keys[0],keys[1:])
+            for label,name in zip(('a','b'),names):
+                with psycopg.connect(self.dsn,dbname=name,autocommit=True) as bank:
+                    self.assertEqual(bank.execute('SELECT bank,sequence,building,verified FROM serving_v2.bank').fetchone(),(label,0,False,True))
+                    self.assertFalse(bank.execute('SELECT ready FROM shadow_v2.control').fetchone()[0])
+                    self.assertEqual(bank.execute('SELECT to_regclass(\'shadow_v2.undo\')').fetchone()[0],None)
+        finally:
+            for key,value in old.items():
+                if value is None: os.environ.pop(key,None)
+                else: os.environ[key]=value
+            for name in names:
+                self.admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(name)))
+
+
+class ServingBank(unittest.TestCase):
+    def setUp(self):
+        self.dsn=os.environ['SHADOW_TEST_ADMIN_DSN']
+        self.name='split_bank_test_'+uuid.uuid4().hex
+        self.admin=psycopg.connect(self.dsn,autocommit=True)
+        self.admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8'").format(sql.Identifier(self.name)))
+        self.c=psycopg.connect(self.dsn,dbname=self.name,autocommit=True,row_factory=dict_row)
+        self.addCleanup(self.cleanup)
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/004_serving_bank.sql').read_text())
+        self.c.execute("INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash) VALUES('a',%s,'testnet-10','fixture',%s)",(uuid.uuid4(),H0))
+        self.c.execute("SET serving_v2.epoch='0'")
+        self.c.execute('CREATE TABLE parent(id integer PRIMARY KEY,value text); CREATE TABLE child(id integer PRIMARY KEY,parent_id integer REFERENCES parent(id) ON DELETE CASCADE)')
+        for table in ('parent','child'):
+            self.c.execute(sql.SQL('CREATE TRIGGER shadow_v2_guard BEFORE INSERT OR UPDATE OR DELETE ON {} FOR EACH STATEMENT EXECUTE FUNCTION shadow_v2.guard_statement()').format(sql.Identifier(table)))
+            self.c.execute(sql.SQL('CREATE TRIGGER shadow_v2_write AFTER INSERT OR UPDATE OR DELETE ON {} FOR EACH ROW EXECUTE FUNCTION shadow_v2.guard_write()').format(sql.Identifier(table)))
+
+    def cleanup(self):
+        self.c.close()
+        self.admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(self.name)))
+        self.admin.close()
+
+    def delta(self,seq,table,before,after):
+        self.c.execute('SELECT serving_v2.apply_delta(%s,%s,%s,%s)',
+            (seq,table,Jsonb(before) if before is not None else None,Jsonb(after) if after is not None else None))
+
+    def test_insert_update_delete_idempotent_and_atomic_cursor(self):
+        a={'id':1,'value':'a'};b={'id':1,'value':'b'}
+        self.delta(1,'parent',None,a)
+        self.delta(1,'parent',None,a)
+        with self.assertRaises(RuntimeError):
+            with self.c.transaction():
+                self.delta(2,'parent',a,b)
+                raise RuntimeError('crash')
+        self.assertEqual(self.c.execute('SELECT * FROM parent').fetchone(),a)
+        self.assertEqual(self.c.execute('SELECT delta_cursor FROM serving_v2.bank').fetchone()['delta_cursor'],1)
+        self.delta(2,'parent',a,b)
+        self.delta(3,'parent',b,None)
+        self.assertEqual(self.c.execute('SELECT count(*) AS n FROM parent').fetchone()['n'],0)
+
+    def test_preimage_mismatch_and_sealed_bank_rejected(self):
+        self.delta(1,'parent',None,{'id':1,'value':'a'})
+        with self.assertRaisesRegex(psycopg.Error,'preimage mismatch'):
+            self.delta(2,'parent',{'id':1,'value':'wrong'},None)
+        self.c.execute('UPDATE serving_v2.bank SET building=false')
+        with self.assertRaises(psycopg.Error): self.delta(2,'parent',{'id':1,'value':'a'},None)
+        with self.assertRaisesRegex(psycopg.Error,'sealed'):
+            self.c.execute("UPDATE parent SET value='unpublished'")
+
+    def test_projection_cascades_are_reversed_before_next_delta(self):
+        self.delta(1,'parent',None,{'id':1,'value':'canonical'})
+        self.delta(2,'child',None,{'id':1,'parent_id':1})
+        self.c.execute('UPDATE serving_v2.bank SET capture_projection=true')
+        self.c.execute("UPDATE parent SET value='projected'")
+        self.c.execute('DELETE FROM parent')
+        self.c.execute('UPDATE serving_v2.bank SET capture_projection=false')
+        reverse_projection(self.c)
+        self.assertEqual(self.c.execute('SELECT * FROM parent').fetchone(),{'id':1,'value':'canonical'})
+        self.assertEqual(self.c.execute('SELECT * FROM child').fetchone(),{'id':1,'parent_id':1})
+        self.assertEqual(self.c.execute('SELECT projection_bytes,delta_cursor FROM serving_v2.bank').fetchone(),{'projection_bytes':0,'delta_cursor':2})
+        self.delta(3,'parent',{'id':1,'value':'canonical'},{'id':1,'value':'next'})
+        verify_constraints(self.c)
+
+    def test_fk_validation_rejects_incomplete_effect_stream(self):
+        self.delta(1,'child',None,{'id':1,'parent_id':999})
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation): verify_constraints(self.c)
+
+
+if __name__ == '__main__':
+    unittest.main()
