@@ -1451,3 +1451,164 @@ async fn fresh_dev_sync_wakes_writer_and_waits_without_holding_publication_fence
     assert_eq!(body["generation"],42);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.tx_sync_requests").fetch_one(&pool).await.unwrap(),0);
 }
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn fresh_dev_sync_split_queues_on_canonical_and_pins_read_only_receipts(pool: PgPool) {
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("CREATE TABLE shadow_v2.serving(bank text, generation bigint, checkpoint_ms bigint, ready boolean, invalidation_pending boolean); INSERT INTO shadow_v2.serving VALUES('a',7,0,false,false)")
+        .execute(&pool).await.unwrap();
+    let plan: i64 = sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],2,0) RETURNING id")
+        .bind(vec![1u8;32]).fetch_one(&pool).await.unwrap();
+    for id in 1u8..=2 {
+        sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,10,10,'{}',1000,true,1000)")
+            .bind(vec![id;32]).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) VALUES($1,$2,'accepted',$3,$3)")
+            .bind(plan).bind(i64::from(id)-1).bind(vec![id;32]).execute(&pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO indexer_deferred_decodes(txid,block_hash,blue_score,covenant_ids,raw_transaction,reason,status) VALUES($1,$1,10,'{}','{}','missing preimage','pending')")
+        .bind(vec![2u8;32]).execute(&pool).await.unwrap();
+    // Format-2 canonical control never publishes API readiness itself.
+    sqlx::query("UPDATE shadow_v2.control SET ready=false,seed_manifest=$1")
+        .bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
+    let bank = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET default_transaction_read_only=on")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("INSERT INTO shadow_v2.tx_sync_requests(txid) VALUES($1)")
+            .bind(vec![9u8; 32])
+            .execute(&bank)
+            .await
+            .is_err()
+    );
+    let mut state = test_state(
+        Some(bank.clone()),
+        api_payments::ApiPaymentPolicyCatalog::new(false, "testnet-10", 0),
+    );
+    state.channel_sync_guard = Arc::new(ApiPaymentChannelSyncGuard::new(
+        Some("split-sync-fixture".into()),
+        60,
+    ));
+    let inner = Router::new()
+        .route("/tx/{txid}/sync", post(tx_sync))
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(
+            shadow::ShadowApi::new(bank.clone())
+                .unwrap()
+                .as_serving_bank(),
+            shadow::fence,
+        ));
+    let app = Router::new().fallback(serving::dispatch).with_state(
+        serving::Serving::new(pool.clone(), [inner.clone(), inner])
+            .with_sync_banks([bank.clone(), bank.clone()]),
+    );
+    let request = |id: u8, auth: bool| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(format!("/tx/{}/sync", hex::encode([id; 32])));
+        if auth {
+            builder = builder.header("authorization", "Bearer split-sync-fixture");
+        }
+        builder.body(Body::empty()).unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(request(1, false))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shadow_v2.tx_sync_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let response = app.clone().oneshot(request(1, true)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body["indexed"], false);
+    assert_eq!(body["queued"], true);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shadow_v2.tx_sync_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint").execute(&pool).await.unwrap();
+    let response = app.clone().oneshot(request(1, true)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-shadow-generation"], "7");
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body["indexed"], true);
+    assert_eq!(body["ingested"], true);
+    assert_eq!(body["queued"], false);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shadow_v2.tx_sync_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let response = app.clone().oneshot(request(2, true)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body["ingested"], true);
+    assert_eq!(body["indexed"], false);
+    sqlx::query("UPDATE shadow_v2.serving SET invalidation_pending=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.clone()
+            .oneshot(request(1, true))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    sqlx::query("UPDATE shadow_v2.serving SET invalidation_pending=false,checkpoint_ms=0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.oneshot(request(1, true)).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM shadow_v2.control")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tn10_direct_sync_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    bank.close().await;
+}

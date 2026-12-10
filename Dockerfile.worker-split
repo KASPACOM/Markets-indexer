@@ -1,0 +1,14 @@
+# Build with INDEXER_IMAGE pinned to the qualified runtime image digest.
+ARG INDEXER_IMAGE
+FROM ${INDEXER_IMAGE} AS runtime
+FROM postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv /opt/serving
+COPY scripts/shadow-v2/requirements.txt /tmp/requirements.txt
+RUN /opt/serving/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+COPY --from=runtime /usr/local/bin/tn10-shadow-indexer /usr/local/bin/
+WORKDIR /app
+COPY scripts/shadow-v2 scripts/shadow-v2
+COPY crates/tn12-indexer-db/shadow-migrations crates/tn12-indexer-db/shadow-migrations
+USER 999:999
+ENTRYPOINT ["/opt/serving/bin/python", "/app/scripts/shadow-v2/serving.py"]

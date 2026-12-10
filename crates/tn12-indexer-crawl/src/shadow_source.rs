@@ -13,6 +13,10 @@ use kaspa_wrpc_client::prelude::*;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tn12_indexer_db::persist::current_import::CurrentOutput;
@@ -29,6 +33,45 @@ const FRAME_BYTES: usize = crate::bounded_notification::SHADOW_CHAIN_FRAME_BYTES
 const FETCH_BYTES: usize = 64 * 1024 * 1024;
 const FETCH_BLOCKS: usize = 256;
 const CURRENT_ADDRESSES: usize = 256;
+static SHADOW_DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn charge_window(budget: &AtomicUsize, bytes: usize) -> Result<()> {
+    budget
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes)
+                .filter(|total| *total <= FETCH_BYTES)
+        })
+        .map_err(|_| anyhow::anyhow!("shadow source window byte budget exceeded"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod split_budget_tests {
+    use super::*;
+    #[test]
+    fn shadow_parallel_sockets_share_one_predecode_byte_limit() {
+        let budget = Arc::new(AtomicUsize::new(FETCH_BYTES - 12 * 1024 * 1024));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let budget = budget.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    charge_window(&budget, 4 * 1024 * 1024).is_ok()
+                })
+            })
+            .collect();
+        let accepted = handles
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap()))
+            .sum::<usize>();
+        assert_eq!(accepted, 3);
+        assert_eq!(budget.load(Ordering::Relaxed), FETCH_BYTES);
+        assert!(charge_window(&budget, usize::MAX).is_err());
+        assert_eq!(budget.load(Ordering::Relaxed), FETCH_BYTES);
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("shadow window evicted required evidence from the bounded join cache")]
@@ -96,6 +139,10 @@ pub struct ShadowSource {
     id: u64,
     network: String,
     bytes: usize,
+    body_sources: Vec<ShadowSource>,
+    budget: Arc<AtomicUsize>,
+    serving_coordination: Option<sqlx::PgPool>,
+    invalidation_epoch: Option<i64>,
 }
 pub struct ShadowPlan {
     pub target: ChainAnchor,
@@ -239,6 +286,10 @@ impl ShadowSource {
             id: 0,
             network: network.into(),
             bytes: 0,
+            body_sources: Vec::new(),
+            budget: Arc::new(AtomicUsize::new(0)),
+            serving_coordination: None,
+            invalidation_epoch: None,
         };
         let info: Serializable<GetServerInfoResponse> = source
             .call(
@@ -253,7 +304,79 @@ impl ShadowSource {
         Ok(source)
     }
 
-    async fn call<Q: BorshSerialize, R: BorshDeserialize>(
+    pub fn fence_serving_on_removal(&mut self, pool: sqlx::PgPool) {
+        self.serving_coordination = Some(pool);
+    }
+
+    pub fn observed_reorg_epoch(&self) -> Option<i64> {
+        self.invalidation_epoch
+    }
+
+    async fn invalidate_serving(&mut self) -> Result<()> {
+        if self.invalidation_epoch.is_some() {
+            return Ok(());
+        }
+        if let Some(pool) = self.serving_coordination.clone() {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(73421001)")
+                .execute(&mut *tx)
+                .await?;
+            let epoch=sqlx::query_scalar("UPDATE shadow_v2.serving SET ready=false,invalidation_pending=true,reorg_epoch=reorg_epoch+1 RETURNING reorg_epoch")
+                .fetch_one(&mut *tx).await?;
+            tx.commit().await?;
+            self.invalidation_epoch = Some(epoch);
+        }
+        Ok(())
+    }
+
+    /// Optional split-runtime hydration pool. Every socket is network-verified.
+    /// A failed request discards this whole source before reconnecting.
+    pub async fn enable_parallel_fetch(&mut self, endpoint: &str) -> Result<()> {
+        ensure!(
+            self.body_sources.is_empty(),
+            "body pool already initialized"
+        );
+        for _ in 0..4 {
+            let mut source = Self::connect(endpoint, &self.network).await?;
+            source.budget = self.budget.clone();
+            self.body_sources.push(source);
+        }
+        Ok(())
+    }
+
+    async fn blocks(&mut self, hashes: &[RpcHash]) -> Result<Vec<RpcBlock>> {
+        if self.body_sources.is_empty() {
+            let mut blocks = Vec::new();
+            for hash in hashes {
+                blocks.push(self.block(&hash.to_string()).await?);
+            }
+            return Ok(blocks);
+        }
+        ensure!(hashes.len() <= 4, "body concurrency exceeds four");
+        let results = futures::future::join_all(
+            self.body_sources
+                .iter_mut()
+                .zip(hashes)
+                .map(|(source, hash)| async move { source.block(&hash.to_string()).await }),
+        )
+        .await;
+        let used = self
+            .body_sources
+            .iter()
+            .try_fold(self.bytes, |total, source| {
+                total
+                    .checked_add(source.bytes)
+                    .context("source byte overflow")
+            })?;
+        ensure!(
+            used <= FETCH_BYTES,
+            "shadow source window byte budget exceeded"
+        );
+        // join_all preserves request order even when sockets finish out of order.
+        results.into_iter().collect()
+    }
+
+    async fn call<Q: BorshSerialize, R: BorshDeserialize + Send + 'static>(
         &mut self,
         op: RpcApiOps,
         request: Q,
@@ -279,6 +402,8 @@ impl ShadowSource {
                     Message::Pong(_) => continue,
                     _ => anyhow::bail!("unexpected shadow RPC frame"),
                 };
+                // Charge every socket to the same window before deserialization.
+                charge_window(&self.budget, bytes.len())?;
                 self.bytes = self
                     .bytes
                     .checked_add(bytes.len())
@@ -293,12 +418,16 @@ impl ShadowSource {
                         && reply.header.id == Some(id),
                     "shadow response identity mismatch"
                 );
-                crate::bounded_notification::validate_shadow_response(op, reply.payload)?;
-                return Ok(
-                    std::result::Result::<R, workflow_rpc::error::ServerError>::try_from_slice(
-                        reply.payload,
-                    )??,
-                );
+                let payload = reply.payload.to_vec();
+                drop(reply);
+                drop(bytes);
+                let permit = SHADOW_DECODES.acquire().await?;
+                return tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    crate::bounded_notification::validate_shadow_response(op, &payload)?;
+                    Ok(std::result::Result::<R, workflow_rpc::error::ServerError>::try_from_slice(&payload)??)
+                }).await?;
+
             }
         })
         .await
@@ -324,6 +453,7 @@ impl ShadowSource {
     pub async fn fresh_dev_anchor(&mut self, hash: &str) -> Result<(ChainAnchor, u64)> {
         ensure!(self.network == "testnet-10", "fresh DEV requires TN10");
         self.bytes = 0;
+        self.budget.store(0, Ordering::Relaxed);
         let block = self.block(hash).await?;
         let response: Serializable<GetVirtualChainFromBlockResponse> = self
             .call(
@@ -362,6 +492,7 @@ impl ShadowSource {
         );
         let addresses = current_addresses(outputs)?;
         self.bytes = 0;
+        self.budget.store(0, Ordering::Relaxed);
         let block = self.block(&anchor.block_hash).await?;
         validate_current_floor(&block, anchor)?;
         let response: Serializable<GetUtxosByAddressesResponse> = self
@@ -432,6 +563,7 @@ impl ShadowSource {
             (1..=16).contains(&batch_blocks),
             "batch blocks must be 1..16"
         );
+        self.invalidation_epoch = None;
         let mut prefix = batch_blocks;
         loop {
             match self
@@ -475,6 +607,11 @@ impl ShadowSource {
             preview.0.accepted_transaction_ids.is_empty(),
             "hash-only chain reply contained acceptance data"
         );
+        // Even a reorg beyond this worker's bounded replay capacity invalidates
+        // published state. Fence reads before rejecting the oversized window.
+        if !preview.0.removed_chain_block_hashes.is_empty() {
+            self.invalidate_serving().await?;
+        }
         ensure!(
             preview.0.removed_chain_block_hashes.len() <= 128,
             "shadow removal window block budget exceeded"
@@ -515,6 +652,9 @@ impl ShadowSource {
                 )),
             )
             .await?;
+        if !response.0.removed_chain_block_hashes.is_empty() {
+            self.invalidate_serving().await?;
+        }
         Ok(response.0)
     }
 
@@ -526,6 +666,10 @@ impl ShadowSource {
         cache_bytes: usize,
     ) -> Result<Option<ShadowPlan>> {
         self.bytes = 0;
+        self.budget.store(0, Ordering::Relaxed);
+        for source in &mut self.body_sources {
+            source.bytes = 0;
+        }
         ensure!(anchor.network == self.network, "anchor network mismatch");
         let anchor_block = self.block(&anchor.block_hash).await?;
         ensure!(
@@ -580,48 +724,54 @@ impl ShadowSource {
             schedule_body(&mut queue, &mut scheduled, *hash)?;
         }
         let mut headers = Vec::new();
-        while let Some(rpc_hash) = queue.pop_front() {
-            let hash = rpc_hash.to_string();
-            let block = if rpc_hash == anchor_hash {
-                anchor_block.clone()
-            } else {
-                self.block(&hash).await?
-            };
-            let verbose = block
-                .verbose_data
-                .as_ref()
-                .context("node omitted selected parent evidence")?;
-            ensure!(!verbose.is_header_only, "node omitted transaction bodies");
-            // Expand only selected chain blocks. Their merge set holds the
-            // accepted bodies; recursively traversing all ancestors is forbidden.
-            let on_path = event
-                .added_chain_block_hashes
+        while !queue.is_empty() {
+            let hashes: Vec<_> = (0..4).filter_map(|_| queue.pop_front()).collect();
+            let requested: Vec<_> = hashes
                 .iter()
-                .chain(event.removed_chain_block_hashes.iter())
-                .any(|h| *h == rpc_hash);
-            if on_path {
-                schedule_body(&mut queue, &mut scheduled, verbose.selected_parent_hash)?;
-                if event
+                .copied()
+                .filter(|h| *h != anchor_hash)
+                .collect();
+            let mut fetched = self.blocks(&requested).await?.into_iter();
+            for rpc_hash in hashes {
+                let hash = rpc_hash.to_string();
+                let block = if rpc_hash == anchor_hash {
+                    anchor_block.clone()
+                } else {
+                    fetched.next().context("missing hydrated body")?
+                };
+                let verbose = block
+                    .verbose_data
+                    .as_ref()
+                    .context("node omitted selected parent evidence")?;
+                ensure!(!verbose.is_header_only, "node omitted transaction bodies");
+                // Expand only selected chain blocks. Their merge set holds the
+                // accepted bodies; recursively traversing all ancestors is forbidden.
+                let on_path = event
                     .added_chain_block_hashes
                     .iter()
-                    .any(|h| *h == rpc_hash)
-                {
-                    for hash in verbose
-                        .merge_set_blues_hashes
+                    .chain(event.removed_chain_block_hashes.iter())
+                    .any(|h| *h == rpc_hash);
+                if on_path {
+                    schedule_body(&mut queue, &mut scheduled, verbose.selected_parent_hash)?;
+                    if event
+                        .added_chain_block_hashes
                         .iter()
-                        .chain(verbose.merge_set_reds_hashes.iter())
+                        .any(|h| *h == rpc_hash)
                     {
-                        schedule_body(&mut queue, &mut scheduled, *hash)?;
+                        for hash in verbose
+                            .merge_set_blues_hashes
+                            .iter()
+                            .chain(verbose.merge_set_reds_hashes.iter())
+                        {
+                            schedule_body(&mut queue, &mut scheduled, *hash)?;
+                        }
+                        headers.push(json!({"hash":hash,"score":block.header.blue_score,"time":block.header.timestamp,"daa":block.header.daa_score,"parents":block.header.parents_by_level.first().map(|v|v.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default()}));
                     }
-                    headers.push(json!({"hash":hash,"score":block.header.blue_score,"time":block.header.timestamp,"daa":block.header.daa_score,"parents":block.header.parents_by_level.first().map(|v|v.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default()}));
                 }
-            }
-            cache.remember_block(&block, prefix)?;
-            if cache.has_evicted() {
-                return Err(WindowCacheEvicted.into());
-            }
-            if queue.is_empty() {
-                break;
+                cache.remember_block(&block, prefix)?;
+                if cache.has_evicted() {
+                    return Err(WindowCacheEvicted.into());
+                }
             }
         }
         let proof = cache
@@ -914,10 +1064,122 @@ mod tests {
         removed: bool,
         forbid_chain_walk: bool,
     ) -> (String, tokio::task::JoinHandle<()>) {
+        node_with_connections(network, removed, forbid_chain_walk, 1).await
+    }
+    async fn node_with_connections(
+        network: &str,
+        removed: bool,
+        forbid_chain_walk: bool,
+        connections: usize,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let network = network.to_owned();
         let task = tokio::spawn(async move {
+            let mut workers = Vec::new();
+            for _ in 0..connections {
+                let (stream, _) = listener.accept().await.unwrap();
+                let network = network.clone();
+                workers.push(tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Binary(bytes))) = socket.next().await {
+                        let mut wire = bytes.as_slice();
+                        let header =
+                            BorshReqHeader::<RpcApiOps, u64>::deserialize(&mut wire).unwrap();
+                        let id = header.id.unwrap();
+                        let op = header.op;
+                        let bytes = match op {
+                            RpcApiOps::GetServerInfo => {
+                                response(id, op, Serializable(info(&network)))
+                            }
+                            RpcApiOps::GetSinkBlueScore => {
+                                response(id, op, Serializable(GetSinkBlueScoreResponse::new(100)))
+                            }
+                            RpcApiOps::GetVirtualChainFromBlock => {
+                                assert!(
+                                    !forbid_chain_walk,
+                                    "current import must not walk from the seed floor"
+                                );
+                                let request =
+                            Serializable::<GetVirtualChainFromBlockRequest>::try_from_slice(wire)
+                                .unwrap();
+                                assert_eq!(request.0.start_hash, hash(1));
+                                response(
+                                    id,
+                                    op,
+                                    Serializable(GetVirtualChainFromBlockResponse::new(
+                                        if removed { vec![hash(1)] } else { vec![] },
+                                        vec![hash(2), hash(3), hash(4)],
+                                        (2..=4)
+                                            .filter(|_| request.0.include_accepted_transaction_ids)
+                                            .map(|n| RpcAcceptedTransactionIds {
+                                                accepting_block_hash: hash(n),
+                                                accepted_transaction_ids: vec![],
+                                            })
+                                            .collect(),
+                                    )),
+                                )
+                            }
+                            RpcApiOps::GetBlock => {
+                                let request =
+                                    Serializable::<GetBlockRequest>::try_from_slice(wire).unwrap();
+                                let n = (0..=4).find(|n| hash(*n) == request.0.hash).unwrap();
+                                if connections > 1 {
+                                    tokio::time::sleep(Duration::from_millis((5 - n as u64) * 5))
+                                        .await;
+                                }
+                                let mut block = block(n);
+                                if removed && n == 1 {
+                                    block.verbose_data.as_mut().unwrap().is_chain_block = false;
+                                }
+                                response(id, op, Serializable(GetBlockResponse { block }))
+                            }
+                            RpcApiOps::GetUtxosByAddresses => {
+                                let request =
+                                    Serializable::<GetUtxosByAddressesRequest>::try_from_slice(
+                                        wire,
+                                    )
+                                    .unwrap();
+                                assert_eq!(
+                                    request.0.addresses,
+                                    vec![current_fixture(8).1.address.unwrap()]
+                                );
+                                response(
+                                    id,
+                                    op,
+                                    Serializable(GetUtxosByAddressesResponse::new(vec![
+                                        current_fixture(8).1,
+                                    ])),
+                                )
+                            }
+                            _ => panic!("unexpected source operation"),
+                        };
+                        socket.send(Message::Binary(bytes)).await.unwrap();
+                    }
+                }));
+            }
+            for worker in workers {
+                worker.await.unwrap();
+            }
+        });
+        (url, task)
+    }
+    #[sqlx::test(migrations = false)]
+    async fn shadow_removal_fences_serving_even_when_later_hydration_fails(pool: sqlx::PgPool) {
+        removal_fences_before_failure(pool, 1).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn shadow_oversized_removal_fences_serving_before_budget_rejection(pool: sqlx::PgPool) {
+        removal_fences_before_failure(pool, 129).await;
+    }
+
+    async fn removal_fences_before_failure(pool: sqlx::PgPool, removals: u8) {
+        sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(ready boolean,invalidation_pending boolean,reorg_epoch bigint); INSERT INTO shadow_v2.serving VALUES(true,false,0)")
+            .execute(&pool).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             while let Some(Ok(Message::Binary(bytes))) = socket.next().await {
@@ -925,68 +1187,85 @@ mod tests {
                 let header = BorshReqHeader::<RpcApiOps, u64>::deserialize(&mut wire).unwrap();
                 let id = header.id.unwrap();
                 let op = header.op;
-                let bytes = match op {
-                    RpcApiOps::GetServerInfo => response(id, op, Serializable(info(&network))),
-                    RpcApiOps::GetSinkBlueScore => {
-                        response(id, op, Serializable(GetSinkBlueScoreResponse::new(100)))
-                    }
-                    RpcApiOps::GetVirtualChainFromBlock => {
-                        assert!(
-                            !forbid_chain_walk,
-                            "current import must not walk from the seed floor"
-                        );
-                        let request =
-                            Serializable::<GetVirtualChainFromBlockRequest>::try_from_slice(wire)
-                                .unwrap();
-                        assert_eq!(request.0.start_hash, hash(1));
-                        response(
-                            id,
-                            op,
-                            Serializable(GetVirtualChainFromBlockResponse::new(
-                                if removed { vec![hash(1)] } else { vec![] },
-                                vec![hash(2), hash(3), hash(4)],
-                                (2..=4)
-                                    .filter(|_| request.0.include_accepted_transaction_ids)
-                                    .map(|n| RpcAcceptedTransactionIds {
-                                        accepting_block_hash: hash(n),
-                                        accepted_transaction_ids: vec![],
-                                    })
-                                    .collect(),
-                            )),
-                        )
-                    }
+                let reply = match op {
+                    RpcApiOps::GetServerInfo => response(id, op, Serializable(info("testnet-10"))),
                     RpcApiOps::GetBlock => {
                         let request =
                             Serializable::<GetBlockRequest>::try_from_slice(wire).unwrap();
-                        let n = (0..=4).find(|n| hash(*n) == request.0.hash).unwrap();
-                        let mut block = block(n);
-                        if removed && n == 1 {
-                            block.verbose_data.as_mut().unwrap().is_chain_block = false;
+                        if request.0.hash == hash(2) {
+                            break;
                         }
-                        response(id, op, Serializable(GetBlockResponse { block }))
+                        response(id, op, Serializable(GetBlockResponse { block: block(1) }))
                     }
-                    RpcApiOps::GetUtxosByAddresses => {
-                        let request =
-                            Serializable::<GetUtxosByAddressesRequest>::try_from_slice(wire)
-                                .unwrap();
-                        assert_eq!(
-                            request.0.addresses,
-                            vec![current_fixture(8).1.address.unwrap()]
-                        );
-                        response(
-                            id,
-                            op,
-                            Serializable(GetUtxosByAddressesResponse::new(vec![
-                                current_fixture(8).1,
-                            ])),
-                        )
-                    }
-                    _ => panic!("unexpected source operation"),
+                    RpcApiOps::GetVirtualChainFromBlock => response(
+                        id,
+                        op,
+                        Serializable(GetVirtualChainFromBlockResponse::new(
+                            (1..=removals).map(hash).collect(),
+                            vec![hash(2)],
+                            vec![],
+                        )),
+                    ),
+                    _ => panic!("unexpected RPC"),
                 };
-                socket.send(Message::Binary(bytes)).await.unwrap();
+                socket.send(Message::Binary(reply)).await.unwrap();
             }
         });
-        (url, task)
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        source.fence_serving_on_removal(pool.clone());
+        assert!(source
+            .prepare(
+                &ChainAnchor {
+                    network: "testnet-10".into(),
+                    block_hash: hash(1).to_string(),
+                    blue_score: 1
+                },
+                0,
+                1
+            )
+            .await
+            .is_err());
+        let row: (bool, bool, i64) =
+            sqlx::query_as("SELECT ready,invalidation_pending,reorg_epoch FROM shadow_v2.serving")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (false, true, 1));
+        drop(source);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shadow_parallel_hydration_preserves_node_order_and_reuses_sockets() {
+        let (url, server) = node_with_connections("testnet-10", false, false, 5).await;
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        source.enable_parallel_fetch(&url).await.unwrap();
+        let anchor = ChainAnchor {
+            network: "testnet-10".into(),
+            block_hash: hash(1).to_string(),
+            blue_score: 1,
+        };
+        for _ in 0..2 {
+            let plan = source.prepare(&anchor, 0, 3).await.unwrap().unwrap();
+            let hashes: Vec<_> = plan
+                .steps
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["kind"] == "anchor")
+                .map(|s| s["evidence"]["hash"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                hashes,
+                vec![
+                    hash(2).to_string(),
+                    hash(3).to_string(),
+                    hash(4).to_string()
+                ]
+            );
+        }
+        drop(source);
+        server.await.unwrap();
     }
     #[tokio::test]
     async fn shadow_source_consumes_only_a_continuous_bounded_prefix() {
