@@ -214,7 +214,7 @@ async fn plain_batch_missing_block_and_nonplain_evidence_fall_back(pool: PgPool)
 #[sqlx::test(migrations = "./migrations")]
 async fn plain_batch_historical_replacement_and_stale_owner_are_rejected(pool: PgPool) {
     block(&pool).await;
-    sqlx::query("INSERT INTO canonical_block_replacements(old_hash,new_hash) VALUES($1,$2)")
+    sqlx::query("INSERT INTO canonical_block_replacements(old_hash,new_hash,evidence,source_tip) VALUES($1,$2,'{}',20)")
         .bind(vec![0xab; 32])
         .bind(vec![0xcd; 32])
         .execute(&pool)
