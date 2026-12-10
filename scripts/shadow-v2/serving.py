@@ -24,6 +24,7 @@ from snapshot import pg_environment, pg_tool, public_tables
 ROOT = Path(__file__).resolve().parents[2]
 BANK_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/004_serving_bank.sql'
 PAGE_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/005_serving_pages.sql'
+METADATA_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/006_serving_metadata.sql'
 REORG_LOCK, BUILDER_LOCK = 73421001, 73421002
 BANK_LOCKS = {'a': 73421003, 'b': 73421004}
 MAX_PAGE = 128
@@ -54,6 +55,7 @@ def migrate(source_env, bank_envs):
                         'migration requires matching serving bank')
                 require(one(bank,'SELECT bank FROM serving_v2.bank')['bank'] == label, 'wrong bank label')
                 bank.execute(PAGE_SQL.read_text())
+                bank.execute(METADATA_SQL.read_text())
 
 
 def require(value, message):
@@ -138,6 +140,7 @@ def seed(source_env, bank_envs):
                         bank.execute('DROP SCHEMA public')  # Empty only; deliberately no CASCADE.
                         bank.execute(BANK_SQL.read_text())
                         bank.execute(PAGE_SQL.read_text())
+                        bank.execute(METADATA_SQL.read_text())
                         bank.execute('INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash,revision) VALUES(%s,%s,%s,%s,%s,%s)',
                             (label,ident['instance_id'],ident['network'],control['metadata']['seed_manifest']['decoder_revision'],control['checkpoint_hash'],control['revision']))
                         bank.execute('INSERT INTO shadow_v2.identity(network,instance_id,format_version) VALUES(%s,%s,3)', (ident['network'],ident['instance_id']))
@@ -234,6 +237,7 @@ def build_once(source, bank_envs, binary):
             require(state['sequence'] <= target['sequence'], 'bank ahead of canonical completion')
             epoch = one(bank, 'UPDATE serving_v2.bank SET building=true,verified=false,capture_projection=false,build_epoch=build_epoch+1 RETURNING build_epoch')['build_epoch']
             bank.execute("SELECT set_config('serving_v2.epoch',%s,false)",(str(epoch),))
+            bank.execute('SELECT serving_v2.prepare_metadata()')
             with stage('reverse_projection', bank=label, sequence=target['sequence']):
                 reverse_projection(bank)
             with stage('canonical_transfer', bank=label, sequence=target['sequence']):
