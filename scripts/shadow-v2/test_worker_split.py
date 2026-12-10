@@ -234,6 +234,7 @@ class ServingBank(unittest.TestCase):
         self.c=psycopg.connect(self.dsn,dbname=self.name,autocommit=True,row_factory=dict_row)
         self.addCleanup(self.cleanup)
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/004_serving_bank.sql').read_text())
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/005_serving_pages.sql').read_text())
         self.c.execute("INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash) VALUES('a',%s,'testnet-10','fixture',%s)",(uuid.uuid4(),H0))
         self.c.execute("SET serving_v2.epoch='0'")
         self.c.execute('CREATE TABLE parent(id integer PRIMARY KEY,value text); CREATE TABLE child(id integer PRIMARY KEY,parent_id integer REFERENCES parent(id) ON DELETE CASCADE)')

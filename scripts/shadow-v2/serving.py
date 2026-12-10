@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 
 import psycopg
 from psycopg import sql
@@ -22,9 +23,37 @@ from snapshot import pg_environment, pg_tool, public_tables
 
 ROOT = Path(__file__).resolve().parents[2]
 BANK_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/004_serving_bank.sql'
+PAGE_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/005_serving_pages.sql'
 REORG_LOCK, BUILDER_LOCK = 73421001, 73421002
 BANK_LOCKS = {'a': 73421003, 'b': 73421004}
 MAX_PAGE = 128
+
+
+@contextmanager
+def stage(name, **fields):
+    started = time.monotonic()
+    succeeded = False
+    try:
+        yield
+        succeeded = True
+    finally:
+        print(json.dumps(dict(stage=name, elapsed_ms=round((time.monotonic()-started)*1000),
+                              succeeded=succeeded, **fields)), flush=True)
+
+
+def migrate(source_env, bank_envs):
+    # Explicit rollout step before the new worker starts. The old worker can
+    # still use apply_delta after rollback; no records or checkpoints change.
+    with connect(source_env) as source:
+        require(identity(source)['format_version'] == 2, 'wrong canonical format')
+        source.execute('SELECT pg_advisory_lock(%s)', (BUILDER_LOCK,))
+        for label, env in zip(('a','b'), bank_envs):
+            with connect(env) as bank, bank.transaction():
+                ident = identity(bank)
+                require(ident['format_version'] == 3 and ident['instance_id'] == identity(source)['instance_id'],
+                        'migration requires matching serving bank')
+                require(one(bank,'SELECT bank FROM serving_v2.bank')['bank'] == label, 'wrong bank label')
+                bank.execute(PAGE_SQL.read_text())
 
 
 def require(value, message):
@@ -108,6 +137,7 @@ def seed(source_env, bank_envs):
                     with bank.transaction():
                         bank.execute('DROP SCHEMA public')  # Empty only; deliberately no CASCADE.
                         bank.execute(BANK_SQL.read_text())
+                        bank.execute(PAGE_SQL.read_text())
                         bank.execute('INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash,revision) VALUES(%s,%s,%s,%s,%s,%s)',
                             (label,ident['instance_id'],ident['network'],control['metadata']['seed_manifest']['decoder_revision'],control['checkpoint_hash'],control['revision']))
                         bank.execute('INSERT INTO shadow_v2.identity(network,instance_id,format_version) VALUES(%s,%s,3)', (ident['network'],ident['instance_id']))
@@ -140,17 +170,8 @@ def set_capture(bank, enabled):
 def reverse_projection(bank):
     while True:
         with bank.transaction():
-            fence_bank(bank)
-            rows = bank.execute('SELECT * FROM (SELECT p.*,sum(charged_bytes) OVER(ORDER BY id DESC) AS bytes FROM (SELECT * FROM serving_v2.projection_undo ORDER BY id DESC LIMIT %s) p) bounded WHERE bytes<=16777216 ORDER BY id DESC', (MAX_PAGE,)).fetchall()
-            if not rows:
-                require(one(bank,'SELECT count(*) AS n FROM serving_v2.projection_undo')['n']==0, 'projection undo page exceeds byte budget')
+            if one(bank, 'SELECT serving_v2.reverse_page() AS n')['n'] == 0:
                 return
-            for row in rows:
-                bank.execute('SELECT serving_v2.apply_row(%s,%s,%s)',
-                             (row['table_name'],Jsonb(row['after_row']) if row['after_row'] is not None else None,
-                              Jsonb(row['before_row']) if row['before_row'] is not None else None))
-                bank.execute('DELETE FROM serving_v2.projection_undo WHERE id=%s', (row['id'],))
-                bank.execute('UPDATE serving_v2.bank SET projection_bytes=projection_bytes-%s', (row['charged_bytes'],))
 
 
 def apply_completion(source, bank, completed):
@@ -165,10 +186,9 @@ def apply_completion(source, bank, completed):
             require(completed['undo_end']==0 or cursor==completed['undo_end'], 'canonical delta stream incomplete or row exceeds byte budget')
             break
         with bank.transaction():
-            for row in rows:
-                bank.execute('SELECT serving_v2.apply_delta(%s,%s,%s,%s)',
-                    (row['id'],row['table_name'],Jsonb(row['before_row']) if row['before_row'] is not None else None,
-                     Jsonb(row['after_row']) if row['after_row'] is not None else None))
+            bank.execute('SELECT serving_v2.apply_page(%s)', (Jsonb([
+                {key:row[key] for key in ('id','table_name','before_row','after_row')}
+                for row in rows]),))
     with bank.transaction():
         fence_bank(bank)
         # Preserve acceptance coverage and the exact genesis bodies used by API
@@ -214,22 +234,26 @@ def build_once(source, bank_envs, binary):
             require(state['sequence'] <= target['sequence'], 'bank ahead of canonical completion')
             epoch = one(bank, 'UPDATE serving_v2.bank SET building=true,verified=false,capture_projection=false,build_epoch=build_epoch+1 RETURNING build_epoch')['build_epoch']
             bank.execute("SELECT set_config('serving_v2.epoch',%s,false)",(str(epoch),))
-            reverse_projection(bank)
-            while True:
-                current = one(bank, 'SELECT sequence FROM serving_v2.bank')['sequence']
-                completed = source.execute('SELECT * FROM shadow_v2.completions WHERE sequence>%s AND sequence<=%s ORDER BY sequence LIMIT 1', (current,target['sequence'])).fetchone()
-                if completed is None:
-                    break
-                apply_completion(source,bank,completed)
+            with stage('reverse_projection', bank=label, sequence=target['sequence']):
+                reverse_projection(bank)
+            with stage('canonical_transfer', bank=label, sequence=target['sequence']):
+                while True:
+                    current = one(bank, 'SELECT sequence FROM serving_v2.bank')['sequence']
+                    completed = source.execute('SELECT * FROM shadow_v2.completions WHERE sequence>%s AND sequence<=%s ORDER BY sequence LIMIT 1', (current,target['sequence'])).fetchone()
+                    if completed is None:
+                        break
+                    apply_completion(source,bank,completed)
             set_capture(bank,True)
             environment = dict(os.environ, SHADOW_DATABASE_URL=os.environ[env], SERVING_BUILD_EPOCH=str(epoch))
-            subprocess.run([binary,'--instance-id',str(state['instance_id']),'project-serving'], env=environment, check=True, timeout=300)
+            with stage('projections', bank=label, sequence=target['sequence']):
+                subprocess.run([binary,'--instance-id',str(state['instance_id']),'project-serving'], env=environment, check=True, timeout=300)
             set_capture(bank,False)
             projection = one(bank, "SELECT count(*)=6 AND bool_and(last_dirty_id >= (SELECT coalesce(max(id),0) FROM kcc20_projection_dirty)) AS complete FROM kcc20_projection_state WHERE name IN ('activity_feed','owner_orders','market','token_page','owner_portfolio_assets','owner_action_history')")
             require(projection['complete'], 'required projection watermark missing or stale')
             require(one(bank, 'SELECT ready FROM kcc20_owner_action_backfill WHERE singleton')['ready'], 'owner history backfill incomplete')
             require(not one(bank, "SELECT EXISTS(SELECT 1 FROM covenant_utxos u JOIN blocks b ON b.hash=u.created_block WHERE u.status='active' AND (u.spent_block IS NOT NULL OR u.spent_by_txid IS NOT NULL OR NOT b.is_chain_block)) AS invalid")['invalid'], 'active UTXO invariant failed')
-            verify_constraints(bank)
+            with stage('constraint_verification', bank=label, sequence=target['sequence']):
+                verify_constraints(bank)
             state = one(bank, 'SELECT * FROM serving_v2.bank')
             require(state['sequence'] == target['sequence'] and state['revision'] == target['revision']
                     and bytes(state['checkpoint_hash']) == bytes(target['target_hash']), 'projection target changed')
@@ -256,7 +280,7 @@ def build_once(source, bank_envs, binary):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['seed','run'])
+    parser.add_argument('command', choices=['seed','migrate','run'])
     parser.add_argument('--source-env', default='SHADOW_DATABASE_URL')
     parser.add_argument('--bank-a-env', default='SERVING_A_DATABASE_URL')
     parser.add_argument('--bank-b-env', default='SERVING_B_DATABASE_URL')
@@ -266,6 +290,9 @@ def main():
     banks = (args.bank_a_env,args.bank_b_env)
     if args.command == 'seed':
         seed(args.source_env,banks)
+        return
+    if args.command == 'migrate':
+        migrate(args.source_env,banks)
         return
     while True:
         with connect(args.source_env) as source:
