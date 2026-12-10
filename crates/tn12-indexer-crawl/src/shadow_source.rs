@@ -60,6 +60,37 @@ fn validate_current_floor(block: &RpcBlock, anchor: &ChainAnchor) -> Result<()> 
     Ok(())
 }
 
+/// Process-local fetch sizing only; never records canonical progress.
+pub struct ShadowBatchHint {
+    ceiling: usize,
+    next: usize,
+    successes: u8,
+}
+
+impl ShadowBatchHint {
+    pub fn new(ceiling: usize) -> Result<Self> {
+        ensure!((1..=16).contains(&ceiling), "batch blocks must be 1..16");
+        Ok(Self {
+            ceiling,
+            next: ceiling,
+            successes: 0,
+        })
+    }
+
+    fn observed(&mut self, used: usize) {
+        if used < self.next {
+            self.next = used;
+            self.successes = 0;
+        } else if self.next < self.ceiling {
+            self.successes += 1;
+            if self.successes == 64 {
+                self.next = (self.next * 2).min(self.ceiling);
+                self.successes = 0;
+            }
+        }
+    }
+}
+
 pub struct ShadowSource {
     socket: Socket,
     id: u64,
@@ -361,6 +392,23 @@ impl ShadowSource {
             .await
     }
 
+    /// Reuse a process-local hint across source reconnections. A failed or
+    /// empty preparation does not report successful progress to the hint.
+    pub async fn prepare_adaptive(
+        &mut self,
+        anchor: &ChainAnchor,
+        confirmations: u64,
+        hint: &mut ShadowBatchHint,
+    ) -> Result<Option<ShadowPlan>> {
+        let (plan, used) = self
+            .prepare_sized_with_cache_budget(anchor, confirmations, hint.next, JOIN_CACHE_BYTES)
+            .await?;
+        if plan.is_some() {
+            hint.observed(used);
+        }
+        Ok(plan)
+    }
+
     async fn prepare_with_cache_budget(
         &mut self,
         anchor: &ChainAnchor,
@@ -368,6 +416,18 @@ impl ShadowSource {
         batch_blocks: usize,
         cache_bytes: usize,
     ) -> Result<Option<ShadowPlan>> {
+        self.prepare_sized_with_cache_budget(anchor, confirmations, batch_blocks, cache_bytes)
+            .await
+            .map(|(plan, _)| plan)
+    }
+
+    async fn prepare_sized_with_cache_budget(
+        &mut self,
+        anchor: &ChainAnchor,
+        confirmations: u64,
+        batch_blocks: usize,
+        cache_bytes: usize,
+    ) -> Result<(Option<ShadowPlan>, usize)> {
         ensure!(
             (1..=16).contains(&batch_blocks),
             "batch blocks must be 1..16"
@@ -387,7 +447,7 @@ impl ShadowSource {
                     );
                     prefix = smaller;
                 }
-                result => return result,
+                result => return result.map(|plan| (plan, prefix)),
             }
         }
     }
