@@ -24,6 +24,7 @@ from snapshot import pg_environment, pg_tool, public_tables
 ROOT = Path(__file__).resolve().parents[2]
 BANK_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/004_serving_bank.sql'
 PAGE_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/005_serving_pages.sql'
+METADATA_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/006_serving_metadata.sql'
 REORG_LOCK, BUILDER_LOCK = 73421001, 73421002
 BANK_LOCKS = {'a': 73421003, 'b': 73421004}
 MAX_PAGE = 128
@@ -54,6 +55,7 @@ def migrate(source_env, bank_envs):
                         'migration requires matching serving bank')
                 require(one(bank,'SELECT bank FROM serving_v2.bank')['bank'] == label, 'wrong bank label')
                 bank.execute(PAGE_SQL.read_text())
+                bank.execute(METADATA_SQL.read_text())
 
 
 def require(value, message):
@@ -138,6 +140,7 @@ def seed(source_env, bank_envs):
                         bank.execute('DROP SCHEMA public')  # Empty only; deliberately no CASCADE.
                         bank.execute(BANK_SQL.read_text())
                         bank.execute(PAGE_SQL.read_text())
+                        bank.execute(METADATA_SQL.read_text())
                         bank.execute('INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash,revision) VALUES(%s,%s,%s,%s,%s,%s)',
                             (label,ident['instance_id'],ident['network'],control['metadata']['seed_manifest']['decoder_revision'],control['checkpoint_hash'],control['revision']))
                         bank.execute('INSERT INTO shadow_v2.identity(network,instance_id,format_version) VALUES(%s,%s,3)', (ident['network'],ident['instance_id']))
@@ -174,6 +177,33 @@ def reverse_projection(bank):
                 return
 
 
+def transfer_proofs(source, bank, plan_id):
+    # The caller owns the fenced completion transaction. These immutable proof
+    # pages and the completion checkpoint still commit together. executemany
+    # pipelines each bounded page instead of waiting for every individual row.
+    cursor = -1
+    with bank.cursor() as writer:
+        while True:
+            rows = source.execute('SELECT * FROM shadow_v2.acceptance_events WHERE plan_id=%s AND cursor>%s ORDER BY cursor LIMIT %s',
+                                  (plan_id,cursor,MAX_PAGE)).fetchall()
+            if not rows:
+                break
+            writer.executemany('INSERT INTO shadow_v2.acceptance_events VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING',
+                               [tuple(row[k] for k in ('plan_id','cursor','kind','txid','block_hash')) for row in rows])
+            cursor = rows[-1]['cursor']
+        ordinal = -1
+        while True:
+            rows = source.execute("SELECT * FROM (SELECT p.*,sum(octet_length(evidence::text)+256) OVER(ORDER BY ordinal) AS bytes FROM (SELECT s.plan_id,s.ordinal,s.kind,s.evidence FROM shadow_v2.steps s WHERE s.plan_id=%s AND s.ordinal>%s AND s.kind='apply' AND EXISTS(SELECT 1 FROM public.covenants c WHERE encode(c.genesis_txid,'hex')=s.evidence->>'transaction_id') ORDER BY s.ordinal LIMIT %s) p) bounded WHERE bytes<=16777216 ORDER BY ordinal",
+                                  (plan_id,ordinal,MAX_PAGE)).fetchall()
+            if not rows:
+                require(not source.execute("SELECT 1 FROM shadow_v2.steps s WHERE s.plan_id=%s AND s.ordinal>%s AND s.kind='apply' AND EXISTS(SELECT 1 FROM public.covenants c WHERE encode(c.genesis_txid,'hex')=s.evidence->>'transaction_id') LIMIT 1",
+                                           (plan_id,ordinal)).fetchone(), 'genesis proof exceeds page byte budget')
+                break
+            writer.executemany('INSERT INTO shadow_v2.steps VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING',
+                               [(r['plan_id'],r['ordinal'],r['kind'],Jsonb(r['evidence'])) for r in rows])
+            ordinal = rows[-1]['ordinal']
+
+
 def apply_completion(source, bank, completed):
     state = one(bank, 'SELECT * FROM serving_v2.bank')
     require(bytes(state['checkpoint_hash']) == bytes(completed['base_hash']), 'bank checkpoint continuity mismatch')
@@ -193,12 +223,7 @@ def apply_completion(source, bank, completed):
         fence_bank(bank)
         # Preserve acceptance coverage and the exact genesis bodies used by API
         # completeness proofs. Transport history stays solely in canonical storage.
-        for row in source.execute('SELECT * FROM shadow_v2.acceptance_events WHERE plan_id=%s ORDER BY cursor', (completed['plan_id'],)):
-            bank.execute('INSERT INTO shadow_v2.acceptance_events VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING',
-                         tuple(row[k] for k in ('plan_id','cursor','kind','txid','block_hash')))
-        for row in source.execute("SELECT s.plan_id,s.ordinal,s.kind,s.evidence FROM shadow_v2.steps s WHERE s.plan_id=%s AND s.kind='apply' AND EXISTS(SELECT 1 FROM public.covenants c WHERE encode(c.genesis_txid,'hex')=s.evidence->>'transaction_id')", (completed['plan_id'],)):
-            bank.execute('INSERT INTO shadow_v2.steps VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING',
-                         (row['plan_id'],row['ordinal'],row['kind'],Jsonb(row['evidence'])))
+        transfer_proofs(source,bank,completed['plan_id'])
         bank.execute('UPDATE serving_v2.bank SET sequence=%s,revision=%s,reorg_epoch=%s,checkpoint_hash=%s',
                      (completed['sequence'],completed['revision'],completed['reorg_epoch'],completed['target_hash']))
         metadata(bank,completed['metadata'],completed['sequence'])
@@ -234,6 +259,7 @@ def build_once(source, bank_envs, binary):
             require(state['sequence'] <= target['sequence'], 'bank ahead of canonical completion')
             epoch = one(bank, 'UPDATE serving_v2.bank SET building=true,verified=false,capture_projection=false,build_epoch=build_epoch+1 RETURNING build_epoch')['build_epoch']
             bank.execute("SELECT set_config('serving_v2.epoch',%s,false)",(str(epoch),))
+            bank.execute('SELECT serving_v2.prepare_metadata()')
             with stage('reverse_projection', bank=label, sequence=target['sequence']):
                 reverse_projection(bank)
             with stage('canonical_transfer', bank=label, sequence=target['sequence']):

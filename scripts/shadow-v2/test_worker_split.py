@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 from psycopg.rows import dict_row
 from psycopg.conninfo import make_conninfo, conninfo_to_dict
 from urllib.parse import quote, urlencode
-from serving import reverse_projection, verify_constraints, seed, build_once
+from serving import reverse_projection, verify_constraints, seed, build_once, transfer_proofs
 
 ROOT = Path(__file__).resolve().parents[2]
 H0, H1 = bytes(32), bytes([1]) * 32
@@ -235,6 +235,8 @@ class ServingBank(unittest.TestCase):
         self.addCleanup(self.cleanup)
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/004_serving_bank.sql').read_text())
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/005_serving_pages.sql').read_text())
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/006_serving_metadata.sql').read_text())
+        self.c.execute('SELECT serving_v2.prepare_metadata()')
         self.c.execute("INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash) VALUES('a',%s,'testnet-10','fixture',%s)",(uuid.uuid4(),H0))
         self.c.execute("SET serving_v2.epoch='0'")
         self.c.execute('CREATE TABLE parent(id integer PRIMARY KEY,value text); CREATE TABLE child(id integer PRIMARY KEY,parent_id integer REFERENCES parent(id) ON DELETE CASCADE)')
@@ -266,6 +268,74 @@ class ServingBank(unittest.TestCase):
                        dict(id=4,table_name='parent',before_row=b,after_row=None)])
         self.assertEqual(self.c.execute('SELECT * FROM parent').fetchone(),b)
         self.assertEqual(self.c.execute('SELECT delta_cursor FROM serving_v2.bank').fetchone()['delta_cursor'],2)
+
+    def test_metadata_cache_expires_at_commit_and_observes_schema_changes(self):
+        a={'id':1,'value':'a'}
+        with self.c.transaction():
+            self.page([dict(id=1,table_name='parent',before_row=None,after_row=a)])
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM pg_temp.serving_page_metadata').fetchone()['n'],1)
+        self.assertEqual(self.c.execute('SELECT count(*) AS n FROM pg_temp.serving_page_metadata').fetchone()['n'],0)
+        self.c.execute('ALTER TABLE parent ADD COLUMN extra text')
+        before={**a,'extra':None};after={**a,'extra':'new column'}
+        self.page([dict(id=2,table_name='parent',before_row=before,after_row=after)])
+        self.assertEqual(self.c.execute('SELECT * FROM parent').fetchone(),after)
+
+    def test_metadata_cache_protects_definition_until_page_commits(self):
+        with psycopg.connect(self.dsn,dbname=self.name,autocommit=True) as other:
+            other.execute("SET lock_timeout='100ms'")
+            with self.c.transaction():
+                self.page([dict(id=1,table_name='parent',before_row=None,after_row={'id':1,'value':'a'})])
+                with self.assertRaises(psycopg.errors.LockNotAvailable):
+                    other.execute('ALTER TABLE parent ADD COLUMN extra text')
+            other.execute('ALTER TABLE parent ADD COLUMN extra text')
+
+    def test_old_worker_without_metadata_cache_remains_compatible(self):
+        self.c.execute('DROP TABLE pg_temp.serving_page_metadata')
+        self.delta(1,'parent',None,{'id':1,'value':'a'})
+        self.assertEqual(self.c.execute('SELECT * FROM parent').fetchone(),{'id':1,'value':'a'})
+
+    def test_metadata_migration_preserves_acl_and_failed_page_cache_rolls_back(self):
+        before=self.c.execute('SELECT * FROM serving_v2.bank').fetchone()
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/006_serving_metadata.sql').read_text())
+        self.assertEqual(self.c.execute('SELECT * FROM serving_v2.bank').fetchone(),before)
+        self.assertFalse(self.c.execute("SELECT EXISTS(SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.oid IN ('serving_v2.apply_row(text,jsonb,jsonb)'::regprocedure,'serving_v2.prepare_metadata()'::regprocedure) AND a.grantee=0 AND a.privilege_type='EXECUTE') AS granted").fetchone()['granted'])
+        a={'id':1,'value':'a'}
+        with self.assertRaisesRegex(psycopg.Error,'preimage mismatch'):
+            self.page([dict(id=1,table_name='parent',before_row=None,after_row=a),
+                       dict(id=2,table_name='parent',before_row={**a,'value':'wrong'},after_row=None)])
+        self.assertEqual(self.c.execute('SELECT count(*) AS n FROM pg_temp.serving_page_metadata').fetchone()['n'],0)
+        self.assertEqual(self.c.execute('SELECT count(*) AS n FROM parent').fetchone()['n'],0)
+
+    def test_paged_proof_transfer_retry_and_late_error_rollback(self):
+        source=ServingBank()
+        source.setUp()
+        try:
+            source.c.execute('CREATE TABLE public.covenants(genesis_txid bytea)')
+            with source.c.cursor() as writer:
+                writer.executemany('INSERT INTO shadow_v2.acceptance_events VALUES(7,%s,%s,%s,%s)',
+                    [(n*2,'accepted',n.to_bytes(32,'big'),H1) for n in range(300)])
+                writer.executemany('INSERT INTO public.covenants VALUES(%s)',[(n.to_bytes(32,'big'),) for n in range(300)])
+                writer.executemany("INSERT INTO shadow_v2.steps VALUES(7,%s,'apply',%s)",
+                    [(n*3,Jsonb({'transaction_id':n.to_bytes(32,'big').hex()})) for n in range(300)])
+            self.c.execute('ALTER TABLE shadow_v2.steps ADD CONSTRAINT late_failure CHECK(ordinal<897)')
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                with self.c.transaction(): transfer_proofs(source.c,self.c,7)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM shadow_v2.acceptance_events').fetchone()['n'],0)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM shadow_v2.steps').fetchone()['n'],0)
+            self.c.execute('ALTER TABLE shadow_v2.steps DROP CONSTRAINT late_failure')
+            for _ in range(2):
+                with self.c.transaction(): transfer_proofs(source.c,self.c,7)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM shadow_v2.acceptance_events').fetchone()['n'],300)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM shadow_v2.steps').fetchone()['n'],300)
+            self.assertEqual(self.c.execute('SELECT evidence FROM shadow_v2.steps WHERE ordinal=897').fetchone()['evidence'],{'transaction_id':(299).to_bytes(32,'big').hex()})
+            self.c.execute('DELETE FROM shadow_v2.acceptance_events; DELETE FROM shadow_v2.steps')
+            source.c.execute("UPDATE shadow_v2.steps SET evidence=evidence || jsonb_build_object('payload',repeat('x',16777216)) WHERE ordinal=897")
+            with self.assertRaisesRegex(ValueError,'genesis proof exceeds page byte budget'):
+                with self.c.transaction(): transfer_proofs(source.c,self.c,7)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM shadow_v2.acceptance_events').fetchone()['n'],0)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM shadow_v2.steps').fetchone()['n'],0)
+        finally:
+            source.doCleanups()
 
     def test_page_limits_order_and_epoch(self):
         row=dict(id=1,table_name='parent',before_row=None,after_row={'id':1,'value':'a'})
