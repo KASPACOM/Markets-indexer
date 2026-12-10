@@ -2615,7 +2615,13 @@ impl PgPersister {
         }
         let mut conn = self.pool.begin().await.context("begin persist tx")?;
         Self::set_persist_query_limits(&mut conn).await?;
-        self.acquire_recovery_writer_lock(&mut conn, recovery_owner).await?;
+        if let Err(error) = self.acquire_recovery_writer_lock(&mut conn, recovery_owner).await {
+            // A stale-source guard can reject after taking the writer lock.
+            // Await rollback before returning so an immediate retry on another
+            // pooled connection cannot race SQLx's asynchronous drop rollback.
+            conn.rollback().await.context("rollback rejected persist fence")?;
+            return Err(error);
+        }
         if let Some(owner) = recovery_owner {
             if !owner.prepare_replay(&mut conn, tx).await? {
                 conn.commit().await?;

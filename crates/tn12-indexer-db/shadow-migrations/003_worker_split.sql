@@ -13,6 +13,8 @@ ALTER TABLE shadow_v2.identity ADD CHECK (format_version IN (1,2));
 UPDATE shadow_v2.identity SET format_version=2;
 UPDATE shadow_v2.control SET ready=false;
 
+ALTER TABLE shadow_v2.plans ADD COLUMN source_epoch bigint;
+
 CREATE TABLE shadow_v2.completions (
     sequence bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     plan_id bigint NOT NULL UNIQUE REFERENCES shadow_v2.plans,
@@ -37,6 +39,7 @@ CREATE TABLE shadow_v2.serving (
     generation bigint NOT NULL DEFAULT 0,
     reorg_epoch bigint NOT NULL DEFAULT 0,
     ready boolean NOT NULL DEFAULT false,
+    invalidation_pending boolean NOT NULL DEFAULT false,
     checkpoint_hash bytea,
     checkpoint_score bigint,
     checkpoint_ms bigint,
@@ -71,8 +74,17 @@ CREATE TABLE shadow_v2.worker_watermarks (
 );
 INSERT INTO shadow_v2.worker_watermarks(worker) VALUES('history_prepare');
 
+CREATE FUNCTION shadow_v2.queue_repair(p_txid bytea) RETURNS void LANGUAGE sql AS $$
+    INSERT INTO shadow_v2.repair_queue(txid) VALUES(p_txid)
+    ON CONFLICT(txid) DO UPDATE SET state='pending',plan_id=NULL,evidence=NULL,
+        next_attempt_at=greatest(shadow_v2.repair_queue.next_attempt_at,clock_timestamp()+interval '5 seconds')
+    WHERE shadow_v2.repair_queue.state='complete'
+       OR (shadow_v2.repair_queue.state='admitted' AND EXISTS(
+           SELECT 1 FROM shadow_v2.plans p WHERE p.id=shadow_v2.repair_queue.plan_id AND p.status='completed'));
+$$;
+
 CREATE FUNCTION shadow_v2.begin_canonical(p_epoch bigint,p_base bytea,p_target bytea,
-    p_score bigint,p_steps jsonb) RETURNS bigint LANGUAGE plpgsql AS $$
+    p_score bigint,p_steps jsonb,p_source_epoch bigint DEFAULT NULL) RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE c shadow_v2.control; v_plan bigint; v_bytes bigint;
 BEGIN
     SELECT * INTO STRICT c FROM shadow_v2.control FOR UPDATE;
@@ -86,11 +98,14 @@ BEGIN
         -- API requests hold the shared form through response construction.
         -- Invalidate before any reversal, even if a process dies after begin.
         PERFORM pg_advisory_xact_lock(73421001);
-        UPDATE shadow_v2.serving SET ready=false,reorg_epoch=reorg_epoch+1;
+        UPDATE shadow_v2.serving SET ready=false,invalidation_pending=true,
+            reorg_epoch=reorg_epoch+CASE WHEN p_source_epoch IS NULL THEN 1 ELSE 0 END;
     END IF;
+    IF p_source_epoch IS NULL THEN SELECT reorg_epoch INTO p_source_epoch FROM shadow_v2.serving; END IF;
+    IF p_source_epoch > (SELECT reorg_epoch FROM shadow_v2.serving) THEN RAISE EXCEPTION 'future source observation epoch'; END IF;
     v_bytes:=octet_length(p_steps::text);
-    INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes)
-        VALUES(p_base,p_target,p_score,ARRAY['ingestor'],jsonb_array_length(p_steps),v_bytes) RETURNING id INTO v_plan;
+    INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes,source_epoch)
+        VALUES(p_base,p_target,p_score,ARRAY['ingestor'],jsonb_array_length(p_steps),v_bytes,p_source_epoch) RETURNING id INTO v_plan;
     INSERT INTO shadow_v2.steps(plan_id,ordinal,kind,evidence)
         SELECT v_plan,ord-1,item->>'kind',item->'evidence'
         FROM jsonb_array_elements(p_steps) WITH ORDINALITY AS s(item,ord);
@@ -123,9 +138,11 @@ BEGIN
         decoder_revision,undo_end,reorg_epoch,metadata)
     SELECT p_plan,p.base_hash,p.target_hash,p.target_score,p_revision,
         c.seed_manifest->>'decoder_revision',coalesce((SELECT max(id) FROM shadow_v2.undo WHERE plan_id=p_plan),0),
-        s.reorg_epoch,to_jsonb(control)
+        p.source_epoch,to_jsonb(control)
     FROM shadow_v2.serving s CROSS JOIN shadow_v2.control control
     RETURNING sequence INTO v_sequence;
+    UPDATE shadow_v2.serving SET invalidation_pending=false WHERE reorg_epoch=p.source_epoch;
+    UPDATE shadow_v2.repair_queue SET state='complete',updated_at=clock_timestamp() WHERE plan_id=p_plan AND state='admitted';
     INSERT INTO shadow_v2.journal(plan_id,epoch,revision,cursor,phase)
         VALUES(p_plan,p_epoch,p_revision,p.cursor,'canonical_complete');
     RETURN v_sequence;
@@ -147,5 +164,5 @@ CREATE TRIGGER split_evidence_pin BEFORE DELETE ON shadow_v2.undo
 FOR EACH ROW EXECUTE FUNCTION shadow_v2.pin_split_evidence();
 CREATE TRIGGER split_steps_pin BEFORE DELETE ON shadow_v2.steps
 FOR EACH ROW EXECUTE FUNCTION shadow_v2.pin_split_evidence();
-REVOKE ALL ON FUNCTION shadow_v2.begin_canonical(bigint,bytea,bytea,bigint,jsonb),
+REVOKE ALL ON FUNCTION shadow_v2.begin_canonical(bigint,bytea,bytea,bigint,jsonb,bigint),
     shadow_v2.complete_canonical(bigint,bigint,bigint) FROM PUBLIC;

@@ -102,9 +102,8 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         {
             return unavailable();
         }
-        let query = "SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control";
-        let query = if state.serving_bank { query.to_owned() } else { format!("{query} FOR SHARE") };
-        let row=match sqlx::query(&query)
+        let query: &'static str = if state.serving_bank { "SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control" } else { "SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control FOR SHARE" };
+        let row=match sqlx::query(query)
             .fetch_one(&mut *tx).await {Ok(row)=>row,Err(_)=>return unavailable()};
         let manifest = row.get::<Option<serde_json::Value>, _>("seed_manifest");
         let wait_for_publication = manifest.as_ref().is_some_and(|m| {

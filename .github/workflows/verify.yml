@@ -46,6 +46,8 @@ jobs:
         '
     - run: pip install -r scripts/shadow-v2/requirements.txt
     - run: python3 -m unittest discover -s scripts/tests -p test_dev_parity.py -v
+    - run: python scripts/ci/verify_serving_inventory.py
+    - run: python scripts/shadow-v2/test_worker_split.py
     - run: python scripts/shadow-v2/test_coordination.py
     - run: python scripts/shadow-v2/test_database_safety.py
     - run: python scripts/shadow-v2/test_snapshot.py
@@ -93,7 +95,31 @@ jobs:
     - run: cargo test --locked -p tn12-indexer-crawl shadow_
     - run: cargo test --locked -p tn12-indexer-cli --bin tn10-shadow-indexer
     - run: cargo test --locked -p tn12-indexer-cli --test shadow_replay
+    - run: cargo test --locked -p tn12-indexer-api serving::tests
     - run: cargo test --locked -p tn12-indexer-api shadow_current_read_contracts
+    - run: cargo build --locked -p tn12-indexer-cli --bin tn10-shadow-indexer
+    - name: Retain the tested projector for isolated qualification
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: split-projector-${{ github.run_attempt }}
+        path: target/debug/tn10-shadow-indexer
+        retention-days: 1
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: '3.12'
+    - name: Use matching PostgreSQL clients for the full-schema seed
+      run: |
+        mkdir -p /tmp/split-pg-client
+        for tool in pg_dump pg_restore psql; do
+          docker cp '${{ job.services.postgres.id }}:/usr/lib/postgresql/16/bin/'"$tool" /tmp/split-pg-client/
+        done
+        echo 'SHADOW_PG_BIN=/tmp/split-pg-client' >> "$GITHUB_ENV"
+    - run: pip install -r scripts/shadow-v2/requirements.txt
+    - name: Full-schema serving projection and two-bank publication
+      env:
+        SHADOW_TEST_ADMIN_DSN: postgresql://shadow_test:shadow_test@127.0.0.1:5432/postgres
+        SHADOW_SPLIT_TEST_BINARY: target/debug/tn10-shadow-indexer
+      run: python3 scripts/shadow-v2/test_worker_split.py WorkerSplit.test_full_schema_seed_project_publish_and_second_cycle
     - run: git rev-parse HEAD
     - name: Record tested revision
       if: always()
@@ -162,6 +188,11 @@ jobs:
     - run: python3 scripts/ci/test_image_postgres_tls.py markets-indexer:verify
     - run: docker run --rm markets-indexer:verify --help
     - run: docker run --rm --entrypoint covenant-tools-api markets-indexer:verify --help
+    - name: Build and smoke the matching serving worker
+      run: |
+        docker buildx build --builder default --load --build-arg INDEXER_IMAGE=markets-indexer:verify -f Dockerfile.worker-split -t markets-serving:verify .
+        docker run --rm markets-serving:verify --help
+        docker run --rm --entrypoint tn10-shadow-indexer markets-serving:verify --help
     - name: Record tested revision
       if: always()
       run: git rev-parse HEAD > tested-sha.txt
@@ -245,6 +276,8 @@ jobs:
     branches:
     - develop
     - main
+    - docs/worker-split
+    - feat/worker-split
   workflow_dispatch: null
 concurrency:
   group: markets-${{ github.workflow }}-${{ github.ref }}

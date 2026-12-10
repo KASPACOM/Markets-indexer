@@ -241,7 +241,7 @@ def build_once(source, bank_envs, binary):
                 # This SHARE lock orders publication against reorg invalidation.
                 source.execute('SELECT pg_advisory_xact_lock_shared(%s)', (REORG_LOCK,))
                 current = one(source,'SELECT * FROM shadow_v2.serving FOR UPDATE')
-                require(current['reorg_epoch'] == target['reorg_epoch'], 'reorg invalidated projection target')
+                require(not current['invalidation_pending'] and current['reorg_epoch'] == target['reorg_epoch'], 'reorg invalidated projection target')
                 require(current['bank'] != label, 'cannot rewrite published bank')
                 source.execute('UPDATE shadow_v2.bank_progress SET sequence=%s,revision=%s,checkpoint_hash=%s,reorg_epoch=%s WHERE bank=%s',
                                (target['sequence'],target['revision'],target['target_hash'],target['reorg_epoch'],label))

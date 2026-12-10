@@ -26,9 +26,9 @@ pub async fn run(
             _ = tokio::signal::ctrl_c() => break,
         };
         match outcome {
-            Ok(()) => {
+            Ok(completed) => {
                 backoff = 100;
-                if once {
+                if once && completed {
                     return Ok(());
                 }
             }
@@ -59,7 +59,7 @@ async fn cycle(
     confirmations: u64,
     ceiling: usize,
     source: &mut Option<PreparedWindows>,
-) -> Result<()> {
+) -> Result<bool> {
     let (active, hash, score): (Option<i64>, Vec<u8>, i64) = sqlx::query_as(
         "SELECT active_plan,checkpoint_hash,checkpoint_score FROM shadow_v2.control",
     )
@@ -76,6 +76,7 @@ async fn cycle(
                 },
                 confirmations,
                 ceiling,
+                pool.clone(),
             )
         });
         match tokio::time::timeout(Duration::from_millis(100), worker.next()).await {
@@ -83,15 +84,17 @@ async fn cycle(
             Err(_) => {
                 let caught_up: bool = sqlx::query_scalar("SELECT b.timestamp_ms >= (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 FROM shadow_v2.control c JOIN blocks b ON b.hash=c.checkpoint_hash")
                     .fetch_one(pool).await?;
-                if caught_up {
+                let idle = worker.is_idle();
+                if caught_up && idle {
                     if let Some((epoch, plan)) =
                         super::split_repair::admit(pool, writer, owner).await?
                     {
                         *source = None;
                         apply(pool, writer, network, endpoint, epoch, plan).await?;
+                        return Ok(true);
                     }
                 }
-                return Ok(());
+                return Ok(idle);
             }
         }
     } else {
@@ -127,12 +130,13 @@ async fn cycle(
             window.prepared_at.elapsed() <= Duration::from_secs(30),
             "prepared source window expired"
         );
-        sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$3,$4,$5)")
+        sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$3,$4,$5,$6)")
             .bind(epoch)
             .bind(&hash)
             .bind(hex::decode(&window.plan.target.block_hash)?)
             .bind(i64::try_from(window.plan.target.blue_score)?)
             .bind(&window.plan.steps)
+            .bind(window.source_epoch)
             .fetch_one(&mut *tx)
             .await?
     };
@@ -152,7 +156,7 @@ async fn cycle(
         "canonical window completed"
     );
     // prepared's byte slot is released only after durable application.
-    Ok(())
+    Ok(true)
 }
 
 pub async fn apply(
