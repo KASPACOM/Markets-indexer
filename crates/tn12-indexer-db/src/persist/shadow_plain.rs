@@ -76,25 +76,32 @@ impl PgPersister {
         self.acquire_persist_writer_lock(&mut tx).await?;
         // Bound transferred JSON before decoding. A large or non-apply step
         // terminates the prefix; it is never omitted from the scalar path.
-        let rows = sqlx::query("SELECT ordinal,kind,CASE WHEN octet_length(evidence::text)<=$4 THEN evidence ELSE NULL END AS evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal>=$2 AND ordinal<$3 ORDER BY ordinal")
-            .bind(plan).bind(cursor).bind(end).bind(MAX_BODY_BYTES).fetch_all(&mut *tx).await?;
         let mut bodies = Vec::new();
-        for row in rows {
-            anyhow::ensure!(
-                row.get::<i64, _>("ordinal") == cursor + bodies.len() as i64,
-                "shadow plain prefix gap"
-            );
-            if row.get::<String, _>("kind") != "apply" {
+        // Probe the first body before reading ahead, so a covenant-heavy window
+        // does not repeatedly decode the next 128 bodies for scalar fallback.
+        'prefix: for upper in [cursor + 1, end] {
+            let rows = sqlx::query("SELECT ordinal,kind,CASE WHEN octet_length(evidence::text)<=$4 THEN evidence ELSE NULL END AS evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal>=$2 AND ordinal<$3 ORDER BY ordinal")
+                .bind(plan).bind(cursor + bodies.len() as i64).bind(upper).bind(MAX_BODY_BYTES).fetch_all(&mut *tx).await?;
+            if rows.is_empty() {
                 break;
             }
-            let Some(evidence) = row.get::<Option<Value>, _>("evidence") else {
-                break;
-            };
-            let body: RestTransaction = serde_json::from_value(evidence)?;
-            if !candidate(&body, &self.decoders) {
-                break;
+            for row in rows {
+                anyhow::ensure!(
+                    row.get::<i64, _>("ordinal") == cursor + bodies.len() as i64,
+                    "shadow plain prefix gap"
+                );
+                if row.get::<String, _>("kind") != "apply" {
+                    break 'prefix;
+                }
+                let Some(evidence) = row.get::<Option<Value>, _>("evidence") else {
+                    break 'prefix;
+                };
+                let body: RestTransaction = serde_json::from_value(evidence)?;
+                if !candidate(&body, &self.decoders) {
+                    break 'prefix;
+                }
+                bodies.push(body);
             }
-            bodies.push(body);
         }
         if bodies.is_empty() {
             tx.rollback().await?;
