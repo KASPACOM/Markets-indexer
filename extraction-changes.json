@@ -11,7 +11,7 @@
   "scripts/shadow-v2/test_coordination.py": "16f8001f578605a3aed3ef764d1761199bff854091a18e725f65dc05e5d6f935",
   "scripts/shadow-v2/test_snapshot.py": "2660de19db6936c9a27bfe23e3f4d7ba8dc60c6fca44a3d02733ed5db358ff4e",
   "crates/tn12-indexer-cli/src/shadow_main.rs": "014388a0841a408a0561edaa9e0f53f0422fd75b52d0b80277373a7289a9935f",
-  "crates/tn12-indexer-crawl/src/shadow_source.rs": "1692f33f63391807cd023b0db8341b3d9a769a6e8e2bdc425814583eb6a1e75a",
+  "crates/tn12-indexer-crawl/src/shadow_source.rs": "018b26978ca2451913766ed6e3ce648eca2d586fc825d3bba48269d342604083",
   "crates/tn12-indexer-db/src/shadow.rs": "4ee08029db255a6fba81337b66f9ce162c9ee078d870c97ff0281b37313320f0",
   "crates/tn12-indexer-db/tests/shadow_v2.rs": "7e03b9f22a4c26b2c2d270231a6394dac97d80e34a54a6b79c6709ef4faf76d7",
   "crates/tn12-indexer-api/src/main.rs": "def62c0d080be07157d75acb30b40c6bc255a2742c1d79bafcf940476065cc1e",
