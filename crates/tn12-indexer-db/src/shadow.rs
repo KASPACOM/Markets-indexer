@@ -169,6 +169,14 @@ pub async fn initialize_fresh_dev(
 /// needs a normal live VSPC admission before API reads may use it. Centralize
 /// this for direct repair, crash resume and archive replay.
 pub async fn release_repaired_plan(pool: &PgPool, epoch: i64, plan: i64) -> Result<()> {
+    release_repaired_plan_with_sync_mode(pool, epoch, plan, None).await
+}
+
+/// The owner's advertised mode changes atomically with its released generation.
+/// Administrative replay/repair callers leave the last published mode unchanged.
+pub async fn release_repaired_plan_with_sync_mode(
+    pool: &PgPool, epoch: i64, plan: i64, direct_sync_enabled: Option<bool>,
+) -> Result<()> {
     let mut tx = pool.begin().await?;
     let repaired: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM shadow_v2.steps WHERE plan_id=$1 AND kind='funding_repair')",
@@ -183,7 +191,10 @@ pub async fn release_repaired_plan(pool: &PgPool, epoch: i64, plan: i64) -> Resu
         .await?;
     let installed:bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetch_one(&mut *tx).await?;
     if installed {
-        sqlx::query("UPDATE shadow_v2.control SET ready=false WHERE NOT direct_sync_verified").execute(&mut *tx).await?;
+        // release validated the epoch and retains the coordination lock through
+        // this commit. A failed/stale owner cannot advertise its configuration.
+        sqlx::query("UPDATE shadow_v2.control SET ready=ready AND direct_sync_verified,direct_sync_enabled=COALESCE($1,direct_sync_enabled)")
+            .bind(direct_sync_enabled).execute(&mut *tx).await?;
     }
     if repaired {
         sqlx::query("UPDATE shadow_v2.control SET ready=false,source_checked_at=NULL")
@@ -208,7 +219,7 @@ pub async fn pending_tx_sync(pool: &PgPool) -> Result<bool> {
         sqlx::query_scalar("SELECT ready AND active_plan IS NULL FROM shadow_v2.control FOR SHARE")
             .fetch_one(&mut *tx)
             .await?;
-    sqlx::query("DELETE FROM shadow_v2.tx_sync_requests r WHERE expires_at<=clock_timestamp() OR ($1 AND EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN public.blocks b ON b.hash=e.block_hash WHERE e.txid=r.txid AND e.kind='accepted' AND b.is_chain_block) AND NOT EXISTS(SELECT 1 FROM public.indexer_deferred_decodes d WHERE d.txid=r.txid AND d.status='pending'))")
+    sqlx::query("DELETE FROM shadow_v2.tx_sync_requests r WHERE expires_at<=clock_timestamp() OR ($1 AND EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN public.blocks b ON b.hash=e.block_hash WHERE e.txid=r.txid AND e.kind='accepted' AND b.is_chain_block AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events r WHERE r.kind='removed' AND r.block_hash=e.block_hash AND (r.plan_id,r.cursor)>(e.plan_id,e.cursor))) AND NOT EXISTS(SELECT 1 FROM public.indexer_deferred_decodes d WHERE d.txid=r.txid AND d.status='pending'))")
         .bind(published).execute(&mut *tx).await?;
     let pending = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.tx_sync_requests)")
         .fetch_one(&mut *tx)

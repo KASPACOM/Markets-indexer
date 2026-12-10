@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 from psycopg.rows import dict_row
 from psycopg.conninfo import make_conninfo, conninfo_to_dict
 from urllib.parse import quote, urlencode
-from serving import reverse_projection, verify_constraints, seed, build_once
+from serving import reverse_projection, verify_constraints, seed, build_once, migrate
 
 ROOT = Path(__file__).resolve().parents[2]
 H0, H1 = bytes(32), bytes([1]) * 32
@@ -161,6 +161,18 @@ class WorkerSplit(unittest.TestCase):
                     self.assertEqual(bank.execute('SELECT bank,sequence,building,verified FROM serving_v2.bank').fetchone(),(label,0,False,True))
                     self.assertFalse(bank.execute('SELECT ready FROM shadow_v2.control').fetchone()[0])
                     self.assertEqual(bank.execute('SELECT to_regclass(\'shadow_v2.undo\')').fetchone()[0],None)
+                    self.assertIsNotNone(bank.execute("SELECT to_regclass('shadow_v2.direct_sync_removals')").fetchone()[0])
+                    # Emulate an existing bank, then upgrade without reseeding it.
+                    bank.execute('DROP INDEX shadow_v2.direct_sync_removals')
+                    bank.execute("INSERT INTO shadow_v2.acceptance_events VALUES(1,0,'removed',NULL,%s)",(H1,))
+            migrate(keys[0],keys[1:])
+            migrate(keys[0],keys[1:])
+            for name in names:
+                with psycopg.connect(self.dsn,dbname=name,autocommit=True) as bank:
+                    self.assertIsNotNone(bank.execute("SELECT to_regclass('shadow_v2.direct_sync_removals')").fetchone()[0])
+                    self.assertEqual(bank.execute('SELECT block_hash FROM shadow_v2.acceptance_events').fetchall(),[(H1,)])
+                    self.assertEqual(bank.execute('SELECT sequence,building,verified FROM serving_v2.bank').fetchone(),(0,False,True))
+                    self.assertFalse(bank.execute('SELECT ready FROM shadow_v2.control').fetchone()[0])
         finally:
             for key,value in old.items():
                 if value is None: os.environ.pop(key,None)
@@ -234,6 +246,7 @@ class ServingBank(unittest.TestCase):
         self.c=psycopg.connect(self.dsn,dbname=self.name,autocommit=True,row_factory=dict_row)
         self.addCleanup(self.cleanup)
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/004_serving_bank.sql').read_text())
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/005_serving_pages.sql').read_text())
         self.c.execute("INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash) VALUES('a',%s,'testnet-10','fixture',%s)",(uuid.uuid4(),H0))
         self.c.execute("SET serving_v2.epoch='0'")
         self.c.execute('CREATE TABLE parent(id integer PRIMARY KEY,value text); CREATE TABLE child(id integer PRIMARY KEY,parent_id integer REFERENCES parent(id) ON DELETE CASCADE)')
@@ -249,6 +262,73 @@ class ServingBank(unittest.TestCase):
     def delta(self,seq,table,before,after):
         self.c.execute('SELECT serving_v2.apply_delta(%s,%s,%s,%s)',
             (seq,table,Jsonb(before) if before is not None else None,Jsonb(after) if after is not None else None))
+
+    def test_removed_receipt_lookup_uses_block_index(self):
+        # A receipt for an old TX must not scan unrelated later removals.
+        self.c.execute("INSERT INTO shadow_v2.acceptance_events SELECT n,0,'removed',NULL,decode(md5(n::text),'hex') FROM generate_series(1,10000) n")
+        self.c.execute("INSERT INTO shadow_v2.acceptance_events VALUES(10001,0,'removed',NULL,%s)",(H1,))
+        self.c.execute('ANALYZE shadow_v2.acceptance_events')
+        query="SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events WHERE kind='removed' AND block_hash=%s AND (plan_id,cursor)>(%s,%s))"
+        self.assertTrue(self.c.execute(query,(H1,1,0)).fetchone()['exists'])
+        self.assertFalse(self.c.execute(query,(H1,10001,0)).fetchone()['exists'])
+        plan=self.c.execute('EXPLAIN (FORMAT JSON) '+query,(H1,1,0)).fetchone()['QUERY PLAN']
+        def indexes(node):
+            return [node.get('Index Name')]+[name for child in node.get('Plans',[]) for name in indexes(child)]
+        self.assertIn('direct_sync_removals',indexes(plan[0]['Plan']))
+
+    def page(self, rows):
+        return self.c.execute('SELECT serving_v2.apply_page(%s)', (Jsonb(rows),)).fetchone()
+
+    def test_page_repeated_mutations_retry_and_rollback(self):
+        a={'id':1,'value':'a'};b={'id':1,'value':'b'}
+        rows=[dict(id=1,table_name='parent',before_row=None,after_row=a),
+              dict(id=2,table_name='parent',before_row=a,after_row=b)]
+        self.page(rows)
+        self.page(rows)  # Lost response: a whole-page retry cannot apply twice.
+        self.assertEqual(self.c.execute('SELECT * FROM parent').fetchone(),b)
+        with self.assertRaisesRegex(psycopg.Error,'preimage mismatch'):
+            self.page([dict(id=3,table_name='parent',before_row=b,after_row=a),
+                       dict(id=4,table_name='parent',before_row=b,after_row=None)])
+        self.assertEqual(self.c.execute('SELECT * FROM parent').fetchone(),b)
+        self.assertEqual(self.c.execute('SELECT delta_cursor FROM serving_v2.bank').fetchone()['delta_cursor'],2)
+
+    def test_page_limits_order_and_epoch(self):
+        row=dict(id=1,table_name='parent',before_row=None,after_row={'id':1,'value':'a'})
+        for rows in ([row]*129, [row,row], [{**row,'id':2},row], [{**row,'id':0}],
+                     [{**row,'after_row':{'id':1,'value':'a'*16777216}}]):
+            with self.assertRaises(psycopg.Error): self.page(rows)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM parent').fetchone()['n'],0)
+        self.c.execute('UPDATE serving_v2.bank SET build_epoch=1')
+        with self.assertRaises(psycopg.Error): self.page([row])
+
+    def test_reverse_page_is_bounded_and_resumable(self):
+        self.c.execute('UPDATE serving_v2.bank SET capture_projection=true')
+        self.c.execute("INSERT INTO parent SELECT n,'projected' FROM generate_series(1,130) n")
+        self.c.execute('UPDATE serving_v2.bank SET capture_projection=false')
+        self.assertEqual(self.c.execute('SELECT serving_v2.reverse_page() AS n').fetchone()['n'],128)
+        self.assertEqual(self.c.execute('SELECT count(*) AS n FROM parent').fetchone()['n'],2)
+        reverse_projection(self.c)
+        self.assertEqual(self.c.execute('SELECT projection_bytes FROM serving_v2.bank').fetchone()['projection_bytes'],0)
+
+    def test_page_migration_rerun_preserves_old_writer_and_checkpoint(self):
+        self.delta(1,'parent',None,{'id':1,'value':'a'})
+        before=self.c.execute('SELECT * FROM serving_v2.bank').fetchone()
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/005_serving_pages.sql').read_text())
+        self.assertEqual(self.c.execute('SELECT * FROM serving_v2.bank').fetchone(),before)
+        self.delta(2,'parent',{'id':1,'value':'a'},{'id':1,'value':'b'})
+        self.assertEqual(self.c.execute('SELECT * FROM parent').fetchone(),{'id':1,'value':'b'})
+
+    def test_reverse_page_failure_rolls_back_rows_and_journal(self):
+        self.c.execute('UPDATE serving_v2.bank SET capture_projection=true')
+        self.c.execute("INSERT INTO parent VALUES(1,'a'),(2,'b')")
+        self.c.execute('UPDATE serving_v2.bank SET capture_projection=false')
+        self.c.execute("UPDATE parent SET value='wrong' WHERE id=1")
+        before=self.c.execute('SELECT projection_bytes FROM serving_v2.bank').fetchone()
+        with self.assertRaisesRegex(psycopg.Error,'preimage mismatch'):
+            self.c.execute('SELECT serving_v2.reverse_page()')
+        self.assertEqual(self.c.execute('SELECT count(*) AS n FROM parent').fetchone()['n'],2)
+        self.assertEqual(self.c.execute('SELECT count(*) AS n FROM serving_v2.projection_undo').fetchone()['n'],2)
+        self.assertEqual(self.c.execute('SELECT projection_bytes FROM serving_v2.bank').fetchone(),before)
 
     def test_insert_update_delete_idempotent_and_atomic_cursor(self):
         a={'id':1,'value':'a'};b={'id':1,'value':'b'}

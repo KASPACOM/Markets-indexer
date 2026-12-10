@@ -122,6 +122,9 @@ def export_seed(args):
     with connect(args.source_env) as c:
         c.execute('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
         c.execute("SET LOCAL timezone='UTC'");c.execute("SET LOCAL bytea_output='hex'")
+        if c.execute("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetchone()[0]:
+            if c.execute('SELECT EXISTS(SELECT 1 FROM shadow_v2.direct_sync)').fetchone()[0]:
+                raise ValueError('current-state seed cannot omit ahead acceptance obligations; use a full backup')
         manifest['migrations']=migrations(c)
         if set(entries)!=public_tables(c):raise ValueError('inventory must account for every public table')
         identities=c.execute(inventory['source_identity_query']).fetchall()
@@ -341,6 +344,11 @@ BEGIN
         OR EXISTS ((SELECT * FROM pg_temp.shadow_restore_expected_utxos)
                    EXCEPT ALL (SELECT * FROM public.covenant_utxos WHERE status='active'))
     THEN RAISE EXCEPTION 'restored UTXO set mismatch'; END IF;
+    IF to_regclass('shadow_v2.direct_sync') IS NOT NULL THEN
+        IF EXISTS(SELECT 1 FROM shadow_v2.direct_sync) THEN
+            UPDATE shadow_v2.control SET ready=false,source_checked_at=NULL,direct_sync_verified=false;
+        END IF;
+    END IF;
 END;
 """).format(**{key:sql.Literal(value) for key,value in {
         'network':m['network'],'instance':m['instance_id'],'generation':m['generation'],

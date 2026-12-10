@@ -133,7 +133,7 @@ impl SplitSync {
             return Ok(None);
         }
         let pool = &self.banks[index];
-        let accepted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN blocks b ON b.hash=e.block_hash WHERE e.txid=$1 AND e.kind='accepted' AND b.is_chain_block)").bind(id).fetch_one(pool).await?;
+        let accepted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN blocks b ON b.hash=e.block_hash WHERE e.txid=$1 AND e.kind='accepted' AND b.is_chain_block AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events r WHERE r.kind='removed' AND r.block_hash=e.block_hash AND (r.plan_id,r.cursor)>(e.plan_id,e.cursor)))").bind(id).fetch_one(pool).await?;
         let actions = if accepted {
             tn12_indexer_db::repo::actions_by_txid_if_decoded(pool, txid).await?
         } else {

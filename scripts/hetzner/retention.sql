@@ -45,6 +45,7 @@ CREATE OR REPLACE FUNCTION shadow_v2.unrelated_transport(body jsonb) RETURNS boo
 LANGUAGE plpgsql IMMUTABLE AS $$
 DECLARE item jsonb; pk text := '^(0000)?(20[0-9a-f]{64}ac|21[0-9a-f]{66}ab)$';
 BEGIN
+    IF body->'_direct_sync' = 'true'::jsonb THEN RETURN false; END IF;
     IF body->'version' IS DISTINCT FROM '0'::jsonb
        OR jsonb_typeof(body->'outputs') IS DISTINCT FROM 'array'
        OR jsonb_typeof(body->'inputs') IS DISTINCT FROM 'array' THEN RETURN false; END IF;
