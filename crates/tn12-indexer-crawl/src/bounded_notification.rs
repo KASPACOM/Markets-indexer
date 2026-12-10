@@ -10,13 +10,23 @@ use workflow_serializer::prelude::Serializable;
 
 const DECODE_BUDGET: usize = 32 * 1024 * 1024;
 const MAX_FRAME: usize = crate::durable_inbox::NOTIFICATION_FRAME_BYTES;
+// Only the pull-based chain reply needs a larger allowance before truncation.
+pub(crate) const SHADOW_CHAIN_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const SHADOW_CHAIN_DECODE_BUDGET: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_CURRENT_UTXOS: usize = 4096;
 
 /// Preflight request responses before workflow-serializer can allocate vectors.
 /// Only read operations used by the shadow follower and current import are admitted.
 pub(crate) fn validate_shadow_response(op: RpcApiOps, bytes: &[u8]) -> Result<()> {
-    ensure!(bytes.len() <= MAX_FRAME, "RPC response exceeds frame limit");
-    let mut budget = DECODE_BUDGET;
+    let (frame_limit, mut budget) = if op == RpcApiOps::GetVirtualChainFromBlock {
+        (SHADOW_CHAIN_FRAME_BYTES, SHADOW_CHAIN_DECODE_BUDGET)
+    } else {
+        (MAX_FRAME, DECODE_BUDGET)
+    };
+    ensure!(
+        bytes.len() <= frame_limit,
+        "RPC response exceeds frame limit"
+    );
     let mut w = Wire {
         bytes,
         budget: &mut budget,

@@ -23,7 +23,9 @@ use tokio_tungstenite::{
 use workflow_rpc::messages::borsh::{BorshReqHeader, BorshServerMessage, ServerMessageKind};
 use workflow_serializer::prelude::Serializable;
 
-const FRAME_BYTES: usize = 8 * 1024 * 1024;
+// Accepted-ID replies can exceed 8 MiB before local prefix truncation.
+// Keep a hard transport limit as well as the cumulative fetch budget.
+const FRAME_BYTES: usize = crate::bounded_notification::SHADOW_CHAIN_FRAME_BYTES;
 const FETCH_BYTES: usize = 64 * 1024 * 1024;
 const FETCH_BLOCKS: usize = 256;
 const CURRENT_ADDRESSES: usize = 256;
