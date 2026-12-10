@@ -20,6 +20,7 @@ pub async fn run(
         PgPersister::for_wrpc(pool.clone(), network.to_owned())?.with_bounded_writer_lock_wait();
     let mut source: Option<PreparedWindows> = None;
     let mut backoff = 100;
+    let mut sync_poll = std::time::Instant::now();
     loop {
         let outcome = tokio::select! {
             result = cycle(pool, &writer, &owner, network, endpoint, confirmations, ceiling, &mut source) => result,
@@ -28,6 +29,12 @@ pub async fn run(
         match outcome {
             Ok(completed) => {
                 backoff = 100;
+                if sync_poll.elapsed() >= Duration::from_secs(5) {
+                    sync_poll = std::time::Instant::now();
+                    if let Err(error) = shadow::pending_tx_sync(pool).await {
+                        tracing::warn!(error=%error,"sync hint cleanup failed; canonical ingestion continues");
+                    }
+                }
                 if once && completed {
                     return Ok(());
                 }

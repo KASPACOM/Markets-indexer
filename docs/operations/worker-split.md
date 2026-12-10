@@ -22,7 +22,11 @@ Before replaying new canonical changes, the builder reverses those enrichments.
 Use separate API roles with SELECT on public, shadow_v2 and serving_v2 tables and
 USAGE on those schemas. Do not grant table writes, ownership or EXECUTE on replay
 functions to an API role. Startup checks effective table privileges. The selector
-connection also needs read access to canonical metadata and advisory-lock use.
+connection needs read access to canonical metadata and advisory-lock use. For
+authenticated transaction-sync hints, grant that canonical role SELECT, INSERT
+and DELETE on `shadow_v2.tx_sync_requests` and EXECUTE on
+`shadow_v2.request_tx_sync(bytea)`. This is queue metadata only. Bank roles remain
+read-only; neither API role may mutate protocol state.
 
 The bank builder is a trusted writer. Its bank role needs SET on PostgreSQL's
 `session_replication_role`; captured cascades are replayed once, then every FK is
@@ -62,8 +66,11 @@ after another builder takes over.
 Canonical ingestion resumes an unfinished plan before starting source preparation.
 An idle-source boundary can admit one prepared repair after checking its exact
 base hash/revision and retained proofs. Repairs yield when ingestion is over five
-seconds behind. Existing transaction sync semantics stay unchanged in this stack;
-the separate live-sync PR stack must be integrated and requalified before release.
+seconds behind. Transaction-sync hints enter the bounded canonical queue through
+the existing authentication and rate limits. Receipts read a pinned verified bank.
+While the selector is unavailable or stale, sync returns pending without claiming
+a decoded receipt or waiting for publication under a read lock. The split writer
+already polls prepared intake continuously and expires abandoned hints.
 
 Evidence retirement currently fails closed in format 2. A bank acknowledgement
 alone does not authorize deletion: recovery closure and replay-floor qualification

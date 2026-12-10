@@ -183,6 +183,8 @@ async fn main() -> Result<()> {
         Command::PrepareRepairs { once } => split_repair::prepare(&pool,&cli.network,once).await?,
         Command::MigrateSplit => {
             let mut tx = pool.begin().await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/003_tx_sync.sql"))
+                .execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/003_worker_split.sql"))
                 .execute(&mut *tx).await?;
             tx.commit().await?;

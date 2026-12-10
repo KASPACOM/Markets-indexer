@@ -560,18 +560,20 @@ async fn main() -> Result<()> {
         serving::require_read_only(state.persister.as_ref().unwrap().pool(), "a").await?;
         let mut other = state.clone();
         other.persister = Some(Arc::new(PgPersister::with_network_id(pool.clone(),state.network_id.clone())));
+        let other_pool = pool.clone();
         let guard = shadow::ShadowApi::new(pool)?.with_incomplete_reads(&cli.api_payment_network_id, cli.shadow_allow_incomplete_reads)?.as_serving_bank();
-        Some(build_router(other).layer(middleware::from_fn_with_state(guard,shadow::fence)))
+        Some((build_router(other).layer(middleware::from_fn_with_state(guard,shadow::fence)),other_pool))
     } else { None };
+    let bank_a_pool = state.persister.as_ref().map(|p| p.pool().clone());
     let app = build_router(state);
 
     let app = if let Some(shadow) = shadow_api {
         app.layer(middleware::from_fn_with_state(shadow, shadow::fence))
     } else { app };
-    let app = if let Some(bank_b) = bank_b {
+    let app = if let Some((bank_b,bank_b_pool)) = bank_b {
         let canonical = db_connect(cli.serving_canonical_database_url.as_deref().unwrap()).await?;
         tn12_indexer_db::shadow::verify_format(&canonical,&cli.api_payment_network_id,cli.shadow_instance_id.as_deref().unwrap(),2).await?;
-        Router::new().fallback(serving::dispatch).with_state(serving::Serving::new(canonical,[app,bank_b]))
+        Router::new().fallback(serving::dispatch).with_state(serving::Serving::new(canonical,[app,bank_b]).with_sync_banks([bank_a_pool.unwrap(),bank_b_pool]))
             .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any).expose_headers(Any))
     } else { app };
     let listener = tokio::net::TcpListener::bind(&cli.bind)
@@ -2512,6 +2514,7 @@ async fn tx_sync(
     Path(txid): Path<String>,
     Query(q): Query<TxSyncQuery>,
     headers: HeaderMap,
+    split: Option<axum::Extension<serving::SplitSync>>,
 ) -> Response {
     let txid = txid.trim().to_ascii_lowercase();
     if !is_hex_32(&txid) {
@@ -2532,6 +2535,9 @@ async fn tx_sync(
             "Transaction Sync Rate Limited",
             Some("too many transaction sync requests; retry after the current minute window"),
         );
+    }
+    if let Some(axum::Extension(split)) = split {
+        return split.receipt(&txid, q.force).await;
     }
     let Some(persister) = state.persister.as_ref() else {
         return direct_payment_problem(

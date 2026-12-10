@@ -115,9 +115,15 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         {
             return unavailable();
         }
-        let query: &'static str = if state.serving_bank { "SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control" } else { "SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control FOR SHARE" };
-        let row=match sqlx::query(query)
-            .fetch_one(&mut *tx).await {Ok(row)=>row,Err(_)=>return unavailable()};
+        let query: &'static str = if state.serving_bank {
+            "SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control"
+        } else {
+            "SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control FOR SHARE"
+        };
+        let row = match sqlx::query(query).fetch_one(&mut *tx).await {
+            Ok(row) => row,
+            Err(_) => return unavailable(),
+        };
         let manifest = row.get::<Option<serde_json::Value>, _>("seed_manifest");
         let wait_for_publication = manifest.as_ref().is_some_and(|m| {
             m["format"] == "tn10-fresh-dev/1"
@@ -426,17 +432,17 @@ fn unavailable() -> Response {
 
 /// Authenticated caller requests canonical progress; only the writer mutates
 /// protocol state. Never hold a read fence while waiting for publication.
-pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
+pub async fn admit_sync(pool: &PgPool, txid: &str, force: bool) -> Result<Vec<u8>, Response> {
     if force {
-        return (
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"forced_redecode_requires_operator"})),
         )
-            .into_response();
+            .into_response());
     }
     let id = match hex::decode(txid) {
         Ok(id) if id.len() == 32 => id,
-        _ => return StatusCode::BAD_REQUEST.into_response(),
+        _ => return Err(StatusCode::BAD_REQUEST.into_response()),
     };
     // Preserve the existing fresh-DEV scope. A sync hint cannot widen a seed's
     // history coverage or enable V1's independent REST writer.
@@ -445,13 +451,13 @@ pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
     match allowed {
         Ok(true) => {}
         Ok(false) => {
-            return (
+            return Err((
                 StatusCode::METHOD_NOT_ALLOWED,
                 Json(json!({"error":"shadow_read_only"})),
             )
-                .into_response()
+                .into_response())
         }
-        Err(_) => return unavailable(),
+        Err(_) => return Err(unavailable()),
     }
     let admitted = async {
         let mut tx = pool.begin().await?;
@@ -470,14 +476,22 @@ pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
     .await;
     if let Err(error) = admitted {
         if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("54000") {
-            return (
+            return Err((
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(json!({"error":"shadow_sync_queue_full"})),
             )
-                .into_response();
+                .into_response());
         }
-        return unavailable();
+        return Err(unavailable());
     }
+    Ok(id)
+}
+
+pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
+    let id = match admit_sync(pool, txid, force).await {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut observed = None;
     loop {

@@ -16,6 +16,7 @@ pub struct Serving {
     pub canonical: PgPool,
     pub banks: [Router; 2],
     admission: Arc<Semaphore>,
+    sync: Option<SplitSync>,
 }
 
 impl Serving {
@@ -24,7 +25,130 @@ impl Serving {
             canonical,
             banks,
             admission: Arc::new(Semaphore::new(4)),
+            sync: None,
         }
+    }
+    pub fn with_sync_banks(mut self, banks: [PgPool; 2]) -> Self {
+        self.sync = Some(SplitSync {
+            canonical: self.canonical.clone(),
+            banks,
+        });
+        self
+    }
+}
+
+#[derive(Clone)]
+pub struct SplitSync {
+    canonical: PgPool,
+    banks: [PgPool; 2],
+}
+
+impl SplitSync {
+    /// Authorization stays in the normal tx-sync handler. Queue metadata lives
+    /// on canonical; receipts use one pinned, verified bank without waiting on
+    /// publication while holding a read lock. Pending callers poll normally.
+    pub async fn receipt(&self, txid: &str, force: bool) -> Response {
+        let id = match super::shadow::admit_sync(&self.canonical, txid, force).await {
+            Ok(id) => id,
+            Err(response) => return response,
+        };
+        let observed =
+            match tokio::time::timeout(Duration::from_secs(2), self.observe(txid, &id)).await {
+                Ok(Ok(value)) => value,
+                Err(_) => None,
+                Ok(Err(_)) => return unavailable("serving_sync_observation_unavailable"),
+            };
+        let mut body = observed.unwrap_or_else(
+            || json!({"indexed":false,"ingested":false,"actions":[],"actionCount":0}),
+        );
+        let decoded = body["indexed"] == true;
+        if decoded {
+            // Best-effort acknowledgement; an expired hint never certifies data.
+            let _ = tokio::time::timeout(
+                Duration::from_millis(350),
+                sqlx::query("DELETE FROM shadow_v2.tx_sync_requests WHERE txid=$1")
+                    .bind(&id)
+                    .execute(&self.canonical),
+            )
+            .await;
+        }
+        body["txidHex"] = json!(txid);
+        body["pending"] = json!(!decoded);
+        body["queued"] = json!(!decoded);
+        body["syncMode"] = json!("canonical-feed-priority");
+        body["retryAfterMs"] = json!(1000);
+        body["decodingStatus"] = json!(if decoded { "decoded" } else { "pending" });
+        let generation = body["generation"].as_i64();
+        let mut response = (
+            if decoded {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            },
+            [("cache-control", "no-store")],
+            Json(body),
+        )
+            .into_response();
+        if let Some(generation) = generation {
+            response.headers_mut().insert(
+                "x-shadow-generation",
+                HeaderValue::from_str(&generation.to_string()).unwrap(),
+            );
+        }
+        response
+    }
+    async fn observe(&self, txid: &str, id: &[u8]) -> anyhow::Result<Option<serde_json::Value>> {
+        let mut tx = self.canonical.begin().await?;
+        // Sync is advisory: never wait behind recovery or bank reuse.
+        let pin: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared(73421001)")
+            .fetch_one(&mut *tx)
+            .await?;
+        if !pin {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let selected:Option<(String,i64,i64)>=sqlx::query_as("SELECT bank,generation,checkpoint_ms FROM shadow_v2.serving WHERE ready AND NOT invalidation_pending AND checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
+            .fetch_optional(&mut *tx).await?;
+        let Some((bank, generation, checkpoint)) = selected else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let index = match bank.as_str() {
+            "a" => 0,
+            "b" => 1,
+            _ => anyhow::bail!("invalid serving bank"),
+        };
+        let pin: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
+            .bind(73421003_i64 + index as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+        let same: bool =
+            sqlx::query_scalar("SELECT ready AND bank=$1 AND generation=$2 FROM shadow_v2.serving")
+                .bind(&bank)
+                .bind(generation)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !pin || !same {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let pool = &self.banks[index];
+        let accepted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN blocks b ON b.hash=e.block_hash WHERE e.txid=$1 AND e.kind='accepted' AND b.is_chain_block)").bind(id).fetch_one(pool).await?;
+        let actions = if accepted {
+            tn12_indexer_db::repo::actions_by_txid_if_decoded(pool, txid).await?
+        } else {
+            None
+        };
+        let decoded = accepted && actions.is_some();
+        let actions = actions.unwrap_or_default();
+        let fresh: bool = sqlx::query_scalar(
+            "SELECT $1::bigint >= (extract(epoch FROM clock_timestamp())*1000)::bigint-5000",
+        )
+        .bind(checkpoint)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(fresh.then(||json!({"indexed":decoded,"ingested":accepted,"actions":actions,"actionCount":actions.len(),"generation":generation})))
     }
 }
 
@@ -51,7 +175,17 @@ pub async fn dispatch(State(state): State<Serving>, request: Request) -> Respons
     }
 }
 
-async fn pinned(state: Serving, request: Request) -> anyhow::Result<Response> {
+async fn pinned(state: Serving, mut request: Request) -> anyhow::Result<Response> {
+    let parts: Vec<_> = request.uri().path().trim_matches('/').split('/').collect();
+    if request.method() == axum::http::Method::POST && matches!(parts.as_slice(), ["tx", _, "sync"])
+    {
+        let sync = state
+            .sync
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("sync metadata is not configured"))?;
+        request.extensions_mut().insert(sync);
+        return Ok(state.banks[0].clone().oneshot(request).await?);
+    }
     if request.uri().path() == "/livez" {
         return Ok(Json(json!({"live":true})).into_response());
     }
