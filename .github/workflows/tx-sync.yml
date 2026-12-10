@@ -1,7 +1,7 @@
 name: Transaction sync regression
 on:
   pull_request:
-    branches: [develop, 'docs/tx-sync-audit-gaps', 'feat/shadow-live-tx-sync']
+    branches: [develop, 'docs/tx-sync-audit-gaps', 'feat/shadow-live-tx-sync', 'docs/legacy-direct-sync', 'feat/legacy-direct-sync']
     paths:
       - 'crates/**'
       - 'scripts/shadow-v2/*tx_sync*'
@@ -44,6 +44,8 @@ jobs:
       - run: cargo test --locked -p tn12-indexer-api --bin tn12-indexer-api fresh_dev_sync -- --nocapture
       - run: cargo test --locked -p tn12-indexer-api --bin tn12-indexer-api shadow_contract_tests
       - run: cargo test --locked -p tn12-indexer-cli --bin tn10-shadow-indexer
+      - run: cargo test --locked -p tn12-indexer-db --test shadow_direct_sync
+      - run: cargo test --locked -p tn12-indexer-crawl --lib shadow_source
       - name: Record tested revisions
         if: always()
         run: |
