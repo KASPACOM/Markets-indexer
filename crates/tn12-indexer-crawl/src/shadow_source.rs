@@ -904,6 +904,7 @@ mod tests {
     include!("shadow_source_window_tests.rs");
     include!("shadow_source_frame_tests.rs");
     include!("shadow_source_page_tests.rs");
+    include!("shadow_source_parallel_tests.rs");
 
     fn hash(n: u8) -> RpcHash {
         hex::encode([n; 32]).parse().unwrap()

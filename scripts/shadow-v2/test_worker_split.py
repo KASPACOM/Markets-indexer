@@ -251,6 +251,60 @@ class ServingBank(unittest.TestCase):
         self.c.execute('SELECT serving_v2.apply_delta(%s,%s,%s,%s)',
             (seq,table,Jsonb(before) if before is not None else None,Jsonb(after) if after is not None else None))
 
+    def page(self, rows):
+        return self.c.execute('SELECT serving_v2.apply_page(%s)', (Jsonb(rows),)).fetchone()
+
+    def test_page_repeated_mutations_retry_and_rollback(self):
+        a={'id':1,'value':'a'};b={'id':1,'value':'b'}
+        rows=[dict(id=1,table_name='parent',before_row=None,after_row=a),
+              dict(id=2,table_name='parent',before_row=a,after_row=b)]
+        self.page(rows)
+        self.page(rows)  # Lost response: a whole-page retry cannot apply twice.
+        self.assertEqual(self.c.execute('SELECT * FROM parent').fetchone(),b)
+        with self.assertRaisesRegex(psycopg.Error,'preimage mismatch'):
+            self.page([dict(id=3,table_name='parent',before_row=b,after_row=a),
+                       dict(id=4,table_name='parent',before_row=b,after_row=None)])
+        self.assertEqual(self.c.execute('SELECT * FROM parent').fetchone(),b)
+        self.assertEqual(self.c.execute('SELECT delta_cursor FROM serving_v2.bank').fetchone()['delta_cursor'],2)
+
+    def test_page_limits_order_and_epoch(self):
+        row=dict(id=1,table_name='parent',before_row=None,after_row={'id':1,'value':'a'})
+        for rows in ([row]*129, [row,row], [{**row,'id':2},row], [{**row,'id':0}],
+                     [{**row,'after_row':{'id':1,'value':'a'*16777216}}]):
+            with self.assertRaises(psycopg.Error): self.page(rows)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM parent').fetchone()['n'],0)
+        self.c.execute('UPDATE serving_v2.bank SET build_epoch=1')
+        with self.assertRaises(psycopg.Error): self.page([row])
+
+    def test_reverse_page_is_bounded_and_resumable(self):
+        self.c.execute('UPDATE serving_v2.bank SET capture_projection=true')
+        self.c.execute("INSERT INTO parent SELECT n,'projected' FROM generate_series(1,130) n")
+        self.c.execute('UPDATE serving_v2.bank SET capture_projection=false')
+        self.assertEqual(self.c.execute('SELECT serving_v2.reverse_page() AS n').fetchone()['n'],128)
+        self.assertEqual(self.c.execute('SELECT count(*) AS n FROM parent').fetchone()['n'],2)
+        reverse_projection(self.c)
+        self.assertEqual(self.c.execute('SELECT projection_bytes FROM serving_v2.bank').fetchone()['projection_bytes'],0)
+
+    def test_page_migration_rerun_preserves_old_writer_and_checkpoint(self):
+        self.delta(1,'parent',None,{'id':1,'value':'a'})
+        before=self.c.execute('SELECT * FROM serving_v2.bank').fetchone()
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/005_serving_pages.sql').read_text())
+        self.assertEqual(self.c.execute('SELECT * FROM serving_v2.bank').fetchone(),before)
+        self.delta(2,'parent',{'id':1,'value':'a'},{'id':1,'value':'b'})
+        self.assertEqual(self.c.execute('SELECT * FROM parent').fetchone(),{'id':1,'value':'b'})
+
+    def test_reverse_page_failure_rolls_back_rows_and_journal(self):
+        self.c.execute('UPDATE serving_v2.bank SET capture_projection=true')
+        self.c.execute("INSERT INTO parent VALUES(1,'a'),(2,'b')")
+        self.c.execute('UPDATE serving_v2.bank SET capture_projection=false')
+        self.c.execute("UPDATE parent SET value='wrong' WHERE id=1")
+        before=self.c.execute('SELECT projection_bytes FROM serving_v2.bank').fetchone()
+        with self.assertRaisesRegex(psycopg.Error,'preimage mismatch'):
+            self.c.execute('SELECT serving_v2.reverse_page()')
+        self.assertEqual(self.c.execute('SELECT count(*) AS n FROM parent').fetchone()['n'],2)
+        self.assertEqual(self.c.execute('SELECT count(*) AS n FROM serving_v2.projection_undo').fetchone()['n'],2)
+        self.assertEqual(self.c.execute('SELECT projection_bytes FROM serving_v2.bank').fetchone(),before)
+
     def test_insert_update_delete_idempotent_and_atomic_cursor(self):
         a={'id':1,'value':'a'};b={'id':1,'value':'b'}
         self.delta(1,'parent',None,a)
