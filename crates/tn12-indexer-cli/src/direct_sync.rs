@@ -17,6 +17,13 @@ impl Drop for PreparedDirect {
     }
 }
 impl PreparedDirect {
+    fn take(&mut self) -> Option<(tn12_indexer_core::RestTransaction, Value)> {
+        let (body, anchor, prepared_at) = self.ready.try_recv().ok()?;
+        // Immutable evidence can wait behind a long historical plan. Publication
+        // rechecks node membership while fenced, so age alone must not starve it.
+        tracing::debug!(wait_ms = prepared_at.elapsed().as_millis(), "direct evidence admitted for fresh verification");
+        Some((body, anchor))
+    }
     pub fn spawn(
         pool: PgPool,
         rest: RestClient,
@@ -119,12 +126,9 @@ pub async fn tick(
     let Some(prepared) = prepared else {
         return Ok(false);
     };
-    let Ok((body, anchor, prepared_at)) = prepared.ready.try_recv() else {
+    let Some((body, anchor)) = prepared.take() else {
         return Ok(false);
     };
-    if prepared_at.elapsed() > Duration::from_secs(5) {
-        return Ok(false);
-    }
     let txid = &body.transaction_id;
     let wanted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.tx_sync_requests WHERE txid=$1 AND expires_at>clock_timestamp())").bind(hex::decode(txid)?).fetch_one(pool).await?;
     if !wanted {
@@ -159,6 +163,12 @@ pub async fn verify_for_publication(
             .fetch_one(&mut **tx)
             .await?;
     if !installed {
+        return Ok(());
+    }
+    let ahead: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.direct_sync)")
+        .fetch_one(&mut **tx).await?;
+    if endpoint.is_none() && !ahead {
+        // Ordinary offline replay keeps its existing archive verification contract.
         return Ok(());
     }
     let blocks:Vec<(Vec<u8>,i64)>=sqlx::query_as("SELECT block_hash,score FROM shadow_v2.direct_sync UNION SELECT target_hash,target_score FROM shadow_v2.plans WHERE id=$1")
@@ -275,6 +285,21 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tn12_indexer_crawl::shadow_source::ShadowPlan;
+
+    #[tokio::test]
+    async fn prepared_direct_survives_a_long_historical_plan() {
+        let (sender, ready) = tokio::sync::mpsc::channel(1);
+        let mut preparing = PreparedDirect { ready, task: tokio::spawn(std::future::pending()) };
+        let body: tn12_indexer_core::RestTransaction = serde_json::from_value(json!({
+            "transaction_id":"11".repeat(32), "inputs":[], "outputs":[], "is_accepted":true
+        })).unwrap();
+        sender.send((body, json!({"hash":"22".repeat(32)}),
+            std::time::Instant::now() - Duration::from_secs(60))).await.unwrap();
+        let (body, anchor) = preparing.take().expect("long catch-up must not discard direct evidence");
+        assert_eq!(body.transaction_id, "11".repeat(32));
+        assert_eq!(anchor["hash"], "22".repeat(32));
+        assert!(preparing.take().is_none());
+    }
 
     async fn ledger(pool: &PgPool) -> i64 {
         sqlx::raw_sql(shadow::MIGRATION)

@@ -50,6 +50,7 @@ jobs:
     - run: python scripts/shadow-v2/test_worker_split.py
     - run: python scripts/shadow-v2/test_coordination.py
     - run: python scripts/shadow-v2/test_database_safety.py
+    - run: python scripts/shadow-v2/test_direct_sync.py
     - run: python scripts/shadow-v2/test_snapshot.py
     - run: python scripts/shadow-v2/test_archive.py
     - run: python scripts/hetzner/test_retention.py
@@ -91,6 +92,7 @@ jobs:
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
     - run: cargo test --locked -p tn12-indexer-db --test shadow_plain -- --nocapture
     - run: cargo test --locked -p tn12-indexer-db --test shadow_v2
+    - run: cargo test --locked -p tn12-indexer-db --test shadow_direct_sync
     - run: cargo test --locked -p tn12-indexer-crawl bounded_notification
     - run: cargo test --locked -p tn12-indexer-crawl shadow_
     - run: cargo test --locked -p tn12-indexer-cli --bin tn10-shadow-indexer

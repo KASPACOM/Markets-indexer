@@ -856,7 +856,8 @@ async fn apply_plan(
         tx.commit().await?;
     }
     shadow::release_repaired_plan(pool, epoch, plan).await?;
-    tracing::info!(epoch, plan, steps = count, "shadow generation published");
+    let ready: bool = sqlx::query_scalar("SELECT ready FROM shadow_v2.control").fetch_one(pool).await?;
+    tracing::info!(epoch, plan, steps = count, ready, "shadow generation committed");
     Ok(())
 }
 

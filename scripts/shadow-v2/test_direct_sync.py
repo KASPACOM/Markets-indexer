@@ -51,6 +51,13 @@ class DirectSync(unittest.TestCase):
         self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.direct_sync').fetchone()[0],128)
     def test_truncate_cannot_erase_reorg_obligations(self):
         with self.assertRaises(psycopg.Error):self.c.execute('TRUNCATE shadow_v2.direct_sync')
+    def test_identity_cannot_change_after_insert(self):
+        with self.c.transaction():self.fence();self.insert()
+        with self.assertRaisesRegex(psycopg.Error,'immutable'):
+            with self.c.transaction():
+                self.fence()
+                self.c.execute("UPDATE shadow_v2.direct_sync SET score=101")
+        self.assertEqual(self.c.execute('SELECT score FROM shadow_v2.direct_sync').fetchone()[0],100)
     def test_upgrade_is_repeatable(self):
         self.c.execute((M/'004_direct_sync.sql').read_text())
         with self.c.transaction():self.fence();self.insert()

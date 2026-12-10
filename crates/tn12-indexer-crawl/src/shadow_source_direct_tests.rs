@@ -94,6 +94,7 @@ mod direct_tests {
             let mut buf = [0; 8192];
             stream.read(&mut buf).await.unwrap();
             let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",locator.len(),locator);
+            let response = crate::source_observation::fresh_test_response(response);
             stream.write_all(response.as_bytes()).await.unwrap();
         });
         (url, rest, txid, node, http_task)

@@ -1039,7 +1039,7 @@ async fn fresh_dev_sync_distinguishes_decoded_deferred_and_removed(pool: PgPool)
         .execute(&pool)
         .await
         .unwrap();
-    let plan: i64 = sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],3,0) RETURNING id")
+    let plan: i64 = sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],4,0) RETURNING id")
         .bind(vec![1u8;32]).fetch_one(&pool).await.unwrap();
     for id in 1u8..=4 {
         sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,10,10,'{}',1000,$2,1000)")

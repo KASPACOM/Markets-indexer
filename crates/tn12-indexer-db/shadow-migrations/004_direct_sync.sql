@@ -19,6 +19,13 @@ BEGIN
     SELECT * INTO STRICT c FROM shadow_v2.control FOR UPDATE;
     p := shadow_v2.fence(current_setting('shadow_v2.epoch')::bigint,
                          current_setting('shadow_v2.plan')::bigint);
+    IF TG_OP='INSERT' AND NEW.plan_id<>p.id THEN
+        RAISE EXCEPTION 'direct sync plan identity mismatch';
+    END IF;
+    IF TG_OP='UPDATE' AND ROW(NEW.txid,NEW.block_hash,NEW.score,NEW.identity,NEW.decoder,NEW.plan_id,NEW.ordinal)
+        IS DISTINCT FROM ROW(OLD.txid,OLD.block_hash,OLD.score,OLD.identity,OLD.decoder,OLD.plan_id,OLD.ordinal) THEN
+        RAISE EXCEPTION 'direct sync evidence is immutable';
+    END IF;
     IF TG_OP='INSERT' AND (SELECT count(*) FROM shadow_v2.direct_sync)>=128 THEN
         RAISE EXCEPTION 'direct sync outstanding transaction budget exceeded';
     END IF;
