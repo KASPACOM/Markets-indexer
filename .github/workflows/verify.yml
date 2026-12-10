@@ -87,6 +87,7 @@ jobs:
       with:
         toolchain: 1.95.0
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+    - run: cargo test --locked -p tn12-indexer-db --test shadow_plain -- --nocapture
     - run: cargo test --locked -p tn12-indexer-db --test shadow_v2
     - run: cargo test --locked -p tn12-indexer-crawl bounded_notification
     - run: cargo test --locked -p tn12-indexer-crawl shadow_
@@ -103,6 +104,42 @@ jobs:
         name: rust-${{ matrix.postgres || matrix.suite || 'single' }}-${{ github.run_attempt }}
         path: tested-sha.txt
     timeout-minutes: 45
+  plain-transfer-postgres15:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15-bookworm@sha256:0cb925629e7eb35c77276f3165440d1670c35c2ddbe92b346c579299b75a520f
+        env:
+          POSTGRES_USER: shadow_test
+          POSTGRES_PASSWORD: shadow_test
+          POSTGRES_DB: postgres
+        ports:
+        - 5432:5432
+        options: --health-cmd="pg_isready -U shadow_test" --health-interval=5s --health-timeout=5s --health-retries=10
+    env:
+      DATABASE_URL: postgresql://shadow_test:shadow_test@127.0.0.1:5432/postgres
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+    - run: echo "SHADOW_DECODER_REVISION=$(cat decoder-compatibility.txt)" >> "$GITHUB_ENV"
+    - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
+      with:
+        toolchain: 1.95.0
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+    - run: cargo test --locked -p tn12-indexer-db --test shadow_plain -- --nocapture
+    - run: git rev-parse HEAD
+    - name: Record tested revision
+      if: always()
+      run: git rev-parse HEAD > tested-sha.txt
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      if: always()
+      with:
+        name: plain-postgres15-${{ matrix.postgres || matrix.suite || 'single' }}-${{ github.run_attempt }}
+        path: tested-sha.txt
+    timeout-minutes: 45
+
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 45

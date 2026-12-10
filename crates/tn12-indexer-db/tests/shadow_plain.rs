@@ -235,3 +235,47 @@ async fn plain_batch_historical_replacement_and_stale_owner_are_rejected(pool: P
     assert!(writer.apply_shadow_plain_batch(e, p, 0).await.is_err());
     assert_eq!(progress(&pool, p).await, (0, 0, 0));
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn plain_batch_commits_only_the_consecutive_eligible_prefix(pool: PgPool) {
+    block(&pool).await;
+    let mut middle = body(2);
+    middle.payload = Some("01".into());
+    let (writer, e, p) = setup(&pool, &[body(1), middle, body(3)]).await;
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 1);
+    assert_eq!(progress(&pool, p).await, (1, 1, 1));
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 1).await.unwrap(), 0);
+    writer.apply_shadow_step(e, p, 1).await.unwrap();
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 2).await.unwrap(), 1);
+    assert_eq!(progress(&pool, p).await, (3, 3, 3));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn plain_batch_cancelled_during_progress_remains_atomic(pool: PgPool) {
+    block(&pool).await;
+    let (writer, e, p) = setup(&pool, &(1..=8).map(body).collect::<Vec<_>>()).await;
+    sqlx::raw_sql("CREATE FUNCTION pause_third_cursor() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.phase='step' AND NEW.cursor=3 THEN PERFORM pg_advisory_xact_lock(9001); END IF; RETURN NEW; END $$; CREATE TRIGGER pause_third BEFORE INSERT ON shadow_v2.journal FOR EACH ROW EXECUTE FUNCTION pause_third_cursor();").execute(&pool).await.unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(9001)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move { writer.apply_shadow_plain_batch(e, p, 0).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5),async {
+        loop {
+            let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND objid=9001 AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))").fetch_one(&pool).await.unwrap();
+            if waiting {break;} tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    blocker.rollback().await.unwrap();
+    // Queue behind the writer's held fence; observe only after rollback finishes.
+    let mut check = pool.begin().await.unwrap();
+    sqlx::query("SELECT epoch FROM shadow_v2.control FOR UPDATE")
+        .execute(&mut *check)
+        .await
+        .unwrap();
+    check.rollback().await.unwrap();
+    assert_eq!(progress(&pool, p).await, (0, 0, 0));
+}
