@@ -474,6 +474,52 @@ mod tests {
         assert_eq!(state, (false, None));
     }
     #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+    async fn sealed_direct_plan_rechecks_node_before_release(pool: PgPool) {
+        ledger(&pool).await;
+        let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('resume')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,checkpoint_hash,checkpoint_score,ARRAY['ingestor','projection'],'[]') FROM shadow_v2.control")
+            .bind(epoch).fetch_one(&pool).await.unwrap();
+        for consumer in ["ingestor", "projection"] {
+            sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
+                .bind(epoch)
+                .bind(plan)
+                .bind(consumer)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("SELECT shadow_v2.publish($1,$2,(SELECT revision FROM shadow_v2.control))")
+            .bind(epoch)
+            .bind(plan)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE shadow_v2.control SET direct_sync_verified=true,source_checked_at=clock_timestamp()")
+            .execute(&pool).await.unwrap();
+        // Model restart after seal: old freshness must not authorize release.
+        apply_plan(
+            "unused",
+            &pool,
+            "testnet-10",
+            epoch,
+            plan,
+            Some("invalid-endpoint"),
+        )
+        .await
+        .unwrap();
+        let state: (bool, Option<i64>, bool) = sqlx::query_as(
+            "SELECT ready,active_plan,source_checked_at IS NULL FROM shadow_v2.control",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, (false, None, true));
+    }
+
+    #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
     async fn unfinished_direct_fetch_does_not_hold_the_historical_worker(pool: PgPool) {
         sqlx::raw_sql(shadow::MIGRATION)
             .execute(&pool)
