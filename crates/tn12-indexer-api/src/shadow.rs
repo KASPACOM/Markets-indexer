@@ -471,10 +471,22 @@ pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        let observed = match sync_observation(pool, txid, &id).await {
-            Ok(value) => value,
-            Err(_) => return unavailable(),
-        };
+        let observed =
+            match tokio::time::timeout_at(deadline, sync_observation(pool, txid, &id)).await {
+                Ok(Ok(value)) => value,
+                Ok(Err(error))
+                    if error
+                        .downcast_ref::<sqlx::Error>()
+                        .and_then(|e| e.as_database_error())
+                        .and_then(|e| e.code())
+                        .as_deref()
+                        == Some("55P03") =>
+                {
+                    None
+                }
+                Ok(Err(_)) => return unavailable(),
+                Err(_) => None,
+            };
         let decoded = observed.as_ref().is_some_and(|v| v["indexed"] == true);
         if decoded || tokio::time::Instant::now() >= deadline {
             let mut body = observed.unwrap_or_else(
