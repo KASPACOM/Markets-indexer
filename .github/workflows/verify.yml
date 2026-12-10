@@ -100,6 +100,12 @@ jobs:
     - run: cargo test --locked -p tn12-indexer-api serving::tests
     - run: cargo test --locked -p tn12-indexer-api shadow_current_read_contracts
     - run: cargo build --locked -p tn12-indexer-cli --bin tn10-shadow-indexer
+    - run: cargo build --locked -p tn12-indexer-cli --example source_benchmark
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: source-benchmark-${{ github.run_attempt }}
+        path: target/debug/examples/source_benchmark
+        retention-days: 1
     - name: Retain the tested projector for isolated qualification
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
