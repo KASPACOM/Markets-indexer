@@ -446,7 +446,7 @@ pub async fn admit_sync(pool: &PgPool, txid: &str, force: bool) -> Result<Vec<u8
     };
     // Preserve the existing fresh-DEV scope. A sync hint cannot widen a seed's
     // history coverage or enable V1's independent REST writer.
-    let allowed = sqlx::query_scalar::<_, bool>("SELECT COALESCE(seed_manifest->>'format'='tn10-fresh-dev/1' AND seed_manifest->>'data_scope'='fresh-dev-observed' AND seed_manifest->'preexisting_state_complete'='false'::jsonb,false) FROM shadow_v2.control")
+    let allowed = sqlx::query_scalar::<_, bool>("SELECT COALESCE((seed_manifest->>'format'='tn10-fresh-dev/1' AND seed_manifest->>'data_scope'='fresh-dev-observed' AND seed_manifest->'preexisting_state_complete'='false'::jsonb) OR to_jsonb(c)->>'direct_sync_enabled'='true',false) FROM shadow_v2.control c")
         .fetch_one(pool).await;
     match allowed {
         Ok(true) => {}
@@ -530,7 +530,7 @@ pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
                 }
             };
             body["queued"] = json!(queued);
-            body["syncMode"] = json!("canonical-feed-priority");
+            body["syncMode"] = json!(if body["directSyncEnabled"]==true {"direct-transaction"}else{"canonical-feed-priority"});
             body["retryAfterMs"] = json!(1000);
             body["decodingStatus"] = json!(if decoded { "decoded" } else { "pending" });
             let generation = body["generation"].as_i64();
@@ -567,13 +567,13 @@ async fn sync_observation(
     sqlx::query("SET LOCAL statement_timeout='2s'")
         .execute(&mut *tx)
         .await?;
-    let (ready, generation): (bool, i64) = sqlx::query_as("SELECT ready AND active_plan IS NULL AND COALESCE(extract(epoch FROM clock_timestamp()-source_checked_at) BETWEEN -5 AND 60,false),generation FROM shadow_v2.control FOR SHARE")
+    let (ready, generation, direct): (bool, i64, bool) = sqlx::query_as("SELECT ready AND active_plan IS NULL AND COALESCE(extract(epoch FROM clock_timestamp()-source_checked_at) BETWEEN -5 AND 60,false),generation,COALESCE(to_jsonb(c)->>'direct_sync_enabled'='true',false) FROM shadow_v2.control c FOR SHARE")
         .fetch_one(&mut *tx).await?;
     if !ready {
         tx.rollback().await?;
         return Ok(None);
     }
-    let accepted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN blocks b ON b.hash=e.block_hash WHERE e.txid=$1 AND e.kind='accepted' AND b.is_chain_block)")
+    let accepted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN blocks b ON b.hash=e.block_hash WHERE e.txid=$1 AND e.kind='accepted' AND b.is_chain_block AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events r WHERE r.kind='removed' AND r.block_hash=e.block_hash AND (r.plan_id,r.cursor)>(e.plan_id,e.cursor)))")
         .bind(id).fetch_one(&mut *tx).await?;
     let actions = if accepted {
         tn12_indexer_db::repo::actions_by_txid_if_decoded(pool, txid).await?
@@ -590,7 +590,7 @@ async fn sync_observation(
     }
     tx.commit().await?;
     Ok(Some(
-        json!({"indexed":decoded,"ingested":accepted,"generation":generation,"actionCount":actions.len(),"actions":actions}),
+        json!({"indexed":decoded,"ingested":accepted,"generation":generation,"actionCount":actions.len(),"actions":actions,"directSyncEnabled":direct}),
     ))
 }
 

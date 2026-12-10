@@ -35,6 +35,9 @@ jobs:
           python-version: '3.12'
       - run: pip install -r scripts/shadow-v2/requirements.txt
       - run: python scripts/shadow-v2/test_tx_sync.py
+      - run: python scripts/shadow-v2/test_direct_sync.py
+      - run: python scripts/hetzner/test_retention.py
+      - run: python scripts/shadow-v2/test_snapshot.py
       - run: python scripts/ci/verify_import.py
       - run: echo "SHADOW_DECODER_REVISION=$(cat decoder-compatibility.txt)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0

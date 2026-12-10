@@ -37,9 +37,11 @@ impl ShadowSource {
         rest: &RestClient,
         txid: &str,
         confirmations: u64,
-    ) -> Result<RestTransaction> {
-        let mut body = self.direct_body(rest, txid, confirmations).await?;
+    ) -> Result<(RestTransaction, Value)> {
+        let (mut body, mut anchor) = self.direct_body(rest, txid, confirmations).await?;
         ensure!(body.inputs.len() <= 32, "direct sync input budget exceeded");
+        let mut parents = Vec::new();
+        let mut evidence_bytes = serde_json::to_vec(&body)?.len();
         // Hydrate only authentication fields. Never apply historical parent
         // outputs: a parent body is not proof that its siblings remain unspent.
         for input in &mut body.inputs {
@@ -47,7 +49,7 @@ impl ShadowSource {
             {
                 continue;
             }
-            let parent = self
+            let (parent, _) = self
                 .direct_body(rest, &input.previous_outpoint_hash, confirmations)
                 .await?;
             let index: u64 = input.previous_outpoint_index.parse()?;
@@ -59,12 +61,21 @@ impl ShadowSource {
             input.previous_outpoint_script = Some(output.script_public_key.clone());
             input.previous_outpoint_amount = Some(output.amount);
             input.previous_outpoint_address = output.script_public_key_address.clone();
+            evidence_bytes = evidence_bytes
+                .checked_add(serde_json::to_vec(&parent)?.len())
+                .context("direct evidence overflow")?;
+            ensure!(
+                evidence_bytes <= 4 * 1024 * 1024,
+                "direct parent evidence byte budget exceeded"
+            );
+            parents.push(parent);
         }
         ensure!(
             serde_json::to_vec(&body)?.len() <= 1024 * 1024,
             "direct transaction byte budget exceeded"
         );
-        Ok(body)
+        anchor["direct_parent_evidence"] = serde_json::to_value(parents)?;
+        Ok((body, anchor))
     }
 
     async fn direct_body(
@@ -72,7 +83,7 @@ impl ShadowSource {
         rest: &RestClient,
         txid: &str,
         confirmations: u64,
-    ) -> Result<RestTransaction> {
+    ) -> Result<(RestTransaction, Value)> {
         let locator = rest.get_transaction_with_explicit_acceptance(txid).await?;
         ensure!(
             locator.transaction_id == txid && locator.is_accepted,
@@ -121,6 +132,10 @@ impl ShadowSource {
             body.is_accepted && body.accepting_block_hash.as_deref() == Some(hash.as_str()),
             "direct acceptance body mismatch"
         );
-        Ok(body)
+        let anchor = steps
+            .iter()
+            .find(|s| s["kind"] == "anchor" && s["evidence"]["hash"] == hash)
+            .context("direct proof lacks accepting header")?;
+        Ok((body, anchor["evidence"].clone()))
     }
 }

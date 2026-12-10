@@ -348,6 +348,8 @@ async fn main() -> Result<()> {
                 let installed:bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetch_one(&pool).await?;
                 ensure!(installed,"run migrate-direct-sync before enabling SHADOW_SYNC_REST_URL");
             }
+            let installed:bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetch_one(&pool).await?;
+            if installed {sqlx::query("UPDATE shadow_v2.control SET direct_sync_enabled=$1").bind(sync_rest.is_some()).execute(&pool).await?;}
             let mut direct_turn=true;
             let mut sync_listener = sqlx::postgres::PgListener::connect(&cli.database_url).await?;
             sync_listener.listen("shadow_v2_tx_sync").await?;
@@ -686,8 +688,8 @@ async fn cycle(
     confirmations: u64,
     batch_hint: &mut ShadowBatchHint,
 ) -> Result<()> {
-    let (active, hash, score, ready): (Option<i64>, Vec<u8>, i64, bool) = sqlx::query_as(
-        "SELECT active_plan,checkpoint_hash,checkpoint_score,ready FROM shadow_v2.control",
+    let (active, hash, score, ready, revision): (Option<i64>, Vec<u8>, i64, bool, i64) = sqlx::query_as(
+        "SELECT active_plan,checkpoint_hash,checkpoint_score,ready,revision FROM shadow_v2.control",
     )
     .fetch_one(pool)
     .await?;
@@ -708,7 +710,7 @@ async fn cycle(
             .execute(pool)
             .await?;
         match prepared {
-            Some(plan) => Some(plan),
+            Some(mut plan) => {direct_sync::reconcile_prepared(pool,&mut plan).await?;Some(plan)},
             None if !ready => Some(tn12_indexer_crawl::shadow_source::ShadowPlan {
                 target: ChainAnchor {
                     network: network.into(),
@@ -728,10 +730,11 @@ async fn cycle(
         .fetch_one(&mut *coordination)
         .await?;
     let unchanged: bool = sqlx::query_scalar(
-        "SELECT active_plan IS NOT DISTINCT FROM $1 AND checkpoint_hash=$2 FROM shadow_v2.control",
+        "SELECT active_plan IS NOT DISTINCT FROM $1 AND checkpoint_hash=$2 AND revision=$3 FROM shadow_v2.control",
     )
     .bind(active)
     .bind(&hash)
+    .bind(revision)
     .fetch_one(&mut *coordination)
     .await?;
     ensure!(
@@ -841,6 +844,13 @@ async fn apply_plan(
             .bind(revision)
             .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
+    }
+    if status == "sealed" {
+        let mut tx=pool.begin().await?;
+        let ours:bool=sqlx::query_scalar("SELECT epoch=$1 AND active_plan=$2 FROM shadow_v2.control FOR UPDATE").bind(epoch).bind(plan).fetch_one(&mut *tx).await?;
+        ensure!(ours,"sealed direct publication ownership changed");
+        direct_sync::verify_for_publication(&mut tx,network,endpoint,plan).await?;
         tx.commit().await?;
     }
     shadow::release_repaired_plan(pool, epoch, plan).await?;

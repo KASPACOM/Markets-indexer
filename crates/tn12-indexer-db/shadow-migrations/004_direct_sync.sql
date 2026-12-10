@@ -11,10 +11,6 @@ CREATE TABLE IF NOT EXISTS shadow_v2.direct_sync (
 );
 CREATE INDEX IF NOT EXISTS direct_sync_block ON shadow_v2.direct_sync(block_hash);
 ALTER TABLE shadow_v2.tx_sync_requests ADD COLUMN IF NOT EXISTS attempted_at timestamptz;
-ALTER TABLE shadow_v2.steps DROP CONSTRAINT IF EXISTS steps_kind_check;
-ALTER TABLE shadow_v2.steps ADD CONSTRAINT steps_kind_check
-    CHECK (kind IN ('apply','remove','anchor','funding_repair','current','sync_rewind'));
-
 -- Captured state effects remain in the normal public-table undo journal. This
 -- metadata may change only while its writer owns an unsealed plan.
 CREATE OR REPLACE FUNCTION shadow_v2.guard_direct_sync() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -32,3 +28,8 @@ DROP TRIGGER IF EXISTS direct_sync_guard ON shadow_v2.direct_sync;
 CREATE TRIGGER direct_sync_guard BEFORE INSERT OR UPDATE OR DELETE ON shadow_v2.direct_sync
     FOR EACH ROW EXECUTE FUNCTION shadow_v2.guard_direct_sync();
 ALTER TABLE shadow_v2.control ADD COLUMN IF NOT EXISTS direct_sync_verified boolean NOT NULL DEFAULT true;
+ALTER TABLE shadow_v2.control ADD COLUMN IF NOT EXISTS direct_sync_enabled boolean NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS direct_sync_removals ON shadow_v2.acceptance_events(block_hash,plan_id,cursor) WHERE kind='removed';
+DROP TRIGGER IF EXISTS direct_sync_truncate ON shadow_v2.direct_sync;
+CREATE TRIGGER direct_sync_truncate BEFORE TRUNCATE ON shadow_v2.direct_sync
+    EXECUTE FUNCTION shadow_v2.reject_truncate();

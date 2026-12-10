@@ -116,9 +116,6 @@ impl PgPersister {
                     .bind(plan).bind(cursor).bind(hex::decode(&body.transaction_id)?)
                     .bind(hex::decode(body.accepting_block_hash.as_deref().unwrap())?).execute(&mut **conn).await?;
             }
-            "sync_rewind" => {
-                self.rewind_shadow_direct(conn, &evidence).await?;
-            }
             "funding_repair" => {
                 self.apply_shadow_funding_repair(conn, &evidence).await?;
             }
@@ -143,6 +140,7 @@ impl PgPersister {
                 Self::invalidate_historical_acceptance_targets(conn, std::slice::from_ref(&hash))
                     .await?;
                 self.revert_block_tx(conn, &hash).await?;
+                Self::forget_shadow_direct_block(conn, &hash).await?;
                 Self::retire_removed_acceptance_replacements(conn, std::slice::from_ref(&hash))
                     .await?;
                 sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,block_hash) VALUES($1,$2,'removed',$3)")

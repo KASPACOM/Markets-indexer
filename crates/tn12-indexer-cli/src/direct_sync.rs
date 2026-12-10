@@ -27,6 +27,8 @@ pub async fn tick(
                 .direct_block_is_canonical(&hex::encode(hash), *score as u64)
                 .await?
             {
+                // Revoke reads before any later RPC can fail or time out.
+                sqlx::query("UPDATE shadow_v2.control SET ready=false,direct_sync_verified=false,source_checked_at=NULL").execute(pool).await?;
                 invalid.push(hex::encode(hash));
             }
         }
@@ -39,8 +41,14 @@ pub async fn tick(
                 .bind(owner)
                 .fetch_one(&mut *tx)
                 .await?;
+            let current:Vec<(Vec<u8>,i64)>=sqlx::query_as("SELECT block_hash,max(score) FROM shadow_v2.direct_sync GROUP BY block_hash ORDER BY max(score) DESC,block_hash DESC").fetch_all(&mut *tx).await?;
+            ensure!(
+                current == tracked,
+                "ahead ledger changed during reorg verification"
+            );
+            let steps:Vec<_>=hashes.iter().map(|hash|serde_json::json!({"kind":"remove","evidence":{"hash":hash,"direct_sync_rewind":true,"source_removed":invalid}})).collect();
             let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,checkpoint_hash,checkpoint_score,ARRAY['ingestor','projection'],$2) FROM shadow_v2.control")
-                .bind(epoch).bind(serde_json::json!([{"kind":"sync_rewind","evidence":{"hashes":hashes,"removed":invalid}}])).fetch_one(&mut *tx).await?;
+                .bind(epoch).bind(serde_json::json!(steps)).fetch_one(&mut *tx).await?;
             tx.commit().await?;
             apply_plan(url, pool, network, epoch, plan, Some(endpoint)).await?;
             return Ok(true);
@@ -59,7 +67,7 @@ pub async fn tick(
         let mut source = ShadowSource::connect(endpoint, network).await?;
         source.direct_transaction(rest, &txid, confirmations).await
     };
-    let body = match tokio::time::timeout(Duration::from_secs(8), fetch).await {
+    let (body, anchor) = match tokio::time::timeout(Duration::from_secs(8), fetch).await {
         Ok(Ok(body)) => body,
         other => {
             tracing::info!(%txid,result=?other,"direct sync pending; historical scanner continues");
@@ -68,7 +76,7 @@ pub async fn tick(
     };
     let writer =
         PgPersister::for_wrpc(pool.clone(), network.to_owned())?.with_bounded_writer_lock_wait();
-    let (epoch, plan) = match writer.admit_shadow_direct(owner, &body).await {
+    let (epoch, plan) = match writer.admit_shadow_direct(owner, &body, &anchor).await {
         Ok(ids) => ids,
         Err(error) => {
             tracing::warn!(%txid,error=%format!("{error:#}"),"direct sync admission pending; no active plan retained");
@@ -131,5 +139,49 @@ pub async fn verify_for_publication(
             "publication retained with reads fenced; source reconciliation required"
         );
     }
+    Ok(())
+}
+
+/// The prepared node window can discover a new acceptance after the earlier
+/// membership check. Put the rewind in this immutable plan before its effects,
+/// so acceptance mismatch cannot strand a half-applied historical plan.
+pub async fn reconcile_prepared(
+    pool: &PgPool,
+    plan: &mut tn12_indexer_crawl::shadow_source::ShadowPlan,
+) -> Result<()> {
+    let installed: bool =
+        sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if !installed {
+        return Ok(());
+    }
+    let tracked:Vec<(String,String)>=sqlx::query_as("SELECT encode(txid,'hex'),encode(block_hash,'hex') FROM shadow_v2.direct_sync ORDER BY score DESC,ordinal DESC LIMIT 129").fetch_all(pool).await?;
+    ensure!(tracked.len() <= 128, "ahead ledger bound exceeded");
+    let steps = plan
+        .steps
+        .as_array_mut()
+        .context("prepared plan steps missing")?;
+    let conflict = steps.iter().any(|s| {
+        s["kind"] == "apply"
+            && tracked.iter().any(|(txid, hash)| {
+                s["evidence"]["transaction_id"] == *txid
+                    && s["evidence"]["accepting_block_hash"] != *hash
+            })
+    });
+    if !conflict {
+        return Ok(());
+    }
+    let mut hashes = Vec::new();
+    for (_, hash) in &tracked {
+        if !hashes.contains(hash) {
+            hashes.push(hash.clone());
+        }
+    }
+    let old = std::mem::take(steps);
+    steps.extend(hashes.iter().map(|hash|serde_json::json!({"kind":"remove","evidence":{"hash":hash,"direct_sync_rewind":true,"reason":"node_acceptance_replacement"}})));
+    steps.extend(old.into_iter().filter(|s| {
+        !(s["kind"] == "remove" && hashes.iter().any(|h| s["evidence"]["hash"] == *h))
+    }));
     Ok(())
 }

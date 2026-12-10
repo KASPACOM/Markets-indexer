@@ -208,7 +208,7 @@ pub async fn pending_tx_sync(pool: &PgPool) -> Result<bool> {
         sqlx::query_scalar("SELECT ready AND active_plan IS NULL FROM shadow_v2.control FOR SHARE")
             .fetch_one(&mut *tx)
             .await?;
-    sqlx::query("DELETE FROM shadow_v2.tx_sync_requests r WHERE expires_at<=clock_timestamp() OR ($1 AND EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN public.blocks b ON b.hash=e.block_hash WHERE e.txid=r.txid AND e.kind='accepted' AND b.is_chain_block) AND NOT EXISTS(SELECT 1 FROM public.indexer_deferred_decodes d WHERE d.txid=r.txid AND d.status='pending'))")
+    sqlx::query("DELETE FROM shadow_v2.tx_sync_requests r WHERE expires_at<=clock_timestamp() OR ($1 AND EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN public.blocks b ON b.hash=e.block_hash WHERE e.txid=r.txid AND e.kind='accepted' AND b.is_chain_block AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events r WHERE r.kind='removed' AND r.block_hash=e.block_hash AND (r.plan_id,r.cursor)>(e.plan_id,e.cursor))) AND NOT EXISTS(SELECT 1 FROM public.indexer_deferred_decodes d WHERE d.txid=r.txid AND d.status='pending'))")
         .bind(published).execute(&mut *tx).await?;
     let pending = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.tx_sync_requests)")
         .fetch_one(&mut *tx)
