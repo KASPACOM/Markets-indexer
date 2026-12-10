@@ -153,7 +153,9 @@ impl PgPersister {
                 "SELECT shadow_v2.finish_step({epoch},{plan},{ordinal});"
             )?;
         }
-        sqlx::raw_sql(&progress).execute(&mut *tx).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(progress))
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         tracing::debug!(plan, cursor, count, "shadow plain transfer batch committed");
         Ok(count)
