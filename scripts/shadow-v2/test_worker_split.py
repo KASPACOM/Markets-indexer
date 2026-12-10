@@ -103,6 +103,29 @@ class WorkerSplit(unittest.TestCase):
         with self.assertRaises(psycopg.Error):
             self.finish(epoch, plan)
 
+    def test_older_prepared_window_cannot_clear_later_source_invalidation(self):
+        epoch,plan=self.begin()
+        self.c.execute('UPDATE shadow_v2.serving SET ready=false,reorg_epoch=1,invalidation_pending=true')
+        self.finish(epoch,plan)
+        self.assertTrue(self.scalar('SELECT invalidation_pending FROM shadow_v2.serving'))
+        self.assertEqual(self.scalar('SELECT reorg_epoch FROM shadow_v2.completions'),0)
+        epoch=self.scalar("SELECT shadow_v2.acquire('next')")
+        plan=self.scalar('SELECT shadow_v2.begin_canonical(%s,%s,%s,20,\'[]\',1)',(epoch,H1,H1))
+        self.finish(epoch,plan)
+        self.assertFalse(self.scalar('SELECT invalidation_pending FROM shadow_v2.serving'))
+        self.assertFalse(self.scalar('SELECT ready FROM shadow_v2.serving'))
+
+    def test_pending_obligation_requeues_completed_repair_but_not_active_plan(self):
+        self.c.execute('SELECT shadow_v2.queue_repair(%s)',(H1,))
+        epoch,plan=self.begin()
+        self.c.execute("UPDATE shadow_v2.repair_queue SET state='admitted',plan_id=%s",(plan,))
+        self.c.execute('SELECT shadow_v2.queue_repair(%s)',(H1,))
+        self.assertEqual(self.scalar('SELECT state FROM shadow_v2.repair_queue'),'admitted')
+        self.finish(epoch,plan)
+        self.assertEqual(self.scalar('SELECT state FROM shadow_v2.repair_queue'),'complete')
+        self.c.execute('SELECT shadow_v2.queue_repair(%s)',(H1,))
+        self.assertEqual(self.c.execute('SELECT state,plan_id FROM shadow_v2.repair_queue').fetchone(),('pending',None))
+
     def test_api_pin_blocks_reorg_but_not_ordinary_completion(self):
         with psycopg.connect(self.dsn,dbname=self.name,autocommit=True) as reader:
             reader.execute('BEGIN')
@@ -209,6 +232,13 @@ class ServingBank(unittest.TestCase):
     def test_fk_validation_rejects_incomplete_effect_stream(self):
         self.delta(1,'child',None,{'id':1,'parent_id':999})
         with self.assertRaises(psycopg.errors.ForeignKeyViolation): verify_constraints(self.c)
+
+    def test_old_builder_and_projector_are_fenced_after_takeover(self):
+        self.delta(1,'parent',None,{'id':1,'value':'a'})
+        self.c.execute('UPDATE serving_v2.bank SET build_epoch=1')
+        with self.assertRaises(psycopg.Error): self.delta(2,'parent',{'id':1,'value':'a'},None)
+        with self.assertRaises(psycopg.Error): self.c.execute("UPDATE parent SET value='stale'")
+        self.assertEqual(self.c.execute('SELECT * FROM parent').fetchone(),{'id':1,'value':'a'})
 
 
 if __name__ == '__main__':

@@ -141,6 +141,8 @@ pub struct ShadowSource {
     bytes: usize,
     body_sources: Vec<ShadowSource>,
     budget: Arc<AtomicUsize>,
+    serving_coordination: Option<sqlx::PgPool>,
+    invalidation_epoch: Option<i64>,
 }
 pub struct ShadowPlan {
     pub target: ChainAnchor,
@@ -286,6 +288,8 @@ impl ShadowSource {
             bytes: 0,
             body_sources: Vec::new(),
             budget: Arc::new(AtomicUsize::new(0)),
+            serving_coordination: None,
+            invalidation_epoch: None,
         };
         let info: Serializable<GetServerInfoResponse> = source
             .call(
@@ -298,6 +302,31 @@ impl ShadowSource {
             "shadow source network mismatch or unsynced"
         );
         Ok(source)
+    }
+
+    pub fn fence_serving_on_removal(&mut self, pool: sqlx::PgPool) {
+        self.serving_coordination = Some(pool);
+    }
+
+    pub fn observed_reorg_epoch(&self) -> Option<i64> {
+        self.invalidation_epoch
+    }
+
+    async fn invalidate_serving(&mut self) -> Result<()> {
+        if self.invalidation_epoch.is_some() {
+            return Ok(());
+        }
+        if let Some(pool) = self.serving_coordination.clone() {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(73421001)")
+                .execute(&mut *tx)
+                .await?;
+            let epoch=sqlx::query_scalar("UPDATE shadow_v2.serving SET ready=false,invalidation_pending=true,reorg_epoch=reorg_epoch+1 RETURNING reorg_epoch")
+                .fetch_one(&mut *tx).await?;
+            tx.commit().await?;
+            self.invalidation_epoch = Some(epoch);
+        }
+        Ok(())
     }
 
     /// Optional split-runtime hydration pool. Every socket is network-verified.
@@ -534,6 +563,7 @@ impl ShadowSource {
             (1..=16).contains(&batch_blocks),
             "batch blocks must be 1..16"
         );
+        self.invalidation_epoch = None;
         let mut prefix = batch_blocks;
         loop {
             match self
@@ -581,6 +611,9 @@ impl ShadowSource {
             preview.0.removed_chain_block_hashes.len() <= 128,
             "shadow removal window block budget exceeded"
         );
+        if !preview.0.removed_chain_block_hashes.is_empty() {
+            self.invalidate_serving().await?;
+        }
         if preview.0.added_chain_block_hashes.is_empty() {
             return Ok(preview.0);
         }
@@ -617,6 +650,9 @@ impl ShadowSource {
                 )),
             )
             .await?;
+        if !response.0.removed_chain_block_hashes.is_empty() {
+            self.invalidate_serving().await?;
+        }
         Ok(response.0)
     }
 
@@ -1126,6 +1162,67 @@ mod tests {
         });
         (url, task)
     }
+    #[sqlx::test(migrations = false)]
+    async fn shadow_removal_fences_serving_even_when_later_hydration_fails(pool: sqlx::PgPool) {
+        sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(ready boolean,invalidation_pending boolean,reorg_epoch bigint); INSERT INTO shadow_v2.serving VALUES(true,false,0)")
+            .execute(&pool).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Binary(bytes))) = socket.next().await {
+                let mut wire = bytes.as_slice();
+                let header = BorshReqHeader::<RpcApiOps, u64>::deserialize(&mut wire).unwrap();
+                let id = header.id.unwrap();
+                let op = header.op;
+                let reply = match op {
+                    RpcApiOps::GetServerInfo => response(id, op, Serializable(info("testnet-10"))),
+                    RpcApiOps::GetBlock => {
+                        let request =
+                            Serializable::<GetBlockRequest>::try_from_slice(wire).unwrap();
+                        if request.0.hash == hash(2) {
+                            break;
+                        }
+                        response(id, op, Serializable(GetBlockResponse { block: block(1) }))
+                    }
+                    RpcApiOps::GetVirtualChainFromBlock => response(
+                        id,
+                        op,
+                        Serializable(GetVirtualChainFromBlockResponse::new(
+                            vec![hash(1)],
+                            vec![hash(2)],
+                            vec![],
+                        )),
+                    ),
+                    _ => panic!("unexpected RPC"),
+                };
+                socket.send(Message::Binary(reply)).await.unwrap();
+            }
+        });
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        source.fence_serving_on_removal(pool.clone());
+        assert!(source
+            .prepare(
+                &ChainAnchor {
+                    network: "testnet-10".into(),
+                    block_hash: hash(1).to_string(),
+                    blue_score: 1
+                },
+                0,
+                1
+            )
+            .await
+            .is_err());
+        let row: (bool, bool, i64) =
+            sqlx::query_as("SELECT ready,invalidation_pending,reorg_epoch FROM shadow_v2.serving")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (false, true, 1));
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn shadow_parallel_hydration_preserves_node_order_and_reuses_sockets() {
         let (url, server) = node_with_connections("testnet-10", false, false, 5).await;

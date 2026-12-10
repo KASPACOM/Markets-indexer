@@ -20,12 +20,10 @@ pub async fn prepare(pool: &PgPool, network: &str, once: bool) -> Result<()> {
         let next = candidates.last().map_or(0, |(sequence, _)| *sequence);
         let mut tx = pool.begin().await?;
         for (_, txid) in candidates {
-            sqlx::query(
-                "INSERT INTO shadow_v2.repair_queue(txid) VALUES($1) ON CONFLICT(txid) DO UPDATE SET state='pending',plan_id=NULL,evidence=NULL,next_attempt_at=greatest(shadow_v2.repair_queue.next_attempt_at,clock_timestamp()+interval '5 seconds') WHERE shadow_v2.repair_queue.state='complete' OR (shadow_v2.repair_queue.state='admitted' AND EXISTS(SELECT 1 FROM shadow_v2.plans p WHERE p.id=shadow_v2.repair_queue.plan_id AND p.status='completed'))",
-            )
-            .bind(hex::decode(txid)?)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query("SELECT shadow_v2.queue_repair($1)")
+                .bind(hex::decode(txid)?)
+                .execute(&mut *tx)
+                .await?;
         }
         sqlx::query("UPDATE shadow_v2.worker_watermarks SET cursor=$1,updated_at=clock_timestamp() WHERE worker='history_prepare'")
             .bind(next).execute(&mut *tx).await?;
@@ -86,6 +84,13 @@ pub async fn admit(pool: &PgPool, writer: &PgPersister, owner: &str) -> Result<O
     let Some((id, base, revision, evidence)) = row else {
         return Ok(None);
     };
+    let (source_epoch, invalid): (i64, bool) =
+        sqlx::query_as("SELECT reorg_epoch,invalidation_pending FROM shadow_v2.serving")
+            .fetch_one(&mut *tx)
+            .await?;
+    if invalid {
+        return Ok(None);
+    }
     let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire($1)")
         .bind(owner)
         .fetch_one(&mut *tx)
@@ -115,11 +120,12 @@ pub async fn admit(pool: &PgPool, writer: &PgPersister, owner: &str) -> Result<O
         score.saturating_sub(child_score) >= 1000,
         "repair transaction is not mature"
     );
-    let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$2,$3,$4)")
+    let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$2,$3,$4,$5)")
         .bind(epoch)
         .bind(hash)
         .bind(score)
         .bind(serde_json::json!([evidence]))
+        .bind(source_epoch)
         .fetch_one(&mut *tx)
         .await?;
     // The durable plan now owns retries. A crash resumes its exact cursor.
