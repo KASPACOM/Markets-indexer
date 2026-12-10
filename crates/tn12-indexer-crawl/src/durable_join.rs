@@ -348,6 +348,7 @@ mod tests {
         let event = vec![group(vec![first.transaction_id.clone()])];
         cache.remember_transaction(first.clone()).unwrap();
         let charged = cache.charged_bytes();
+        assert!(!cache.has_evicted());
         for _ in 0..100 {
             cache.remember_transaction(first.clone()).unwrap();
         }
@@ -357,6 +358,7 @@ mod tests {
             assert!(cache.charged_bytes() <= 32768);
         }
         assert!(cache.resolve(&event).unwrap().is_none());
+        assert!(cache.has_evicted());
     }
     #[test]
     fn spare_string_and_vector_capacity_counts_before_cache_mutation() {
