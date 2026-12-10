@@ -1,4 +1,6 @@
 //! Isolated V2 runtime. No source URL or database defaults can target V1.
+mod split_runtime;
+mod split_repair;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -26,6 +28,26 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Prepare retained-evidence repairs independently of canonical ingestion.
+    PrepareRepairs {
+        #[arg(long)]
+        once: bool,
+    },
+    /// Project an inactive serving bank; refuses canonical databases.
+    ProjectServing,
+    /// Explicit offline format migration. Requires an idle, verified dataset.
+    MigrateSplit,
+    /// Format-2 canonical ingestion; serving is advanced by a separate worker.
+    RunSplit {
+        #[arg(long, env = "SHADOW_WRPC_URL")]
+        wrpc_url: String,
+        #[arg(long, default_value_t = 10)]
+        confirmations: u64,
+        #[arg(long, default_value_t = 16)]
+        batch_blocks: usize,
+        #[arg(long)]
+        once: bool,
+    },
     /// Provision an EMPTY database. Seed import and activation are separate.
     Init,
     /// Create an EMPTY TN10 DEV dataset observing only new data after the anchor.
@@ -123,17 +145,52 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let pool = PgPoolOptions::new()
-        .max_connections(2)
+        .max_connections(4)
         .acquire_timeout(Duration::from_secs(5))
         .connect(&cli.database_url)
         .await?;
-    shadow::verify(&pool, &cli.network, &cli.instance_id).await?;
+    if matches!(cli.command, Command::ProjectServing) {
+        shadow::verify_serving(&pool, &cli.network, &cli.instance_id).await?;
+        let epoch: i64 = std::env::var("SERVING_BUILD_EPOCH").context("project-serving requires builder epoch")?.parse()?;
+        let building: bool = sqlx::query_scalar("SELECT building AND capture_projection AND build_epoch=$1 FROM serving_v2.bank")
+            .bind(epoch).fetch_one(&pool).await?;
+        ensure!(building, "serving bank is not owned by this projection build");
+        let projector = PgPoolOptions::new().max_connections(2)
+            .after_connect(move |conn,_| Box::pin(async move {
+                sqlx::query("SELECT set_config('serving_v2.epoch',$1,false)")
+                    .bind(epoch.to_string()).execute(conn).await?;
+                Ok(())
+            })).connect(&cli.database_url).await?;
+        project(&projector).await?;
+        projector.close().await;
+        return Ok(());
+    }
+    if matches!(cli.command, Command::Status) {
+        let format: i32 = sqlx::query_scalar("SELECT format_version FROM shadow_v2.identity").fetch_one(&pool).await?;
+        ensure!(matches!(format,1|2), "status requires canonical format 1 or 2");
+        shadow::verify_format(&pool,&cli.network,&cli.instance_id,format).await?;
+    } else if matches!(cli.command, Command::RunSplit { .. } | Command::PrepareRepairs { .. }) {
+        shadow::verify_format(&pool, &cli.network, &cli.instance_id, 2).await?;
+    } else {
+        shadow::verify(&pool, &cli.network, &cli.instance_id).await?;
+    }
     if !matches!(cli.command, Command::Status) {
         let revision = option_env!("SHADOW_DECODER_REVISION")
             .context("live/replay requires a binary built with SHADOW_DECODER_REVISION")?;
         shadow::verify_decoder(&pool, revision).await?;
     }
     match cli.command {
+        Command::PrepareRepairs { once } => split_repair::prepare(&pool,&cli.network,once).await?,
+        Command::MigrateSplit => {
+            let mut tx = pool.begin().await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/003_worker_split.sql"))
+                .execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
+        Command::RunSplit { wrpc_url, confirmations, batch_blocks, once } => {
+            ensure!((1..=16).contains(&batch_blocks), "batch-blocks must be 1..16");
+            split_runtime::run(&cli.database_url,&pool,&cli.network,&wrpc_url,confirmations,batch_blocks,once).await?;
+        }
         Command::Status => {
             let value:Value=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('pending_steps',COALESCE(p.step_count-p.cursor,0),'plan_status',p.status) FROM shadow_v2.control c LEFT JOIN shadow_v2.plans p ON p.id=c.active_plan")
                 .fetch_one(&pool).await?;
@@ -303,7 +360,7 @@ async fn main() -> Result<()> {
                 tokio::select! { _=tokio::time::sleep(Duration::from_millis(delay))=>{}, _=tokio::signal::ctrl_c()=>break }
             }
         }
-        Command::Init | Command::FreshDev { .. } => unreachable!(),
+        Command::Init | Command::FreshDev { .. } | Command::ProjectServing => unreachable!(),
     }
     pool.close().await;
     Ok(())

@@ -1,0 +1,256 @@
+//! Pin a verified bank for the complete request, including every pooled query.
+use axum::{
+    extract::{Request, State},
+    http::{HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json, Router,
+};
+use serde_json::json;
+use sqlx::{PgPool, Row};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
+use tower::ServiceExt;
+
+#[derive(Clone)]
+pub struct Serving {
+    pub canonical: PgPool,
+    pub banks: [Router; 2],
+    admission: Arc<Semaphore>,
+}
+
+impl Serving {
+    pub fn new(canonical: PgPool, banks: [Router; 2]) -> Self {
+        Self {
+            canonical,
+            banks,
+            admission: Arc::new(Semaphore::new(4)),
+        }
+    }
+}
+
+fn unavailable(reason: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"error":reason})),
+    )
+        .into_response()
+}
+
+pub async fn dispatch(State(state): State<Serving>, request: Request) -> Response {
+    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
+        return unavailable("shadow_api_busy");
+    };
+    match tokio::time::timeout(Duration::from_secs(10), pinned(state, request)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => unavailable("serving_snapshot_unavailable"),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"error":"shadow_read_timeout"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn pinned(state: Serving, request: Request) -> anyhow::Result<Response> {
+    if request.uri().path() == "/livez" {
+        return Ok(Json(json!({"live":true})).into_response());
+    }
+    if request.uri().path() == "/metrics" {
+        let row = sqlx::query("SELECT c.checkpoint_score,c.revision,c.epoch,extract(epoch FROM clock_timestamp()-c.source_checked_at)::float8 AS source_age,s.sequence,s.checkpoint_score AS serving_score,(s.ready AND s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) AS ready,s.generation FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s")
+            .fetch_one(&state.canonical).await?;
+        return Ok(([("content-type","text/plain; version=0.0.4")],format!(
+            "shadow_ready {}\nshadow_checkpoint_blue_score {}\nshadow_source_age_seconds {}\nshadow_generation {}\nshadow_epoch {}\nshadow_revision {}\nshadow_serving_checkpoint_blue_score {}\nshadow_projection_sequence {}\n",
+            u8::from(row.get::<bool,_>("ready")),row.get::<Option<i64>,_>("checkpoint_score").unwrap_or(0),
+            row.get::<Option<f64>,_>("source_age").unwrap_or(-1.0),row.get::<i64,_>("generation"),row.get::<i64,_>("epoch"),
+            row.get::<i64,_>("revision"),row.get::<Option<i64>,_>("serving_score").unwrap_or(0),row.get::<i64,_>("sequence"))).into_response());
+    }
+    // READ COMMITTED deliberately rechecks the selector after acquiring a bank
+    // lock. A stale snapshot must never pin a bank that has since been reused.
+    let (mut tx, row, bank, index, generation, sequence) = loop {
+        let mut tx = state.canonical.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(73421001)")
+            .execute(&mut *tx)
+            .await?;
+        let row = sqlx::query("SELECT bank,generation,sequence,reorg_epoch,ready,checkpoint_ms FROM shadow_v2.serving")
+            .fetch_one(&mut *tx).await?;
+        if !row.get::<bool, _>("ready") {
+            return Ok(unavailable("serving_generation_not_ready"));
+        }
+        let bank = row
+            .get::<Option<String>, _>("bank")
+            .ok_or_else(|| anyhow::anyhow!("no active bank"))?;
+        let index = match bank.as_str() {
+            "a" => 0,
+            "b" => 1,
+            _ => anyhow::bail!("invalid bank"),
+        };
+        let generation: i64 = row.get("generation");
+        let sequence: i64 = row.get("sequence");
+        // Never wait on a builder while holding the reorg read pin: a queued
+        // exclusive reorg lock would otherwise form a three-party deadlock.
+        let pinned: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
+            .bind(73421003_i64 + index as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+        let unchanged: bool = sqlx::query_scalar(
+            "SELECT ready AND bank=$1 AND generation=$2 AND sequence=$3 FROM shadow_v2.serving",
+        )
+        .bind(&bank)
+        .bind(generation)
+        .bind(sequence)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !pinned || !unchanged {
+            tx.rollback().await?;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        }
+        let fresh: bool = sqlx::query_scalar("SELECT $1::bigint BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
+            .bind(row.get::<Option<i64>,_>("checkpoint_ms")).fetch_one(&mut *tx).await?;
+        if !fresh {
+            return Ok(unavailable("serving_snapshot_stale"));
+        }
+        break (tx, row, bank, index, generation, sequence);
+    };
+    let mut response = state.banks[index].clone().oneshot(request).await?;
+    let fresh: bool = sqlx::query_scalar(
+        "SELECT $1::bigint >= (extract(epoch FROM clock_timestamp())*1000)::bigint-5000",
+    )
+    .bind(row.get::<Option<i64>, _>("checkpoint_ms"))
+    .fetch_one(&mut *tx)
+    .await?;
+    if !fresh {
+        return Ok(unavailable("serving_snapshot_stale"));
+    }
+    response.headers_mut().insert(
+        "x-indexer-serving-generation",
+        HeaderValue::from_str(&generation.to_string())?,
+    );
+    response.headers_mut().insert(
+        "x-indexer-serving-sequence",
+        HeaderValue::from_str(&sequence.to_string())?,
+    );
+    response
+        .headers_mut()
+        .insert("x-indexer-serving-bank", HeaderValue::from_str(&bank)?);
+    tx.commit().await?;
+    Ok(response)
+}
+
+/// Verify effective privileges, including ownership and inherited roles.
+pub async fn require_read_only(pool: &PgPool, bank: &str) -> anyhow::Result<()> {
+    let valid: bool = sqlx::query_scalar("SELECT bank=$1 FROM serving_v2.bank")
+        .bind(bank)
+        .fetch_one(pool)
+        .await?;
+    anyhow::ensure!(valid, "serving bank label mismatch");
+    let writable: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_tables t WHERE schemaname IN ('public','shadow_v2','serving_v2') AND has_table_privilege(current_user,format('%I.%I',schemaname,tablename),'INSERT,UPDATE,DELETE,TRUNCATE'))")
+        .fetch_one(pool).await?;
+    anyhow::ensure!(
+        !writable,
+        "serving API requires read-only database credentials"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        routing::get,
+    };
+    use tokio::sync::Notify;
+
+    async fn fixture(pool: &PgPool) {
+        sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(bank text,generation bigint,sequence bigint,reorg_epoch bigint,ready boolean,checkpoint_ms bigint); INSERT INTO shadow_v2.serving VALUES('a',1,1,0,true,(extract(epoch FROM clock_timestamp())*1000)::bigint)")
+            .execute(pool).await.unwrap();
+    }
+
+    fn request() -> Request {
+        Request::builder()
+            .uri("/balances")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn request_stays_on_pinned_bank_while_selector_advances(pool: PgPool) {
+        fixture(&pool).await;
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let a = Router::new().route(
+            "/balances",
+            get({
+                let started = started.clone();
+                let finish = finish.clone();
+                move || {
+                    let started = started.clone();
+                    let finish = finish.clone();
+                    async move {
+                        started.notify_one();
+                        finish.notified().await;
+                        "bank-a"
+                    }
+                }
+            }),
+        );
+        let b = Router::new().route("/balances", get(|| async { "bank-b" }));
+        let state = Serving::new(pool.clone(), [a, b]);
+        let first = tokio::spawn(pinned(state.clone(), request()));
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        let rewrite: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(73421003)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!rewrite, "pinned bank must not be rewritten");
+        let reorg: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(73421001)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!reorg, "reorg must wait for current verified reads");
+        sqlx::query("UPDATE shadow_v2.serving SET bank='b',generation=2,sequence=2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let second = pinned(state, request()).await.unwrap();
+        assert_eq!(second.headers()["x-indexer-serving-generation"], "2");
+        assert_eq!(to_bytes(second.into_body(), 1024).await.unwrap(), "bank-b");
+        finish.notify_one();
+        let first = first.await.unwrap().unwrap();
+        assert_eq!(first.headers()["x-indexer-serving-generation"], "1");
+        assert_eq!(to_bytes(first.into_body(), 1024).await.unwrap(), "bank-a");
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn old_checkpoint_and_reorg_never_serve_a_bank(pool: PgPool) {
+        fixture(&pool).await;
+        let a = Router::new().route(
+            "/balances",
+            get(|| async {
+                panic!("stale handler executed");
+                #[allow(unreachable_code)]
+                "bad"
+            }),
+        );
+        let state = Serving::new(pool.clone(), [a.clone(), a]);
+        sqlx::query("UPDATE shadow_v2.serving SET checkpoint_ms=checkpoint_ms-6000")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            pinned(state.clone(), request()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        sqlx::query("UPDATE shadow_v2.serving SET ready=false,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint").execute(&pool).await.unwrap();
+        assert_eq!(
+            pinned(state, request()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+}

@@ -18,6 +18,7 @@ pub struct ShadowApi {
     admission: Arc<Semaphore>,
     deadline: Duration,
     allow_incomplete_reads: bool,
+    serving_bank: bool,
 }
 impl ShadowApi {
     pub fn new(pool: PgPool) -> anyhow::Result<Self> {
@@ -33,7 +34,14 @@ impl ShadowApi {
             admission: Arc::new(Semaphore::new((capacity / 2).min(4) as usize)),
             deadline: Duration::from_secs(10),
             allow_incomplete_reads: false,
+            serving_bank: false,
         })
+    }
+    /// Outer bank selector holds the cross-database read pin. Bank API roles
+    /// have SELECT only, so they cannot take PostgreSQL row write locks.
+    pub fn as_serving_bank(mut self) -> Self {
+        self.serving_bank = true;
+        self
     }
     pub fn with_incomplete_reads(mut self, network: &str, enabled: bool) -> anyhow::Result<Self> {
         anyhow::ensure!(
@@ -94,7 +102,8 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         {
             return unavailable();
         }
-        let row=match sqlx::query("SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control FOR SHARE")
+        let query: &'static str = if state.serving_bank { "SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control" } else { "SELECT ready,generation,active_plan,checkpoint_score,history_start_score,history_start_ms,seed_manifest,revision,retained_bytes,max_retained_bytes,epoch,source_checked_at::text,extract(epoch FROM clock_timestamp()-source_checked_at)::float8 AS source_age_seconds FROM shadow_v2.control FOR SHARE" };
+        let row=match sqlx::query(query)
             .fetch_one(&mut *tx).await {Ok(row)=>row,Err(_)=>return unavailable()};
         let manifest = row.get::<Option<serde_json::Value>, _>("seed_manifest");
         let wait_for_publication = manifest.as_ref().is_some_and(|m| {

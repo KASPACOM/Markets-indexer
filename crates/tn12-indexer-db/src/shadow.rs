@@ -5,6 +5,15 @@ use std::time::Duration;
 
 pub const MIGRATION: &str = include_str!("../shadow-migrations/001_coordination.sql");
 
+/// A serving bank never carries canonical write authority or full journal data.
+pub async fn verify_serving(pool: &PgPool, network: &str, instance_id: &str) -> Result<()> {
+    let matches: bool = sqlx::query_scalar("SELECT i.format_version=3 AND i.network=$1 AND i.instance_id=$2::text::uuid AND b.instance_id=i.instance_id AND b.network=i.network FROM shadow_v2.identity i CROSS JOIN serving_v2.bank b")
+        .bind(network).bind(instance_id).fetch_one(pool).await?;
+    ensure!(matches, "serving database identity mismatch");
+    verify_base_schema(pool).await?;
+    verify_decoder(pool, option_env!("SHADOW_DECODER_REVISION").context("compiled decoder identity required")?).await
+}
+
 pub async fn initialize(url: &str, network: &str, instance_id: &str) -> Result<()> {
     ensure!(
         network == "testnet-10",
@@ -38,15 +47,36 @@ pub async fn initialize(url: &str, network: &str, instance_id: &str) -> Result<(
 }
 
 pub async fn verify(pool: &PgPool, network: &str, instance_id: &str) -> Result<()> {
+    verify_format(pool, network, instance_id, 1).await
+}
+
+pub async fn verify_format(pool: &PgPool, network: &str, instance_id: &str, format: i32) -> Result<()> {
     let identity: (String, String, i32) =
         sqlx::query_as("SELECT network,instance_id::text,format_version FROM shadow_v2.identity")
             .fetch_one(pool)
             .await
             .context("database is not initialized for shadow V2")?;
     ensure!(
-        identity.0 == network && identity.1 == instance_id && identity.2 == 1,
+        identity.0 == network && identity.1 == instance_id && identity.2 == format,
         "shadow database identity mismatch"
     );
+    verify_base_schema(pool).await?;
+    let unguarded:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_tables t WHERE t.schemaname='public' AND t.tablename<>'_sqlx_migrations' AND NOT EXISTS(SELECT 1 FROM shadow_v2.guarded_tables g WHERE g.table_name=t.tablename AND (SELECT count(*) FROM pg_trigger tr JOIN pg_class cl ON cl.oid=tr.tgrelid JOIN pg_namespace ns ON ns.oid=cl.relnamespace WHERE ns.nspname='public' AND cl.relname=t.tablename AND tr.tgname IN ('shadow_v2_guard','shadow_v2_write','shadow_v2_truncate') AND tr.tgenabled='O')=3))")
+        .fetch_one(pool).await?;
+    ensure!(
+        !unguarded,
+        "shadow seed is not activated or schema guard inventory changed"
+    );
+    let seeded: bool = sqlx::query_scalar(
+        "SELECT checkpoint_hash IS NOT NULL AND seed_manifest IS NOT NULL FROM shadow_v2.control",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(seeded, "shadow database has no verified seed");
+    Ok(())
+}
+
+async fn verify_base_schema(pool: &PgPool) -> Result<()> {
     let recorded: Vec<(i64, Vec<u8>)> = sqlx::query_as(
         "SELECT version,checksum FROM _sqlx_migrations WHERE success ORDER BY version",
     )
@@ -61,18 +91,6 @@ pub async fn verify(pool: &PgPool, network: &str, instance_id: &str) -> Result<(
             ),
         "shadow base schema differs from this binary; explicit migration required"
     );
-    let unguarded:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_tables t WHERE t.schemaname='public' AND t.tablename<>'_sqlx_migrations' AND NOT EXISTS(SELECT 1 FROM shadow_v2.guarded_tables g WHERE g.table_name=t.tablename AND (SELECT count(*) FROM pg_trigger tr JOIN pg_class cl ON cl.oid=tr.tgrelid JOIN pg_namespace ns ON ns.oid=cl.relnamespace WHERE ns.nspname='public' AND cl.relname=t.tablename AND tr.tgname IN ('shadow_v2_guard','shadow_v2_write','shadow_v2_truncate') AND tr.tgenabled='O')=3))")
-        .fetch_one(pool).await?;
-    ensure!(
-        !unguarded,
-        "shadow seed is not activated or schema guard inventory changed"
-    );
-    let seeded: bool = sqlx::query_scalar(
-        "SELECT checkpoint_hash IS NOT NULL AND seed_manifest IS NOT NULL FROM shadow_v2.control",
-    )
-    .fetch_one(pool)
-    .await?;
-    ensure!(seeded, "shadow database has no verified seed");
     Ok(())
 }
 
