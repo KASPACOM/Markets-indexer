@@ -10,13 +10,20 @@ use workflow_serializer::prelude::Serializable;
 
 const DECODE_BUDGET: usize = 32 * 1024 * 1024;
 const MAX_FRAME: usize = crate::durable_inbox::NOTIFICATION_FRAME_BYTES;
+// Pull replies cover a server-selected chain page, not one notification. Keep
+// their wire and allocation caps separate from the durable notification inbox.
+pub(crate) const SHADOW_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const SHADOW_DECODE_BUDGET: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_CURRENT_UTXOS: usize = 4096;
 
 /// Preflight request responses before workflow-serializer can allocate vectors.
 /// Only read operations used by the shadow follower and current import are admitted.
 pub(crate) fn validate_shadow_response(op: RpcApiOps, bytes: &[u8]) -> Result<()> {
-    ensure!(bytes.len() <= MAX_FRAME, "RPC response exceeds frame limit");
-    let mut budget = DECODE_BUDGET;
+    ensure!(
+        bytes.len() <= SHADOW_RESPONSE_BYTES,
+        "RPC response exceeds frame limit"
+    );
+    let mut budget = SHADOW_DECODE_BUDGET;
     let mut w = Wire {
         bytes,
         budget: &mut budget,
@@ -461,5 +468,62 @@ mod tests {
         assert!(std::mem::size_of::<RpcTransactionOutput>() <= 1024);
         assert!(std::mem::size_of::<RpcUtxosByAddressesEntry>() <= 1024);
         assert!(2 * std::mem::size_of::<RpcAcceptedTransactionIds>() <= 128);
+    }
+}
+
+#[cfg(test)]
+mod shadow_response_budget_tests {
+    use super::*;
+
+    fn chain_reply(hash_count: usize) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend(1u16.to_le_bytes());
+        payload.extend(0u32.to_le_bytes()); // removals
+        payload.extend(1u32.to_le_bytes()); // additions
+        payload.extend([1u8; 32]);
+        payload.extend(1u32.to_le_bytes()); // acceptance groups
+        payload.extend([1u8; 32]);
+        payload.extend((hash_count as u32).to_le_bytes());
+        payload.resize(payload.len() + hash_count * 32, 2);
+        let mut bytes = vec![1]; // Result::Ok
+        bytes.extend((payload.len() as u32).to_le_bytes());
+        bytes.extend(payload);
+        bytes
+    }
+
+    #[test]
+    fn accepts_bounded_chain_reply_larger_than_one_notification() {
+        let bytes = chain_reply(300_000);
+        assert!(bytes.len() > MAX_FRAME);
+        validate_shadow_response(RpcApiOps::GetVirtualChainFromBlock, &bytes).unwrap();
+        let response = std::result::Result::<
+            Serializable<kaspa_wrpc_client::prelude::GetVirtualChainFromBlockResponse>,
+            workflow_rpc::error::ServerError,
+        >::try_from_slice(&bytes)
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            response.0.accepted_transaction_ids[0]
+                .accepted_transaction_ids
+                .len(),
+            300_000
+        );
+        assert!(decode_notification(&bytes).is_err());
+    }
+
+    #[test]
+    fn rejects_reply_over_wire_budget_before_decoding() {
+        let bytes = vec![0; SHADOW_RESPONSE_BYTES + 1];
+        let error =
+            validate_shadow_response(RpcApiOps::GetVirtualChainFromBlock, &bytes).unwrap_err();
+        assert!(error.to_string().contains("frame limit"));
+    }
+
+    #[test]
+    fn rejects_forged_hash_count_without_allocating_it() {
+        let mut bytes = chain_reply(0);
+        let end = bytes.len();
+        bytes[end - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(validate_shadow_response(RpcApiOps::GetVirtualChainFromBlock, &bytes).is_err());
     }
 }
