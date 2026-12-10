@@ -65,6 +65,14 @@ The opt-in format-2 worker split still needs a transaction-specific serving
 contract. This release does not enable direct admission there. Migration refuses
 outstanding ahead state until the historical scanner has absorbed it.
 
+Existing format-3 serving banks need the removal-history lookup index before
+using the new receipt check. With the serving worker stopped, run its existing
+`serving.py migrate` command with the source and both bank DSN environment names.
+The command verifies bank identity and holds the canonical builder lock. It adds
+the index idempotently without changing acceptance history or readiness. New
+banks created by `serving.py seed` include the index. This index upgrade does not
+enable direct admission on format 2.
+
 Qualification must include direct deploy/spend during backlog, subsequent replay,
 reacceptance, competing spends, source outages and restart before publication.
 Hosted tests and synthetic source fixtures are separate from a funded DEV token
