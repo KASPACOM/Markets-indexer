@@ -143,7 +143,7 @@ async fn plain_batch_preserves_scalar_effects_evidence_bounds_and_reorg(pool: Pg
     .unwrap();
     assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 0);
     writer.apply_shadow_step(e, p, 0).await.unwrap();
-    let canonical: bool = sqlx::query_scalar("SELECT is_chain_block FROM blocks WHERE hash=$1")
+    let canonical: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM blocks WHERE hash=$1 AND is_chain_block)")
         .bind(vec![0xabu8; 32])
         .fetch_one(&pool)
         .await
