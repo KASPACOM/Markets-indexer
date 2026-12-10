@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 from psycopg.rows import dict_row
 from psycopg.conninfo import make_conninfo, conninfo_to_dict
 from urllib.parse import quote, urlencode
-from serving import reverse_projection, verify_constraints, seed, build_once
+from serving import reverse_projection, verify_constraints, seed, build_once, transfer_proofs
 
 ROOT = Path(__file__).resolve().parents[2]
 H0, H1 = bytes(32), bytes([1]) * 32
@@ -305,6 +305,37 @@ class ServingBank(unittest.TestCase):
                        dict(id=2,table_name='parent',before_row={**a,'value':'wrong'},after_row=None)])
         self.assertEqual(self.c.execute('SELECT count(*) AS n FROM pg_temp.serving_page_metadata').fetchone()['n'],0)
         self.assertEqual(self.c.execute('SELECT count(*) AS n FROM parent').fetchone()['n'],0)
+
+    def test_paged_proof_transfer_retry_and_late_error_rollback(self):
+        source=ServingBank()
+        source.setUp()
+        try:
+            source.c.execute('CREATE TABLE public.covenants(genesis_txid bytea)')
+            with source.c.cursor() as writer:
+                writer.executemany('INSERT INTO shadow_v2.acceptance_events VALUES(7,%s,%s,%s,%s)',
+                    [(n*2,'accepted',n.to_bytes(32,'big'),H1) for n in range(300)])
+                writer.executemany('INSERT INTO public.covenants VALUES(%s)',[(n.to_bytes(32,'big'),) for n in range(300)])
+                writer.executemany("INSERT INTO shadow_v2.steps VALUES(7,%s,'apply',%s)",
+                    [(n*3,Jsonb({'transaction_id':n.to_bytes(32,'big').hex()})) for n in range(300)])
+            self.c.execute('ALTER TABLE shadow_v2.steps ADD CONSTRAINT late_failure CHECK(ordinal<897)')
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                with self.c.transaction(): transfer_proofs(source.c,self.c,7)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM shadow_v2.acceptance_events').fetchone()['n'],0)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM shadow_v2.steps').fetchone()['n'],0)
+            self.c.execute('ALTER TABLE shadow_v2.steps DROP CONSTRAINT late_failure')
+            for _ in range(2):
+                with self.c.transaction(): transfer_proofs(source.c,self.c,7)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM shadow_v2.acceptance_events').fetchone()['n'],300)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM shadow_v2.steps').fetchone()['n'],300)
+            self.assertEqual(self.c.execute('SELECT evidence FROM shadow_v2.steps WHERE ordinal=897').fetchone()['evidence'],{'transaction_id':(299).to_bytes(32,'big').hex()})
+            self.c.execute('DELETE FROM shadow_v2.acceptance_events; DELETE FROM shadow_v2.steps')
+            source.c.execute("UPDATE shadow_v2.steps SET evidence=evidence || jsonb_build_object('payload',repeat('x',16777216)) WHERE ordinal=897")
+            with self.assertRaisesRegex(ValueError,'genesis proof exceeds page byte budget'):
+                with self.c.transaction(): transfer_proofs(source.c,self.c,7)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM shadow_v2.acceptance_events').fetchone()['n'],0)
+            self.assertEqual(self.c.execute('SELECT count(*) AS n FROM shadow_v2.steps').fetchone()['n'],0)
+        finally:
+            source.doCleanups()
 
     def test_page_limits_order_and_epoch(self):
         row=dict(id=1,table_name='parent',before_row=None,after_row={'id':1,'value':'a'})
