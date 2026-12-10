@@ -78,6 +78,19 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     if request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
+    // Sync admission is operational metadata. Its handler takes a short read
+    // fence for each observation and releases it before waiting for the writer.
+    let parts: Vec<_> = request.uri().path().trim_matches('/').split('/').collect();
+    if request.method() == Method::POST && matches!(parts.as_slice(), ["tx", _, "sync"]) {
+        if parts[1].len() != 64 || hex::decode(parts[1]).is_err() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid_transaction_id"})),
+            )
+                .into_response();
+        }
+        return next.run(request).await;
+    }
     // Normal catch-up batches also use a fenced plan. Give a short plan time
     // to publish, releasing the SHARE lock between attempts so the writer can
     // finish. The admission semaphore and outer deadline still bound resources.
@@ -127,7 +140,9 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
             && m["data_scope"] == "fresh-dev-observed"
             && m["preexisting_state_complete"] == false
     });
-    let imported_incomplete = manifest.as_ref().is_some_and(|m| m["current_imports_incomplete"] == true);
+    let imported_incomplete = manifest
+        .as_ref()
+        .is_some_and(|m| m["current_imports_incomplete"] == true);
     let history_source = if fresh_dev {
         "fresh-dev-observed"
     } else {
@@ -190,11 +205,17 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         return unavailable();
     }
     if imported_incomplete && !state.allow_incomplete_reads {
-        let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
-            "error":"current_import_coverage_incomplete", "coverage":"incomplete",
-            "reason":"Current-output imports certify supplied outpoints, not complete holdings."
-        }))).into_response();
-        response.headers_mut().insert("x-indexer-coverage", HeaderValue::from_static("incomplete"));
+        let mut response = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error":"current_import_coverage_incomplete", "coverage":"incomplete",
+                "reason":"Current-output imports certify supplied outpoints, not complete holdings."
+            })),
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert("x-indexer-coverage", HeaderValue::from_static("incomplete"));
         return response;
     }
     // Existing time-filtered contracts keep their JSON shape. Requests that
@@ -394,8 +415,8 @@ fn unavailable() -> Response {
         .into_response()
 }
 
-/// Compatibility receipt for POST /tx/:id/sync. Canonical ingestion remains
-/// exclusively owned by the node-following writer; this never queues or applies.
+/// Authenticated caller requests canonical progress; only the writer mutates
+/// protocol state. Never hold a read fence while waiting for publication.
 pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
     if force {
         return (
@@ -408,32 +429,122 @@ pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
         Ok(id) if id.len() == 32 => id,
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let accepted = match sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN blocks b ON b.hash=e.block_hash WHERE e.txid=$1 AND e.kind='accepted' AND b.is_chain_block)")
-        .bind(id).fetch_one(pool).await { Ok(v)=>v, Err(_)=>return unavailable() };
-    let actions = if accepted {
-        match tn12_indexer_db::repo::actions_by_txid_if_decoded(pool, txid).await {
-            Ok(actions) => actions,
-            Err(_) => return unavailable(),
+    // Preserve the existing fresh-DEV scope. A sync hint cannot widen a seed's
+    // history coverage or enable V1's independent REST writer.
+    let allowed = sqlx::query_scalar::<_, bool>("SELECT COALESCE(seed_manifest->>'format'='tn10-fresh-dev/1' AND seed_manifest->>'data_scope'='fresh-dev-observed' AND seed_manifest->'preexisting_state_complete'='false'::jsonb,false) FROM shadow_v2.control")
+        .fetch_one(pool).await;
+    match allowed {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Json(json!({"error":"shadow_read_only"})),
+            )
+                .into_response()
         }
+        Err(_) => return unavailable(),
+    }
+    let admitted = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout='2s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL lock_timeout='350ms'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT shadow_v2.request_tx_sync($1)")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
+    }
+    .await;
+    if let Err(error) = admitted {
+        if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("54000") {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error":"shadow_sync_queue_full"})),
+            )
+                .into_response();
+        }
+        return unavailable();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let observed = match sync_observation(pool, txid, &id).await {
+            Ok(value) => value,
+            Err(_) => return unavailable(),
+        };
+        let decoded = observed.as_ref().is_some_and(|v| v["indexed"] == true);
+        if decoded || tokio::time::Instant::now() >= deadline {
+            let mut body = observed.unwrap_or_else(
+                || json!({"indexed":false,"ingested":false,"actions":[],"actionCount":0}),
+            );
+            body["txidHex"] = json!(txid);
+            body["pending"] = json!(!decoded);
+            body["queued"] = json!(!decoded);
+            body["syncMode"] = json!("canonical-feed-priority");
+            body["retryAfterMs"] = json!(1000);
+            body["decodingStatus"] = json!(if decoded { "decoded" } else { "pending" });
+            let generation = body["generation"].as_i64();
+            let mut response = (
+                if decoded {
+                    StatusCode::OK
+                } else {
+                    StatusCode::ACCEPTED
+                },
+                [("cache-control", "no-store")],
+                Json(body),
+            )
+                .into_response();
+            if let Some(generation) = generation {
+                if let Ok(value) = HeaderValue::from_str(&generation.to_string()) {
+                    response.headers_mut().insert("x-shadow-generation", value);
+                }
+            }
+            return response;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn sync_observation(
+    pool: &PgPool,
+    txid: &str,
+    id: &[u8],
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout='350ms'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout='2s'")
+        .execute(&mut *tx)
+        .await?;
+    let (ready, generation): (bool, i64) = sqlx::query_as("SELECT ready AND active_plan IS NULL AND COALESCE(extract(epoch FROM clock_timestamp()-source_checked_at) BETWEEN -5 AND 60,false),generation FROM shadow_v2.control FOR SHARE")
+        .fetch_one(&mut *tx).await?;
+    if !ready {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let accepted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN blocks b ON b.hash=e.block_hash WHERE e.txid=$1 AND e.kind='accepted' AND b.is_chain_block)")
+        .bind(id).fetch_one(&mut *tx).await?;
+    let actions = if accepted {
+        tn12_indexer_db::repo::actions_by_txid_if_decoded(pool, txid).await?
     } else {
         None
     };
     let decoded = accepted && actions.is_some();
     let actions = actions.unwrap_or_default();
-    (
-        if decoded {
-            StatusCode::OK
-        } else {
-            StatusCode::ACCEPTED
-        },
-        Json(json!({
-            "txidHex":txid,"indexed":decoded,"ingested":accepted,"pending":!decoded,
-            "queued":false,"syncMode":"canonical-feed-observation","actionCount":actions.len(),
-            "actions":actions,"retryAfterMs":1000,
-            "decodingStatus":if decoded {"decoded"} else {"pending"}
-        })),
-    )
-        .into_response()
+    if decoded {
+        sqlx::query("DELETE FROM shadow_v2.tx_sync_requests WHERE txid=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(Some(
+        json!({"indexed":decoded,"ingested":accepted,"generation":generation,"actionCount":actions.len(),"actions":actions}),
+    ))
 }
 
 /// Adapt the legacy freshness payload inside its normal handler so CORS and

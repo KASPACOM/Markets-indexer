@@ -2509,8 +2509,8 @@ async fn tx_sync(
         );
     };
 
-    // V2 follows the canonical feed continuously. Its sync endpoint reports
-    // observed progress without invoking V1's independent REST writer.
+    // V2 queues and waits for its canonical writer; never invoke V1's
+    // independent REST writer against a fenced V2 database.
     let is_shadow = sqlx::query_scalar::<_,bool>("SELECT to_regnamespace('shadow_v2') IS NOT NULL")
         .fetch_one(persister.pool()).await;
     match is_shadow {

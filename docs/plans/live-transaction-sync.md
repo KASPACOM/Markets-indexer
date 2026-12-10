@@ -11,3 +11,9 @@ This path accelerates canonical ingestion when near the tip. It cannot safely ju
 Upgrade the queue schema explicitly before enabling the new API/writer binaries on an existing database. Ordinary service startup must not change the schema. No live upgrade or deployment is included in this implementation task.
 
 Validation: queue deduplication/capacity/expiry, notification after commit, recovery admission without premature success, no shared fence held during the wait, decoded/deferred/removed distinctions, restart durability, and unchanged canonical revision when only admitting a request.
+
+## Existing DEV database upgrade
+
+Before deploying the new binaries, run `scripts/shadow-v2/upgrade_tx_sync.py --instance-id EXPECTED_UUID` with `SHADOW_DATABASE_URL` supplied privately. The script checks the exact TN10 instance identity and installs only the operational queue and its request function inside one transaction. It does not publish state, alter a checkpoint, or enable legacy direct writes. Running the new API without this upgrade returns unavailable for sync; ordinary canonical ingestion continues if queue maintenance is unavailable.
+
+Queue bounds: 1,024 distinct transaction IDs, two-minute expiry, duplicate requests do not extend expiry. The API waits up to two seconds between short publication observations and returns 202 if still pending. A writer notification is delivered only after admission commits; a restarted writer also checks the durable queue. Pending hints shorten successful-cycle sleep to 100 ms. Error backoff and chain confirmations remain unchanged. After expiry, the caller may submit another request; this never removes canonical transaction data.
