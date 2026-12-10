@@ -197,7 +197,7 @@ class WorkerSplit(unittest.TestCase):
                 user=quote(parameters.pop('user','postgres'),safe='')
                 password=parameters.pop('password',None)
                 credentials=user+(':'+quote(password,safe='') if password is not None else '')
-                os.environ[key]='postgresql://'+credentials+'@/'+quote(name,safe='')+'?'+urlencode(parameters)
+                os.environ[key]='postgresql://'+credentials+'@localhost/'+quote(name,safe='')+'?'+urlencode(parameters)
             seed(keys[0],keys[1:])
             with psycopg.connect(os.environ[keys[0]],autocommit=True,row_factory=dict_row) as source:
                 for cycle in (1,2):
