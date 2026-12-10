@@ -124,3 +124,90 @@ async fn offline_shadow_replay_publishes_and_is_receipt_idempotent(pool: PgPool)
     assert_eq!(receipts, 1);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn direct_sync_upgrade_installs_queue_on_older_idle_databases(pool: PgPool) {
+    sqlx::raw_sql(include_str!(
+        "../../tn12-indexer-db/shadow-migrations/001_coordination.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let instance = "00000000-0000-0000-0000-000000000008";
+    sqlx::query(
+        "INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10',$1::text::uuid)",
+    )
+    .bind(instance)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let decoder =
+        option_env!("SHADOW_DECODER_REVISION").expect("migration test requires decoder pin");
+    sqlx::query(
+        "UPDATE shadow_v2.control SET checkpoint_hash=$1,checkpoint_score=0,seed_manifest=$2",
+    )
+    .bind(vec![0u8; 32])
+    .bind(json!({"decoder_revision":decoder,"source_identity":{"decoder_revision":decoder}}))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("SELECT shadow_v2.install_guards()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let invoke = || {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_tn10-shadow-indexer"));
+        command
+            .env(
+                "SHADOW_DATABASE_URL",
+                pool.connect_options().to_url_lossy().to_string(),
+            )
+            .env("SHADOW_INSTANCE_ID", instance)
+            .arg("migrate-direct-sync");
+        command
+    };
+    sqlx::query("SELECT shadow_v2.acquire('active-writer')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let output = invoke().output().await.unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("idle writer"));
+    let queue_absent: bool =
+        sqlx::query_scalar("SELECT to_regclass('shadow_v2.tx_sync_requests') IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        queue_absent,
+        "failed upgrade must not partially install the queue"
+    );
+    sqlx::query("UPDATE shadow_v2.control SET owner_id=NULL,heartbeat_at=NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let output = invoke().output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    sqlx::query("SELECT shadow_v2.request_tx_sync($1)")
+        .bind(vec![1u8; 32])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let installed: bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL AND EXISTS(SELECT 1 FROM shadow_v2.tx_sync_requests)").fetch_one(&pool).await.unwrap();
+    assert!(installed);
+    let state: (i64, bool) = sqlx::query_as("SELECT generation,ready FROM shadow_v2.control")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        state,
+        (0, false),
+        "schema installation cannot publish readiness"
+    );
+}

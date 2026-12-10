@@ -191,6 +191,7 @@ async fn main() -> Result<()> {
             let mut tx=pool.begin().await?;
             let idle:bool=sqlx::query_scalar("SELECT active_plan IS NULL AND owner_id IS NULL FROM shadow_v2.control FOR UPDATE").fetch_one(&mut *tx).await?;
             ensure!(idle,"direct-sync migration requires an idle writer");
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/003_tx_sync.sql")).execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/004_direct_sync.sql")).execute(&mut *tx).await?;
             tx.commit().await?;
         }

@@ -53,7 +53,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: cargo test --locked -p tn12-indexer-api --bin tn12-indexer-api fresh_dev_sync -- --nocapture
       - run: cargo test --locked -p tn12-indexer-api --bin tn12-indexer-api shadow_contract_tests
-      - run: cargo test --locked -p tn12-indexer-cli --bin tn10-shadow-indexer
+      - run: cargo test --locked -p tn12-indexer-cli --bin tn10-shadow-indexer --test shadow_replay
       - run: cargo test --locked -p tn12-indexer-db --test shadow_direct_sync --test shadow_current_import
       - run: cargo test --locked -p tn12-indexer-crawl --lib shadow_source
       - name: Record tested revisions
