@@ -52,6 +52,15 @@ async fn setup(pool: &PgPool, bodies: &[RestTransaction]) -> (PgPersister, i64, 
         plan,
     )
 }
+async fn revision(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT revision FROM shadow_v2.control")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+async fn journal(pool: &PgPool, plan: i64) -> Vec<(i64, i64, i64, String)> {
+    sqlx::query_as("SELECT cursor,revision,epoch,phase FROM shadow_v2.journal WHERE plan_id=$1 AND phase='step' ORDER BY cursor").bind(plan).fetch_all(pool).await.unwrap()
+}
 async fn progress(pool: &PgPool, plan: i64) -> (i64, i64, i64) {
     sqlx::query_as("SELECT cursor,(SELECT count(*) FROM shadow_v2.acceptance_events WHERE plan_id=$1),(SELECT count(*) FROM shadow_v2.journal WHERE plan_id=$1 AND phase='step') FROM shadow_v2.plans WHERE id=$1")
         .bind(plan).fetch_one(pool).await.unwrap()
@@ -143,11 +152,12 @@ async fn plain_batch_preserves_scalar_effects_evidence_bounds_and_reorg(pool: Pg
     .unwrap();
     assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 0);
     writer.apply_shadow_step(e, p, 0).await.unwrap();
-    let canonical: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM blocks WHERE hash=$1 AND is_chain_block)")
-        .bind(vec![0xabu8; 32])
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let canonical: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM blocks WHERE hash=$1 AND is_chain_block)")
+            .bind(vec![0xabu8; 32])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(!canonical);
     assert_eq!(progress(&pool, plan).await, (130, 130, 130));
 }
@@ -155,6 +165,7 @@ async fn plain_batch_preserves_scalar_effects_evidence_bounds_and_reorg(pool: Pg
 async fn plain_batch_midway_failure_rolls_back_events_and_every_cursor(pool: PgPool) {
     block(&pool).await;
     let (writer, e, p) = setup(&pool, &(1..=8).map(body).collect::<Vec<_>>()).await;
+    let before_revision = revision(&pool).await;
     sqlx::raw_sql("CREATE FUNCTION reject_third_cursor() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.phase='step' AND NEW.cursor=3 THEN RAISE EXCEPTION 'injected third cursor'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_third BEFORE INSERT ON shadow_v2.journal FOR EACH ROW EXECUTE FUNCTION reject_third_cursor();").execute(&pool).await.unwrap();
     assert!(format!(
         "{:#}",
@@ -162,6 +173,7 @@ async fn plain_batch_midway_failure_rolls_back_events_and_every_cursor(pool: PgP
     )
     .contains("injected third cursor"));
     assert_eq!(progress(&pool, p).await, (0, 0, 0));
+    assert_eq!(revision(&pool).await, before_revision);
     sqlx::query("DROP TRIGGER reject_third ON shadow_v2.journal")
         .execute(&pool)
         .await
@@ -254,6 +266,7 @@ async fn plain_batch_commits_only_the_consecutive_eligible_prefix(pool: PgPool) 
 async fn plain_batch_cancelled_during_progress_remains_atomic(pool: PgPool) {
     block(&pool).await;
     let (writer, e, p) = setup(&pool, &(1..=8).map(body).collect::<Vec<_>>()).await;
+    let before_revision = revision(&pool).await;
     sqlx::raw_sql("CREATE FUNCTION pause_third_cursor() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.phase='step' AND NEW.cursor=3 THEN PERFORM pg_advisory_xact_lock(9001); END IF; RETURN NEW; END $$; CREATE TRIGGER pause_third BEFORE INSERT ON shadow_v2.journal FOR EACH ROW EXECUTE FUNCTION pause_third_cursor();").execute(&pool).await.unwrap();
     let mut blocker = pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(9001)")
@@ -267,6 +280,8 @@ async fn plain_batch_cancelled_during_progress_remains_atomic(pool: PgPool) {
             if waiting {break;} tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }).await.unwrap();
+    assert_eq!(progress(&pool, p).await, (0, 0, 0));
+    assert_eq!(revision(&pool).await, before_revision);
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     blocker.rollback().await.unwrap();
@@ -278,4 +293,89 @@ async fn plain_batch_cancelled_during_progress_remains_atomic(pool: PgPool) {
         .unwrap();
     check.rollback().await.unwrap();
     assert_eq!(progress(&pool, p).await, (0, 0, 0));
+    assert_eq!(revision(&pool).await, before_revision);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn bulk_progress_matches_scalar_journal_with_revision_offset_and_adjacent_batches(
+    pool: PgPool,
+) {
+    block(&pool).await;
+    let (writer, e, p) = setup(&pool, &(1..=130).map(body).collect::<Vec<_>>()).await;
+    sqlx::query("UPDATE shadow_v2.control SET revision=700")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Capture the existing scalar semantics, then roll back this comparison run.
+    let mut baseline = pool.begin().await.unwrap();
+    for cursor in 0i64..130 {
+        sqlx::query("SELECT shadow_v2.finish_step($1,$2,$3)")
+            .bind(e)
+            .bind(p)
+            .bind(cursor)
+            .execute(&mut *baseline)
+            .await
+            .unwrap();
+    }
+    let expected: Vec<(i64,i64,i64,String)>=sqlx::query_as("SELECT cursor,revision,epoch,phase FROM shadow_v2.journal WHERE plan_id=$1 AND phase='step' ORDER BY cursor").bind(p).fetch_all(&mut *baseline).await.unwrap();
+    baseline.rollback().await.unwrap();
+    // Start the bulk branch at a nonzero cursor after an actual scalar effect.
+    writer.apply_shadow_step(e, p, 0).await.unwrap();
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 1).await.unwrap(), 128);
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 129).await.unwrap(), 1);
+    assert_eq!(journal(&pool, p).await, expected);
+    assert_eq!(revision(&pool).await, 830);
+    assert_eq!(progress(&pool, p).await, (130, 130, 130));
+    for consumer in ["ingestor", "projection"] {
+        sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
+            .bind(e)
+            .bind(p)
+            .bind(consumer)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SELECT shadow_v2.publish($1,$2,830)")
+        .bind(e)
+        .bind(p)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(writer.apply_shadow_plain_batch(e, p, 130).await.is_err());
+    assert_eq!(revision(&pool).await, 830);
+    assert_eq!(journal(&pool, p).await, expected);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn bulk_progress_suppressed_journal_row_rolls_back_every_effect(pool: PgPool) {
+    block(&pool).await;
+    let (writer, e, p) = setup(&pool, &(1..=8).map(body).collect::<Vec<_>>()).await;
+    let before = revision(&pool).await;
+    sqlx::raw_sql("CREATE FUNCTION suppress_third() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.phase='step' AND NEW.cursor=3 THEN RETURN NULL; END IF; RETURN NEW; END $$; CREATE TRIGGER suppress_third BEFORE INSERT ON shadow_v2.journal FOR EACH ROW EXECUTE FUNCTION suppress_third();").execute(&pool).await.unwrap();
+    let err = writer.apply_shadow_plain_batch(e, p, 0).await.unwrap_err();
+    assert!(format!("{err:#}").contains("shadow plain progress update mismatch"));
+    assert_eq!(progress(&pool, p).await, (0, 0, 0));
+    assert_eq!(revision(&pool).await, before);
+    sqlx::query("DROP TRIGGER suppress_third ON shadow_v2.journal")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 8);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn bulk_progress_suppressed_cursor_update_rolls_back_control_and_events(pool: PgPool) {
+    block(&pool).await;
+    let (writer, e, p) = setup(&pool, &(1..=8).map(body).collect::<Vec<_>>()).await;
+    let before = revision(&pool).await;
+    sqlx::raw_sql("CREATE FUNCTION suppress_cursor() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.cursor <> OLD.cursor THEN RETURN NULL; END IF; RETURN NEW; END $$; CREATE TRIGGER suppress_cursor BEFORE UPDATE ON shadow_v2.plans FOR EACH ROW EXECUTE FUNCTION suppress_cursor();").execute(&pool).await.unwrap();
+    let err = writer.apply_shadow_plain_batch(e, p, 0).await.unwrap_err();
+    assert!(format!("{err:#}").contains("shadow plain progress update mismatch"));
+    assert_eq!(progress(&pool, p).await, (0, 0, 0));
+    assert_eq!(revision(&pool).await, before);
+    sqlx::query("DROP TRIGGER suppress_cursor ON shadow_v2.plans")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 8);
 }
