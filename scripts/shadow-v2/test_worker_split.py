@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 from psycopg.rows import dict_row
 from psycopg.conninfo import make_conninfo, conninfo_to_dict
 from urllib.parse import quote, urlencode
-from serving import reverse_projection, verify_constraints, seed, build_once, migrate, transfer_proofs
+from serving import reverse_projection, verify_constraints, seed, build_once, migrate, transfer_proofs, GENESIS_MATCH
 
 ROOT = Path(__file__).resolve().parents[2]
 H0, H1 = bytes(32), bytes([1]) * 32
@@ -248,6 +248,7 @@ class ServingBank(unittest.TestCase):
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/004_serving_bank.sql').read_text())
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/005_serving_pages.sql').read_text())
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/006_serving_metadata.sql').read_text())
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/007_serving_indexed_keys.sql').read_text())
         self.c.execute('SELECT serving_v2.prepare_metadata()')
         self.c.execute("INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash) VALUES('a',%s,'testnet-10','fixture',%s)",(uuid.uuid4(),H0))
         self.c.execute("SET serving_v2.epoch='0'")
@@ -322,6 +323,7 @@ class ServingBank(unittest.TestCase):
     def test_metadata_migration_preserves_acl_and_failed_page_cache_rolls_back(self):
         before=self.c.execute('SELECT * FROM serving_v2.bank').fetchone()
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/006_serving_metadata.sql').read_text())
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/007_serving_indexed_keys.sql').read_text())
         self.assertEqual(self.c.execute('SELECT * FROM serving_v2.bank').fetchone(),before)
         self.assertFalse(self.c.execute("SELECT EXISTS(SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.oid IN ('serving_v2.apply_row(text,jsonb,jsonb)'::regprocedure,'serving_v2.prepare_metadata()'::regprocedure) AND a.grantee=0 AND a.privilege_type='EXECUTE') AS granted").fetchone()['granted'])
         a={'id':1,'value':'a'}
@@ -330,6 +332,59 @@ class ServingBank(unittest.TestCase):
                        dict(id=2,table_name='parent',before_row={**a,'value':'wrong'},after_row=None)])
         self.assertEqual(self.c.execute('SELECT count(*) AS n FROM pg_temp.serving_page_metadata').fetchone()['n'],0)
         self.assertEqual(self.c.execute('SELECT count(*) AS n FROM parent').fetchone()['n'],0)
+
+    def test_replay_primary_key_lookup_uses_index_on_large_family(self):
+        self.c.execute('CREATE TABLE large_family(id bigint PRIMARY KEY,value text)')
+        self.c.execute("INSERT INTO large_family SELECT n,'payload' FROM generate_series(1,500000) n")
+        self.c.execute('ANALYZE large_family')
+        before={'id':1,'value':'payload'}
+        with self.c.transaction():
+            self.delta(1,'large_family',before,{**before,'value':None})
+            predicate=self.c.execute("SELECT pk_predicate FROM pg_temp.serving_page_metadata WHERE table_name='large_family'").fetchone()['pk_predicate']
+            plan=self.c.execute(sql.SQL('EXPLAIN (FORMAT JSON) SELECT to_jsonb(t) FROM large_family t,jsonb_populate_record(NULL::large_family,%s) k WHERE {}').format(sql.SQL(predicate)),(Jsonb(before),)).fetchone()['QUERY PLAN']
+            self.assertIn('large_family_pkey',str(plan))
+            self.assertIn('Index Cond',str(plan))
+        self.delta(2,'large_family',{**before,'value':None},None)
+        self.assertIsNone(self.c.execute('SELECT * FROM large_family WHERE id=1').fetchone())
+
+    def test_primary_key_include_nullable_column_is_not_a_key(self):
+        self.c.execute('CREATE TABLE covered_pk(id integer,note text,PRIMARY KEY(id) INCLUDE(note))')
+        before={'id':1,'note':None};after={'id':1,'note':'updated'}
+        self.delta(1,'covered_pk',None,before)
+        self.delta(2,'covered_pk',before,after)
+        self.assertEqual(self.c.execute('SELECT * FROM covered_pk').fetchone(),after)
+        self.delta(3,'covered_pk',after,None)
+        self.assertIsNone(self.c.execute('SELECT * FROM covered_pk').fetchone())
+
+    def test_composite_key_change_null_values_and_null_key_rollback(self):
+        self.c.execute('CREATE TABLE composite_key(a integer,b text,value text,PRIMARY KEY(a,b))')
+        before={'a':1,'b':'old','value':None};after={'a':2,'b':'new','value':None}
+        self.delta(1,'composite_key',None,before)
+        self.delta(2,'composite_key',before,after)
+        self.assertEqual(self.c.execute('SELECT * FROM composite_key').fetchone(),after)
+        with self.assertRaises(psycopg.errors.NotNullViolation):
+            self.delta(3,'composite_key',after,{**after,'a':None})
+        self.assertEqual(self.c.execute('SELECT * FROM composite_key').fetchone(),after)
+        self.assertEqual(self.c.execute('SELECT delta_cursor FROM serving_v2.bank').fetchone()['delta_cursor'],2)
+        self.delta(3,'composite_key',after,None)
+        self.assertIsNone(self.c.execute('SELECT * FROM composite_key').fetchone())
+
+    def test_genesis_lookup_uses_index_and_preserves_exact_hex_matching(self):
+        self.c.execute('CREATE TABLE covenants(genesis_txid bytea)')
+        self.c.execute("INSERT INTO covenants SELECT decode(lpad(to_hex(n),64,'0'),'hex') FROM generate_series(1,60000) n")
+        self.c.execute('INSERT INTO covenants VALUES(%s),(%s)',(bytes.fromhex('ab'*32),b''))
+        self.c.execute('CREATE INDEX genesis_lookup ON covenants(genesis_txid) WHERE genesis_txid IS NOT NULL; ANALYZE covenants')
+        evidence=[{'transaction_id':v} for v in ['ab'*32,'AB'*32,'not-hex','a','',None]]+[{}]
+        with self.c.cursor() as writer:
+            writer.executemany("INSERT INTO shadow_v2.steps VALUES(7,%s,'apply',%s)",[(i,Jsonb(v)) for i,v in enumerate(evidence)])
+        self.c.execute('ANALYZE shadow_v2.steps')
+        old="encode(c.genesis_txid,'hex')=s.evidence->>'transaction_id'"
+        query="SELECT s.ordinal FROM shadow_v2.steps s WHERE s.plan_id=7 AND EXISTS(SELECT 1 FROM covenants c WHERE {}) ORDER BY s.ordinal"
+        self.assertEqual(self.c.execute(query.format(GENESIS_MATCH)).fetchall(),self.c.execute(query.format(old)).fetchall())
+        self.assertEqual(self.c.execute(query.format(GENESIS_MATCH)).fetchall(),[{'ordinal':0},{'ordinal':4}])
+        plan=self.c.execute('EXPLAIN (FORMAT JSON) '+query.format(GENESIS_MATCH)).fetchone()['QUERY PLAN']
+        self.assertIn('genesis_lookup',str(plan))
+        self.assertIn('Index Cond',str(plan))
 
     def test_paged_proof_transfer_retry_and_late_error_rollback(self):
         source=ServingBank()
