@@ -349,8 +349,6 @@ async fn main() -> Result<()> {
                 let installed:bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetch_one(&pool).await?;
                 ensure!(installed,"run migrate-direct-sync before enabling SHADOW_SYNC_REST_URL");
             }
-            let installed:bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetch_one(&pool).await?;
-            if installed {sqlx::query("UPDATE shadow_v2.control SET direct_sync_enabled=$1").bind(sync_rest.is_some()).execute(&pool).await?;}
             let mut direct_preparer=sync_rest.map(|rest|direct_sync::PreparedDirect::spawn(pool.clone(),rest,cli.network.clone(),wrpc_url.clone(),confirmations));
             let mut direct_turn=true;
             let mut sync_listener = sqlx::postgres::PgListener::connect(&cli.database_url).await?;
@@ -364,7 +362,7 @@ async fn main() -> Result<()> {
                 let outcome = tokio::select! {
                     result=async {
                         if direct_sync::tick(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,direct_preparer.as_mut(),direct_turn).await? { return Ok(()); }
-                        cycle(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,&mut batch_hint).await
+                        cycle(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,&mut batch_hint,direct_preparer.is_some()).await
                     }=>result,
                     _=tokio::signal::ctrl_c()=>break,
                 };
@@ -689,9 +687,10 @@ async fn cycle(
     endpoint: &str,
     confirmations: u64,
     batch_hint: &mut ShadowBatchHint,
+    direct_sync_enabled: bool,
 ) -> Result<()> {
-    let (active, hash, score, ready, revision): (Option<i64>, Vec<u8>, i64, bool, i64) = sqlx::query_as(
-        "SELECT active_plan,checkpoint_hash,checkpoint_score,ready,revision FROM shadow_v2.control",
+    let (active, hash, score, ready, revision, advertised): (Option<i64>, Vec<u8>, i64, bool, i64, bool) = sqlx::query_as(
+        "SELECT active_plan,checkpoint_hash,checkpoint_score,ready,revision,COALESCE(to_jsonb(c)->>'direct_sync_enabled'='true',false) FROM shadow_v2.control c",
     )
     .fetch_one(pool)
     .await?;
@@ -713,7 +712,7 @@ async fn cycle(
             .await?;
         match prepared {
             Some(mut plan) => {direct_sync::reconcile_prepared(pool,&mut plan).await?;Some(plan)},
-            None if !ready => Some(tn12_indexer_crawl::shadow_source::ShadowPlan {
+            None if !ready || advertised != direct_sync_enabled => Some(tn12_indexer_crawl::shadow_source::ShadowPlan {
                 target: ChainAnchor {
                     network: network.into(),
                     block_hash: hex::encode(&hash),
@@ -769,7 +768,7 @@ async fn cycle(
             .await?;
     }
     coordination.commit().await?;
-    apply_plan(url, pool, network, epoch, plan, Some(endpoint)).await
+    apply_plan_with_sync_mode(url, pool, network, epoch, plan, Some(endpoint), Some(direct_sync_enabled)).await
 }
 
 async fn apply_plan(
@@ -779,6 +778,13 @@ async fn apply_plan(
     epoch: i64,
     plan: i64,
     endpoint: Option<&str>,
+) -> Result<()> {
+    apply_plan_with_sync_mode(url, pool, network, epoch, plan, endpoint, None).await
+}
+
+async fn apply_plan_with_sync_mode(
+    url: &str, pool: &PgPool, network: &str, epoch: i64, plan: i64,
+    endpoint: Option<&str>, direct_sync_enabled: Option<bool>,
 ) -> Result<()> {
     let (status, cursor, count): (String, i64, i64) =
         sqlx::query_as("SELECT status,cursor,step_count FROM shadow_v2.plans WHERE id=$1")
@@ -855,7 +861,7 @@ async fn apply_plan(
         direct_sync::verify_for_publication(&mut tx,network,endpoint,plan).await?;
         tx.commit().await?;
     }
-    shadow::release_repaired_plan(pool, epoch, plan).await?;
+    shadow::release_repaired_plan_with_sync_mode(pool, epoch, plan, direct_sync_enabled).await?;
     let ready: bool = sqlx::query_scalar("SELECT ready FROM shadow_v2.control").fetch_one(pool).await?;
     tracing::info!(epoch, plan, steps = count, ready, "shadow generation committed");
     Ok(())

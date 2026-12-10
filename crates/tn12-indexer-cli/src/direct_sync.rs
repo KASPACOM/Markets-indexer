@@ -21,7 +21,10 @@ impl PreparedDirect {
         let (body, anchor, prepared_at) = self.ready.try_recv().ok()?;
         // Immutable evidence can wait behind a long historical plan. Publication
         // rechecks node membership while fenced, so age alone must not starve it.
-        tracing::debug!(wait_ms = prepared_at.elapsed().as_millis(), "direct evidence admitted for fresh verification");
+        tracing::debug!(
+            wait_ms = prepared_at.elapsed().as_millis(),
+            "direct evidence admitted for fresh verification"
+        );
         Some((body, anchor))
     }
     pub fn spawn(
@@ -79,6 +82,7 @@ pub async fn tick(
     prepared: Option<&mut PreparedDirect>,
     allow_request: bool,
 ) -> Result<bool> {
+    let direct_sync_enabled = prepared.is_some();
     let (active,installed):(Option<i64>,bool)=sqlx::query_as("SELECT active_plan,to_regclass('shadow_v2.direct_sync') IS NOT NULL FROM shadow_v2.control").fetch_one(pool).await?;
     if active.is_some() || !installed {
         return Ok(false);
@@ -116,7 +120,16 @@ pub async fn tick(
             let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,checkpoint_hash,checkpoint_score,ARRAY['ingestor','projection'],$2) FROM shadow_v2.control")
                 .bind(epoch).bind(serde_json::json!(steps)).fetch_one(&mut *tx).await?;
             tx.commit().await?;
-            apply_plan(url, pool, network, epoch, plan, Some(endpoint)).await?;
+            apply_plan_with_sync_mode(
+                url,
+                pool,
+                network,
+                epoch,
+                plan,
+                Some(endpoint),
+                Some(direct_sync_enabled),
+            )
+            .await?;
             return Ok(true);
         }
     }
@@ -145,7 +158,16 @@ pub async fn tick(
     };
     // Effects are durable, but no receipt or query can see them as verified
     // until the normal projector, publication and release complete.
-    apply_plan(url, pool, network, epoch, plan, Some(endpoint)).await?;
+    apply_plan_with_sync_mode(
+        url,
+        pool,
+        network,
+        epoch,
+        plan,
+        Some(endpoint),
+        Some(direct_sync_enabled),
+    )
+    .await?;
     Ok(true)
 }
 
@@ -166,7 +188,8 @@ pub async fn verify_for_publication(
         return Ok(());
     }
     let ahead: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.direct_sync)")
-        .fetch_one(&mut **tx).await?;
+        .fetch_one(&mut **tx)
+        .await?;
     if endpoint.is_none() && !ahead {
         // Ordinary offline replay keeps its existing archive verification contract.
         return Ok(());
@@ -289,13 +312,25 @@ mod tests {
     #[tokio::test]
     async fn prepared_direct_survives_a_long_historical_plan() {
         let (sender, ready) = tokio::sync::mpsc::channel(1);
-        let mut preparing = PreparedDirect { ready, task: tokio::spawn(std::future::pending()) };
+        let mut preparing = PreparedDirect {
+            ready,
+            task: tokio::spawn(std::future::pending()),
+        };
         let body: tn12_indexer_core::RestTransaction = serde_json::from_value(json!({
             "transaction_id":"11".repeat(32), "inputs":[], "outputs":[], "is_accepted":true
-        })).unwrap();
-        sender.send((body, json!({"hash":"22".repeat(32)}),
-            std::time::Instant::now() - Duration::from_secs(60))).await.unwrap();
-        let (body, anchor) = preparing.take().expect("long catch-up must not discard direct evidence");
+        }))
+        .unwrap();
+        sender
+            .send((
+                body,
+                json!({"hash":"22".repeat(32)}),
+                std::time::Instant::now() - Duration::from_secs(60),
+            ))
+            .await
+            .unwrap();
+        let (body, anchor) = preparing
+            .take()
+            .expect("long catch-up must not discard direct evidence");
         assert_eq!(body.transaction_id, "11".repeat(32));
         assert_eq!(anchor["hash"], "22".repeat(32));
         assert!(preparing.take().is_none());

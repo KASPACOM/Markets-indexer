@@ -138,6 +138,27 @@ async fn direct_sync_bad_transaction_does_not_leave_an_active_plan(pool: PgPool)
         .unwrap();
     assert_eq!(active, None);
     body.is_accepted = true;
+    sqlx::query("UPDATE shadow_v2.control SET source_validated=false")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = writer
+        .admit_shadow_direct("test", &body, &anchor(&body))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("admitted source state"));
+    let active: Option<i64> = sqlx::query_scalar("SELECT active_plan FROM shadow_v2.control")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        active, None,
+        "an unvalidated seed must remain available for normal activation"
+    );
+    sqlx::query("UPDATE shadow_v2.control SET source_validated=true")
+        .execute(&pool)
+        .await
+        .unwrap();
     writer
         .admit_shadow_direct("test", &body, &anchor(&body))
         .await
@@ -286,4 +307,74 @@ async fn direct_effect_commit_resumes_after_owner_loss_without_duplicate_effects
         .await
         .unwrap();
     assert_eq!(count, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn sync_mode_belongs_to_the_writer_releasing_the_generation(pool: PgPool) {
+    setup(&pool).await;
+    for (owner, enabled, generation) in [("direct", true, 1i64), ("history", false, 2)] {
+        let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire($1)")
+            .bind(owner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,checkpoint_hash,checkpoint_score,ARRAY['ingestor','projection'],'[]') FROM shadow_v2.control")
+            .bind(epoch).fetch_one(&pool).await.unwrap();
+        assert!(sqlx::query("SELECT shadow_v2.acquire('competitor')")
+            .execute(&pool)
+            .await
+            .is_err());
+        assert!(shadow::release_repaired_plan_with_sync_mode(
+            &pool,
+            epoch + 1,
+            plan,
+            Some(enabled)
+        )
+        .await
+        .is_err());
+        let before: (bool, i64) =
+            sqlx::query_as("SELECT direct_sync_enabled,generation FROM shadow_v2.control")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            before,
+            (!enabled, generation - 1),
+            "failed acquisition or stale release must not change advertised mode"
+        );
+        for consumer in ["ingestor", "projection"] {
+            sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
+                .bind(epoch)
+                .bind(plan)
+                .bind(consumer)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("SELECT shadow_v2.publish($1,$2,(SELECT revision FROM shadow_v2.control))")
+            .bind(epoch)
+            .bind(plan)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sealed: (bool, i64) =
+            sqlx::query_as("SELECT direct_sync_enabled,generation FROM shadow_v2.control")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            sealed, before,
+            "mode remains attached to the preceding generation until release"
+        );
+        shadow::release_repaired_plan_with_sync_mode(&pool, epoch, plan, Some(enabled))
+            .await
+            .unwrap();
+        let after: (bool, i64, Option<i64>) = sqlx::query_as(
+            "SELECT direct_sync_enabled,generation,active_plan FROM shadow_v2.control",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(after, (enabled, generation, None));
+    }
 }
