@@ -197,6 +197,7 @@ async fn main() -> Result<()> {
         Command::PrepareRepairs { once } => split_repair::prepare(&pool,&cli.network,once).await?,
         Command::MigrateSplit => {
             let mut tx = pool.begin().await?;
+            sqlx::query("SELECT 1 FROM shadow_v2.control FOR UPDATE").execute(&mut *tx).await?;
             let installed:bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetch_one(&mut *tx).await?;
             if installed {
                 let outstanding:i64=sqlx::query_scalar("SELECT count(*) FROM shadow_v2.direct_sync").fetch_one(&mut *tx).await?;
@@ -350,6 +351,7 @@ async fn main() -> Result<()> {
             }
             let installed:bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetch_one(&pool).await?;
             if installed {sqlx::query("UPDATE shadow_v2.control SET direct_sync_enabled=$1").bind(sync_rest.is_some()).execute(&pool).await?;}
+            let mut direct_preparer=sync_rest.map(|rest|direct_sync::PreparedDirect::spawn(pool.clone(),rest,cli.network.clone(),wrpc_url.clone(),confirmations));
             let mut direct_turn=true;
             let mut sync_listener = sqlx::postgres::PgListener::connect(&cli.database_url).await?;
             sync_listener.listen("shadow_v2_tx_sync").await?;
@@ -361,7 +363,7 @@ async fn main() -> Result<()> {
                 // remain unavailable until a new owner verifies and resumes them.
                 let outcome = tokio::select! {
                     result=async {
-                        if direct_sync::tick(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,sync_rest.as_ref(),direct_turn).await? { return Ok(()); }
+                        if direct_sync::tick(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,direct_preparer.as_mut(),direct_turn).await? { return Ok(()); }
                         cycle(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,&mut batch_hint).await
                     }=>result,
                     _=tokio::signal::ctrl_c()=>break,

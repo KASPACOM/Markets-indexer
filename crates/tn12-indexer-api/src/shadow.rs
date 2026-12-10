@@ -300,7 +300,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
                 .into_response();
         };
         let covered = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events WHERE txid=$1)",
+            "SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e WHERE e.txid=$1 AND e.kind='accepted' AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events r WHERE r.kind='removed' AND r.block_hash=e.block_hash AND (r.plan_id,r.cursor)>(e.plan_id,e.cursor)))",
         )
         .bind(id)
         .fetch_one(&mut *tx)

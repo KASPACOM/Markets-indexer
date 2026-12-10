@@ -48,6 +48,12 @@ impl PgPersister {
                 && anchor["time"].as_u64() == body.accepting_block_time,
             "direct anchor mismatch"
         );
+        let conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.direct_sync d CROSS JOIN LATERAL jsonb_array_elements(d.identity->'inputs') old_input CROSS JOIN jsonb_array_elements($2::jsonb->'inputs') new_input WHERE d.txid<>$1 AND old_input->>0=new_input->>0 AND old_input->>1=new_input->>1)")
+            .bind(hex::decode(&body.transaction_id)?).bind(body.recovery_identity()).fetch_one(&mut *conn).await?;
+        anyhow::ensure!(
+            !conflict,
+            "direct sync awaits conflicting ahead acceptance reconciliation"
+        );
         let mut evidence = serde_json::to_value(body)?;
         evidence["_direct_sync"] = Value::Bool(true);
         let plan: i64 = sqlx::query_scalar(

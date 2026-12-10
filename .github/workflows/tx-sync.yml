@@ -24,6 +24,7 @@ jobs:
         options: --health-cmd="pg_isready -U shadow_test" --health-interval=5s --health-timeout=5s --health-retries=10
     env:
       DATABASE_URL: postgresql://shadow_test:shadow_test@127.0.0.1:5432/postgres
+      SHADOW_PG_BIN: /tmp/shadow-pg-client
       SHADOW_TEST_ADMIN_DSN: postgresql://shadow_test:shadow_test@127.0.0.1:5432/postgres
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -33,6 +34,12 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
+      - name: Match PostgreSQL clients to the test server
+        run: |
+          mkdir -p "$SHADOW_PG_BIN"
+          for tool in pg_dump pg_restore psql; do
+            docker cp '${{ job.services.postgres.id }}:/usr/lib/postgresql/16/bin/'"$tool" "$SHADOW_PG_BIN/$tool"
+          done
       - run: pip install -r scripts/shadow-v2/requirements.txt
       - run: python scripts/shadow-v2/test_tx_sync.py
       - run: python scripts/shadow-v2/test_direct_sync.py

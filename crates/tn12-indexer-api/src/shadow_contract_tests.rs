@@ -1041,12 +1041,18 @@ async fn fresh_dev_sync_distinguishes_decoded_deferred_and_removed(pool: PgPool)
         .unwrap();
     let plan: i64 = sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],3,0) RETURNING id")
         .bind(vec![1u8;32]).fetch_one(&pool).await.unwrap();
-    for id in 1u8..=3 {
+    for id in 1u8..=4 {
         sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,10,10,'{}',1000,$2,1000)")
             .bind(vec![id;32]).bind(id != 3).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) VALUES($1,$2,'accepted',$3,$3)")
             .bind(plan).bind(i64::from(id)-1).bind(vec![id;32]).execute(&pool).await.unwrap();
     }
+    let removed:i64=sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],1,0) RETURNING id").bind(vec![4u8;32]).fetch_one(&pool).await.unwrap();
+    sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,block_hash) VALUES($1,0,'removed',$2)").bind(removed).bind(vec![4u8;32]).execute(&pool).await.unwrap();
+    // Restoring this block's header for another direct TX must not resurrect
+    // the revoked processing receipt for TX 4.
+    let restored:i64=sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],1,0) RETURNING id").bind(vec![4u8;32]).fetch_one(&pool).await.unwrap();
+    sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) VALUES($1,0,'accepted',$2,$3)").bind(restored).bind(vec![5u8;32]).bind(vec![4u8;32]).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO indexer_deferred_decodes(txid,block_hash,blue_score,covenant_ids,raw_transaction,reason,status) VALUES($1,$1,10,'{}','{}','missing preimage','pending')")
         .bind(vec![2u8;32]).execute(&pool).await.unwrap();
     sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,source_checked_at=clock_timestamp(),checkpoint_hash=$1,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
@@ -1069,6 +1075,8 @@ async fn fresh_dev_sync_distinguishes_decoded_deferred_and_removed(pool: PgPool)
         (1u8, StatusCode::OK, true, true),
         (2, StatusCode::ACCEPTED, true, false),
         (3, StatusCode::ACCEPTED, false, false),
+        (4, StatusCode::ACCEPTED, false, false),
+        (5, StatusCode::OK, true, true),
     ] {
         let response = app
             .clone()
