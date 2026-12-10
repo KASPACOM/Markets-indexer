@@ -3,7 +3,11 @@ use anyhow::{ensure, Context, Result};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::time::Duration;
 
-pub const MIGRATION: &str = include_str!("../shadow-migrations/001_coordination.sql");
+pub const MIGRATION: &str = concat!(
+    include_str!("../shadow-migrations/001_coordination.sql"),
+    "\n",
+    include_str!("../shadow-migrations/003_tx_sync.sql")
+);
 
 /// A serving bank never carries canonical write authority or full journal data.
 pub async fn verify_serving(pool: &PgPool, network: &str, instance_id: &str) -> Result<()> {
@@ -182,4 +186,27 @@ pub async fn release_repaired_plan(pool: &PgPool, epoch: i64, plan: i64) -> Resu
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// Clear expired/published requests between canonical cycles. A pending hint
+/// changes scheduling only; it never changes the canonical mutation path.
+pub async fn pending_tx_sync(pool: &PgPool) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout='2s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL lock_timeout='350ms'")
+        .execute(&mut *tx)
+        .await?;
+    let published: bool =
+        sqlx::query_scalar("SELECT ready AND active_plan IS NULL FROM shadow_v2.control FOR SHARE")
+            .fetch_one(&mut *tx)
+            .await?;
+    sqlx::query("DELETE FROM shadow_v2.tx_sync_requests r WHERE expires_at<=clock_timestamp() OR ($1 AND EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN public.blocks b ON b.hash=e.block_hash WHERE e.txid=r.txid AND e.kind='accepted' AND b.is_chain_block) AND NOT EXISTS(SELECT 1 FROM public.indexer_deferred_decodes d WHERE d.txid=r.txid AND d.status='pending'))")
+        .bind(published).execute(&mut *tx).await?;
+    let pending = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.tx_sync_requests)")
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(pending)
 }

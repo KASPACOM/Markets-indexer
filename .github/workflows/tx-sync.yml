@@ -1,0 +1,56 @@
+name: Transaction sync regression
+on:
+  pull_request:
+    branches: [develop, 'docs/tx-sync-audit-gaps', 'feat/shadow-live-tx-sync']
+    paths:
+      - 'crates/**'
+      - 'scripts/shadow-v2/*tx_sync*'
+      - '.github/workflows/tx-sync.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tx-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+        env:
+          POSTGRES_USER: shadow_test
+          POSTGRES_PASSWORD: shadow_test
+          POSTGRES_DB: postgres
+        ports: ['5432:5432']
+        options: --health-cmd="pg_isready -U shadow_test" --health-interval=5s --health-timeout=5s --health-retries=10
+    env:
+      DATABASE_URL: postgresql://shadow_test:shadow_test@127.0.0.1:5432/postgres
+      SHADOW_TEST_ADMIN_DSN: postgresql://shadow_test:shadow_test@127.0.0.1:5432/postgres
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: pip install -r scripts/shadow-v2/requirements.txt
+      - run: python scripts/shadow-v2/test_tx_sync.py
+      - run: python scripts/ci/verify_import.py
+      - run: echo "SHADOW_DECODER_REVISION=$(cat decoder-compatibility.txt)" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: cargo test --locked -p tn12-indexer-api --bin tn12-indexer-api fresh_dev_sync -- --nocapture
+      - run: cargo test --locked -p tn12-indexer-api --bin tn12-indexer-api shadow_contract_tests
+      - run: cargo test --locked -p tn12-indexer-cli --bin tn10-shadow-indexer
+      - name: Record tested revisions
+        if: always()
+        run: |
+          git rev-parse HEAD > tested-sha.txt
+          echo '${{ github.event.pull_request.head.sha }}' >> tested-sha.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: tx-sync-tested-revisions
+          path: tested-sha.txt

@@ -319,6 +319,10 @@ async fn main() -> Result<()> {
                 SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
             );
             let mut batch_hint = ShadowBatchHint::new(batch_blocks)?;
+            // Dedicated LISTEN connection: notifications only shorten idle sleep.
+            // Durable queue polling survives lost notifications and restarts.
+            let mut sync_listener = sqlx::postgres::PgListener::connect(&cli.database_url).await?;
+            sync_listener.listen("shadow_v2_tx_sync").await?;
             let mut delay = poll_ms;
             let mut repair_cursor = 0i64;
             let mut last_repair = std::time::Instant::now();
@@ -329,6 +333,7 @@ async fn main() -> Result<()> {
                     result=cycle(&cli.database_url,&pool,&owner,&cli.network,&wrpc_url,confirmations,&mut batch_hint)=>result,
                     _=tokio::signal::ctrl_c()=>break,
                 };
+                let cycle_succeeded = outcome.is_ok();
                 match outcome {
                     Ok(()) => {
                         delay = poll_ms;
@@ -357,7 +362,32 @@ async fn main() -> Result<()> {
                 if once {
                     break;
                 }
-                tokio::select! { _=tokio::time::sleep(Duration::from_millis(delay))=>{}, _=tokio::signal::ctrl_c()=>break }
+                if cycle_succeeded {
+                    let mut sleep_ms = delay;
+                    match shadow::pending_tx_sync(&pool).await {
+                        Ok(true) => sleep_ms = 100,
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(error=%error,"sync queue unavailable; continuing normal ingestion")
+                        }
+                    }
+                    if wait_after_cycle(Duration::from_millis(sleep_ms), true, async {
+                        sync_listener.recv().await.map(|_| ())
+                    })
+                    .await
+                    {
+                        break;
+                    }
+                } else {
+                    // Requests cannot bypass source/integrity error backoff.
+                    if wait_after_cycle(Duration::from_millis(delay), false, async {
+                        sync_listener.recv().await.map(|_| ())
+                    })
+                    .await
+                    {
+                        break;
+                    }
+                }
             }
         }
         Command::Init | Command::FreshDev { .. } | Command::ProjectServing => unreachable!(),
@@ -589,6 +619,30 @@ async fn verify_current_plan(
     sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp(),heartbeat_at=clock_timestamp() WHERE active_plan=$1")
         .bind(plan).execute(&mut **tx).await?;
     Ok(())
+}
+
+/// Returns true only for shutdown. Failed cycles never poll notification input.
+async fn wait_after_cycle(
+    delay: Duration,
+    succeeded: bool,
+    wake: impl std::future::Future<Output = std::result::Result<(), sqlx::Error>>,
+) -> bool {
+    let wait = async {
+        if !succeeded {
+            tokio::time::sleep(delay).await;
+        } else {
+            tokio::select! {
+                _=tokio::time::sleep(delay)=>{},
+                notification=wake=>{
+                    if let Err(error)=notification {
+                        tracing::warn!(error=%error,"sync wake failed; falling back to polling");
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! { _=wait=>false, _=tokio::signal::ctrl_c()=>true }
 }
 
 async fn cycle(
@@ -1045,4 +1099,31 @@ async fn repair_funding(
     tx.commit().await?;
     apply_plan(url, pool, network, epoch, plan, Some(endpoint)).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod sync_scheduling_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn notifications_cannot_shorten_failed_cycle_backoff() {
+        let started = std::time::Instant::now();
+        let stopped = wait_after_cycle(Duration::from_millis(100), false, async {
+            panic!("failed cycle must not poll notification input");
+        })
+        .await;
+        assert!(!stopped);
+        assert!(started.elapsed() >= Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn notification_wakes_successful_cycle_before_normal_poll() {
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_after_cycle(Duration::from_secs(60), true, async { Ok(()) }),
+        )
+        .await
+        .unwrap();
+        assert!(!stopped);
+    }
 }
