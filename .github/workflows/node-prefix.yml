@@ -1,0 +1,66 @@
+name: TN10 node confirmation prefix
+on:
+  pull_request:
+    branches: [develop]
+    paths: ['deploy/tn10-node/**', '.github/workflows/node-prefix.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: node-prefix-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  node:
+    # DEV is Debian 12 / glibc 2.36. Build against the older 2.35 floor.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: kaspanet/rusty-kaspa
+          ref: 01b532e8b553523216471682649693af92f0fd16
+          path: node
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
+        with:
+          toolchain: 1.95.0
+      - run: sudo apt-get update && sudo apt-get install -y clang libclang-dev llvm-dev pkg-config libssl-dev protobuf-compiler
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: node
+          key: tn10-node-prefix
+          cache-on-failure: true
+      - name: Apply exact reviewed patch
+        run: |
+          test "$(git -C node rev-parse HEAD)" = 01b532e8b553523216471682649693af92f0fd16
+          git -C node apply --check ../deploy/tn10-node/confirmed-prefix.patch
+          git -C node apply ../deploy/tn10-node/confirmed-prefix.patch
+      - run: cargo test --locked -p kaspa-rpc-service confirmed_prefix
+        working-directory: node
+      - run: cargo build --locked --release --bin kaspad
+        working-directory: node
+      - name: Record release provenance
+        run: |
+          mkdir node-artifact
+          cp node/target/release/kaspad node-artifact/
+          python3 - <<'PY'
+          import subprocess
+          # Upstream kaspad/src/args.rs intentionally exits 1 after version output.
+          result = subprocess.run(['node-artifact/kaspad','--version'], capture_output=True, text=True)
+          assert result.returncode == 1 and result.stdout.strip() == 'kaspad 2.1.0', result
+          print(result.stdout.strip())
+          PY
+          git rev-parse HEAD > node-artifact/reviewed-sha.txt
+          git -C node rev-parse HEAD > node-artifact/upstream-sha.txt
+          sha256sum deploy/tn10-node/confirmed-prefix.patch > node-artifact/patch.sha256
+          sha256sum node-artifact/kaspad > node-artifact/binary.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tn10-node-prefix-${{ github.sha }}
+          path: node-artifact/
+          retention-days: 7

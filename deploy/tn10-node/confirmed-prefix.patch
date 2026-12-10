@@ -1,0 +1,183 @@
+diff --git a/rpc/service/src/lib.rs b/rpc/service/src/lib.rs
+index 6d5e825..a58e581 100644
+--- a/rpc/service/src/lib.rs
++++ b/rpc/service/src/lib.rs
+@@ -1,3 +1,4 @@
+ pub mod collector;
++mod confirmed_prefix;
+ pub mod converter;
+ pub mod service;
+diff --git a/rpc/service/src/service.rs b/rpc/service/src/service.rs
+index 2b2f6f0..7c172eb 100644
+--- a/rpc/service/src/service.rs
++++ b/rpc/service/src/service.rs
+@@ -747,18 +747,19 @@ NOTE: This error usually indicates an RPC conversion error between the node and
+         {
+             let sink_blue_score = session.async_get_sink_blue_score().await;
+ 
+-            while !virtual_chain_batch.added.is_empty() {
+-                let vc_last_accepted_block_hash = virtual_chain_batch.added.last().unwrap();
+-                let vc_last_accepted_block = session.async_get_block(*vc_last_accepted_block_hash).await?;
+-
+-                let distance = sink_blue_score.saturating_sub(vc_last_accepted_block.header.blue_score);
+-
+-                if distance > min_confirmation_count {
+-                    break;
+-                }
+-
+-                virtual_chain_batch.added.pop();
+-            }
++            // Confirmation filtering needs blue scores, never transaction bodies.
++            let confirmed = crate::confirmed_prefix::confirmed_prefix_len(
++                virtual_chain_batch.added.len(),
++                sink_blue_score,
++                min_confirmation_count,
++                |index| {
++                    let hash = virtual_chain_batch.added[index];
++                    let session = &session;
++                    async move { session.async_get_header(hash).await.map(|header| header.blue_score) }
++                },
++            )
++            .await?;
++            virtual_chain_batch.added.truncate(confirmed);
+         }
+ 
+         let accepted_transaction_ids = if request.include_accepted_transaction_ids {
+@@ -1389,18 +1390,19 @@ NOTE: This error usually indicates an RPC conversion error between the node and
+         {
+             let sink_blue_score = session.async_get_sink_blue_score().await;
+ 
+-            while !chain_path.added.is_empty() {
+-                let vc_last_accepted_block_hash = chain_path.added.last().unwrap();
+-                let vc_last_accepted_block = session.async_get_block(*vc_last_accepted_block_hash).await?;
+-
+-                let distance = sink_blue_score.saturating_sub(vc_last_accepted_block.header.blue_score);
+-
+-                if distance > min_confirmation_count {
+-                    break;
+-                }
+-
+-                chain_path.added.pop();
+-            }
++            // Confirmation filtering needs blue scores, never transaction bodies.
++            let confirmed = crate::confirmed_prefix::confirmed_prefix_len(
++                chain_path.added.len(),
++                sink_blue_score,
++                min_confirmation_count,
++                |index| {
++                    let hash = chain_path.added[index];
++                    let session = &session;
++                    async move { session.async_get_header(hash).await.map(|header| header.blue_score) }
++                },
++            )
++            .await?;
++            chain_path.added.truncate(confirmed);
+         }
+ 
+         let chain_blocks_accepted_transactions = self
+diff --git a/rpc/service/src/confirmed_prefix.rs b/rpc/service/src/confirmed_prefix.rs
+new file mode 100644
+index 0000000..a26f950
+--- /dev/null
++++ b/rpc/service/src/confirmed_prefix.rs
+@@ -0,0 +1,100 @@
++//! Find the confirmed prefix of an ordered selected-parent chain using headers.
++//! Blue score increases along this chain, so unconfirmed entries form a suffix.
++use std::future::Future;
++
++pub(crate) async fn confirmed_prefix_len<F, Fut, E>(
++    len: usize,
++    sink_score: u64,
++    confirmations: u64,
++    mut score_at: F,
++) -> Result<usize, E>
++where
++    F: FnMut(usize) -> Fut,
++    Fut: Future<Output = Result<u64, E>>,
++{
++    if len == 0 {
++        return Ok(0);
++    }
++    // The usual case is a fully confirmed page. Preserve its one-read cost.
++    if sink_score.saturating_sub(score_at(len - 1).await?) > confirmations {
++        return Ok(len);
++    }
++    let (mut low, mut high) = (0, len - 1);
++    while low < high {
++        let mid = low + (high - low) / 2;
++        if sink_score.saturating_sub(score_at(mid).await?) > confirmations {
++            low = mid + 1;
++        } else {
++            high = mid;
++        }
++    }
++    Ok(low)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{
++        cell::Cell,
++        task::{Context, Poll, Waker},
++    };
++
++    // Test futures use ready in-memory headers; no executor or node is needed.
++    fn ready<F: Future>(future: F) -> F::Output {
++        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
++            Poll::Ready(value) => value,
++            Poll::Pending => panic!("fixture unexpectedly yielded"),
++        }
++    }
++
++    #[test]
++    fn confirmed_prefix_matches_original_reverse_scan() {
++        for len in 0..64 {
++            let scores: Vec<_> = (0..len).map(|i| (i * 3) as u64).collect();
++            for sink in [0, 1, 50, 100, 200, u64::MAX] {
++                for confirmations in [0, 1, 10, 100, 200, u64::MAX] {
++                    let mut expected = len;
++                    while expected > 0 && sink.saturating_sub(scores[expected - 1]) <= confirmations {
++                        expected -= 1;
++                    }
++                    let actual =
++                        ready(confirmed_prefix_len(len, sink, confirmations, |i| std::future::ready(Ok::<_, ()>(scores[i])))).unwrap();
++                    assert_eq!(actual, expected);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn confirmed_prefix_large_discarded_suffix_needs_only_headers_in_logarithmic_count() {
++        let reads = Cell::new(0);
++        let actual = ready(confirmed_prefix_len(2480, 10_000, 9_995, |i| {
++            reads.set(reads.get() + 1);
++            std::future::ready(Ok::<_, ()>(i as u64 + 1))
++        }))
++        .unwrap();
++        assert_eq!(actual, 4);
++        assert!(reads.get() <= 13, "{} header reads", reads.get());
++    }
++
++    #[test]
++    fn confirmed_prefix_full_page_reads_only_last_header() {
++        let reads = Cell::new(0);
++        let actual = ready(confirmed_prefix_len(2480, 10_000, 10, |i| {
++            assert_eq!(i, 2479);
++            reads.set(reads.get() + 1);
++            std::future::ready(Ok::<_, ()>(i as u64 + 1))
++        }))
++        .unwrap();
++        assert_eq!(actual, 2480);
++        assert_eq!(reads.get(), 1);
++    }
++
++    #[test]
++    fn confirmed_prefix_propagates_header_failure() {
++        let result = ready(confirmed_prefix_len(2480, 10_000, 9_995, |i| {
++            std::future::ready(if i == 2479 { Ok(2480) } else { Err("missing header") })
++        }));
++        assert_eq!(result, Err("missing header"));
++    }
++}
