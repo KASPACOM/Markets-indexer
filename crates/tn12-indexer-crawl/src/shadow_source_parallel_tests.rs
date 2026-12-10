@@ -1,4 +1,4 @@
-async fn rolling_fixture(cache_budget: usize, expected: u8) {
+async fn rolling_fixture(cache_budget: usize, expected: u8, duplicate: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let next_requested = Arc::new(tokio::sync::Notify::new());
@@ -37,7 +37,11 @@ async fn rolling_fixture(cache_budget: usize, expected: u8) {
                                     .iter()
                                     .map(|h| RpcAcceptedTransactionIds {
                                         accepting_block_hash: *h,
-                                        accepted_transaction_ids: vec![],
+                                        accepted_transaction_ids: if duplicate && *h == hash(7) {
+                                            vec![hash(200)]
+                                        } else {
+                                            vec![]
+                                        },
                                     })
                                     .collect()
                             } else {
@@ -66,7 +70,27 @@ async fn rolling_fixture(cache_budget: usize, expected: u8) {
                                 released.store(true, Ordering::SeqCst);
                                 signal.notify_one();
                             }
-                            response(id, op, Serializable(GetBlockResponse { block: block(n) }))
+                            let mut body = block(n);
+                            if duplicate && (n == 2 || n == 3) && r.include_transactions {
+                                body.transactions.push(RpcTransaction {
+                                    version: 1,
+                                    inputs: vec![],
+                                    outputs: vec![],
+                                    lock_time: 0,
+                                    subnetwork_id: Default::default(),
+                                    gas: 0,
+                                    payload: vec![],
+                                    storage_mass: 0,
+                                    verbose_data: Some(RpcTransactionVerboseData {
+                                        transaction_id: hash(200),
+                                        hash: hash(200),
+                                        compute_mass: 0,
+                                        block_hash: hash(n),
+                                        block_time: u64::from(n) * 1000,
+                                    }),
+                                });
+                            }
+                            response(id, op, Serializable(GetBlockResponse { block: body }))
                         }
                         _ => panic!("unexpected RPC"),
                     };
@@ -100,6 +124,7 @@ async fn rolling_fixture(cache_budget: usize, expected: u8) {
         .as_array()
         .unwrap()
         .iter()
+        .filter(|s| s["kind"] == "anchor")
         .map(|s| s["evidence"]["hash"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(
@@ -109,14 +134,27 @@ async fn rolling_fixture(cache_budget: usize, expected: u8) {
             .collect::<Vec<_>>()
     );
     assert_eq!(source.body_sources.len(), 4);
+    if duplicate {
+        let tx = &plan.steps.as_array().unwrap().last().unwrap()["evidence"];
+        assert_eq!(tx["transaction_id"], hash(200).to_string());
+        assert_eq!(tx["block_hash"], json!([hash(2).to_string()]));
+        assert_eq!(tx["block_time"], 2000);
+        assert_eq!(tx["accepting_block_hash"], hash(7).to_string());
+        assert_eq!(tx["accepting_block_time"], 7000);
+    }
 }
 
 #[tokio::test]
 async fn shadow_rolling_fetch_starts_next_body_before_slow_peer_finishes() {
-    rolling_fixture(JOIN_CACHE_BYTES, 7).await;
+    rolling_fixture(JOIN_CACHE_BYTES, 7, false).await;
 }
 
 #[tokio::test]
 async fn shadow_rolling_eviction_drains_sockets_before_retrying_smaller_prefix() {
-    rolling_fixture(8192, 4).await;
+    rolling_fixture(8192, 4, false).await;
+}
+
+#[tokio::test]
+async fn shadow_rolling_duplicate_body_keeps_dispatch_order_provenance() {
+    rolling_fixture(JOIN_CACHE_BYTES, 7, true).await;
 }
