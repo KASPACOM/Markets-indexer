@@ -34,6 +34,7 @@ jobs:
         with:
           workspaces: node
           key: tn10-node-prefix
+          cache-on-failure: true
       - name: Apply exact reviewed patch
         run: |
           test "$(git -C node rev-parse HEAD)" = 01b532e8b553523216471682649693af92f0fd16
@@ -47,7 +48,13 @@ jobs:
         run: |
           mkdir node-artifact
           cp node/target/release/kaspad node-artifact/
-          node-artifact/kaspad --version
+          python3 - <<'PY'
+          import subprocess
+          # Upstream kaspad/src/args.rs intentionally exits 1 after version output.
+          result = subprocess.run(['node-artifact/kaspad','--version'], capture_output=True, text=True)
+          assert result.returncode == 1 and result.stdout.strip() == 'kaspad 2.1.0', result
+          print(result.stdout.strip())
+          PY
           git rev-parse HEAD > node-artifact/reviewed-sha.txt
           git -C node rev-parse HEAD > node-artifact/upstream-sha.txt
           sha256sum deploy/tn10-node/confirmed-prefix.patch > node-artifact/patch.sha256
