@@ -54,6 +54,7 @@ jobs:
     - run: python scripts/shadow-v2/test_serving_replay_role.py
     - run: python scripts/shadow-v2/test_serving_foreign_keys.py
     - run: python scripts/shadow-v2/test_serving_portfolio_undo.py
+    - run: python scripts/shadow-v2/test_serving_undo_batches.py
     - run: python scripts/shadow-v2/test_coordination.py
     - run: python scripts/shadow-v2/test_database_safety.py
     - run: python scripts/shadow-v2/test_direct_sync.py
