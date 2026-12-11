@@ -198,6 +198,17 @@ async fn waiting_readers_keep_admission_bounded_and_resume_after_publication(poo
     barrier.commit().await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(tasks.iter().all(|t| !t.is_finished()));
+    for _ in 0..32 {
+        tasks.push(tokio::spawn(dispatch(State(state.clone()), read("GET"))));
+    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while state.waiting.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(tasks.iter().all(|t| !t.is_finished()));
     for _ in 0..4 {
         let response = dispatch(State(state.clone()), read("GET")).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -213,7 +224,54 @@ async fn waiting_readers_keep_admission_bounded_and_resume_after_publication(poo
     for task in tasks {
         assert_eq!(task.await.unwrap().status(), StatusCode::OK);
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 36);
+    assert_eq!(state.admission.available_permits(), 4);
+    assert_eq!(state.waiting.available_permits(), 32);
+}
+
+#[sqlx::test(migrations = false)]
+async fn queued_reads_release_capacity_on_cancellation_and_deadline(pool: PgPool) {
+    fixture(&pool).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let state = state(&pool, calls.clone());
+    let active = state.admission.clone().acquire_many_owned(4).await.unwrap();
+    let task = tokio::spawn(dispatch(State(state.clone()), read("GET")));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while state.waiting.available_permits() != 31 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(state.waiting.available_permits(), 32);
+
+    let start = tokio::time::Instant::now();
+    let response =
+        dispatch_with_budget(state.clone(), read("HEAD"), Duration::from_millis(100)).await;
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(state.waiting.available_permits(), 32);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Mutations retain fail-fast admission and are never queued or replayed.
+    let response = tokio::time::timeout(
+        Duration::from_millis(100),
+        dispatch(State(state.clone()), read("POST")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(state.waiting.available_permits(), 32);
+    drop(active);
+    let mut observer = monitor(&pool).await;
+    publish(&mut observer).await;
+    assert_eq!(
+        dispatch(State(state.clone()), read("GET")).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(state.admission.available_permits(), 4);
 }
 

@@ -16,6 +16,7 @@ pub struct Serving {
     pub canonical: PgPool,
     pub banks: [Router; 2],
     admission: Arc<Semaphore>,
+    waiting: Arc<Semaphore>,
     sync: Option<SplitSync>,
 }
 
@@ -25,6 +26,7 @@ impl Serving {
             canonical,
             banks,
             admission: Arc::new(Semaphore::new(4)),
+            waiting: Arc::new(Semaphore::new(32)),
             sync: None,
         }
     }
@@ -339,10 +341,34 @@ fn unavailable(reason: &str) -> Response {
 }
 
 pub async fn dispatch(State(state): State<Serving>, request: Request) -> Response {
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
-        return unavailable("shadow_api_busy");
+    dispatch_with_budget(state, request, Duration::from_secs(10)).await
+}
+
+async fn dispatch_with_budget(state: Serving, request: Request, budget: Duration) -> Response {
+    let work = async {
+        let _permit = match state.admission.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if !matches!(
+                    request.method(),
+                    &axum::http::Method::GET | &axum::http::Method::HEAD
+                ) {
+                    return Ok(unavailable("shadow_api_busy"));
+                }
+                let Ok(waiting) = state.waiting.clone().try_acquire_owned() else {
+                    return Ok(unavailable("shadow_api_busy"));
+                };
+                // FIFO admission waits outside all DB transactions and pins.
+                // Cancellation or the outer deadline releases both permits.
+                let permit = state.admission.clone().acquire_owned().await?;
+                drop(waiting);
+                permit
+            }
+        };
+        pinned(state, request).await
     };
-    match tokio::time::timeout(Duration::from_secs(10), pinned(state, request)).await {
+    // One deadline covers queueing, publication selection and the handler.
+    match tokio::time::timeout(budget, work).await {
         Ok(Ok(response)) => response,
         Ok(Err(_)) => unavailable("serving_snapshot_unavailable"),
         Err(_) => (
