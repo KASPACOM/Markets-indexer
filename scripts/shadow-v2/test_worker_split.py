@@ -341,12 +341,23 @@ class WorkerSplit(unittest.TestCase):
                     fixture.c.execute("SELECT shadow_v2.consumer_done(%s,%s,'ingestor')",(epoch,plan))
                     revision=fixture.scalar('SELECT revision FROM shadow_v2.control')
                     fixture.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,%s)',(epoch,plan,revision))
-                    with patch.object(serving,'can_keep_projection',side_effect=serving.can_keep_projection if cycle not in (4,6) else lambda *args:False), patch.object(serving,'reverse_projection',wraps=serving.reverse_projection) as reverse:
+                    native_verify=serving.verify_constraints
+                    proofs=[]
+                    def verify_both(bank,impact=None):
+                        proofs.append(impact)
+                        native_verify(bank,impact)
+                        # The exact real-projector output must also pass the
+                        # original full validator, including retained overlays.
+                        native_verify(bank)
+                    with patch.object(serving,'can_keep_projection',side_effect=serving.can_keep_projection if cycle not in (4,6) else lambda *args:False), patch.object(serving,'reverse_projection',wraps=serving.reverse_projection) as reverse, patch.object(serving,'verify_constraints',side_effect=verify_both):
                         self.assertTrue(build_once(source,keys[1:],os.environ['SHADOW_SPLIT_TEST_BINARY']))
                         if cycle in (3,5):
                             reverse.assert_not_called()
+                            self.assertIsNotNone(proofs[0])
+                            self.assertTrue(proofs[0].complete)
                         if cycle in (4,6,7):
                             reverse.assert_called_once()
+                            self.assertIsNone(proofs[0])
                     self.assertEqual(source.execute('SELECT bank,sequence,ready FROM shadow_v2.serving').fetchone(),
                         {'bank':'a' if cycle%2 else 'b','sequence':cycle,'ready':True})
                     with psycopg.connect(os.environ[keys[1 if cycle%2 else 2]]) as bank:
