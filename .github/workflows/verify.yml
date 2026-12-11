@@ -299,6 +299,8 @@ jobs:
     - fix/serving-reorg-retry-20261211
     - docs/serving-projection-reuse-20261211
     - fix/serving-projection-reuse-20261211
+    - docs/header-reorg-reuse-20261211
+    - fix/header-reorg-reuse-20261211
   workflow_dispatch: null
 concurrency:
   group: markets-${{ github.workflow }}-${{ github.ref }}
