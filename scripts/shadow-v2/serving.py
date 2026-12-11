@@ -20,6 +20,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from snapshot import pg_environment, pg_tool, public_tables
+import foreign_keys
 
 ROOT = Path(__file__).resolve().parents[2]
 BANK_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/004_serving_bank.sql'
@@ -215,7 +216,7 @@ def transfer_proofs(source, bank, plan_id):
             ordinal = rows[-1]['ordinal']
 
 
-def apply_completion(source, bank, completed):
+def apply_completion(source, bank, completed, fk_impact=None):
     state = one(bank, 'SELECT * FROM serving_v2.bank')
     require(bytes(state['checkpoint_hash']) == bytes(completed['base_hash']), 'bank checkpoint continuity mismatch')
     require(state['decoder_revision'] == completed['decoder_revision'], 'decoder mismatch')
@@ -230,6 +231,9 @@ def apply_completion(source, bank, completed):
             bank.execute('SELECT serving_v2.apply_page(%s)', (Jsonb([
                 {key:row[key] for key in ('id','table_name','before_row','after_row')}
                 for row in rows]),))
+        if fk_impact is not None:
+            for row in rows:
+                fk_impact.observe(row['table_name'],row['before_row'],row['after_row'])
     with bank.transaction():
         fence_bank(bank)
         # Preserve acceptance coverage and the exact genesis bodies used by API
@@ -240,16 +244,22 @@ def apply_completion(source, bank, completed):
         metadata(bank,completed['metadata'],completed['sequence'])
 
 
-def verify_constraints(bank):
+def verify_constraints(bank, fk_impact=None):
     # Replica application suppresses cascades because those effects are already
-    # journalled. Revalidate every FK before serving, including formerly valid FKs.
-    rows = bank.execute("SELECT c.oid,c.conrelid::regclass::text AS tab,c.conname,pg_get_constraintdef(c.oid) AS definition FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname='public' AND c.contype='f'").fetchall()
+    # journalled. Revalidate affected FKs, or every FK without a complete proof
+    # from an acknowledged verified baseline. convalidated alone is not proof.
     with bank.transaction():
         fence_bank(bank)
+        rows = foreign_keys.catalog(bank)
+        foreign_keys.lock_relations(bank,rows)
+        rows = foreign_keys.catalog(bank)
+        if fk_impact is not None:
+            rows = fk_impact.required(bank,rows)
         for row in rows:
-            bank.execute(sql.SQL('ALTER TABLE {} DROP CONSTRAINT {}').format(sql.SQL(row['tab']),sql.Identifier(row['conname'])))
-            bank.execute(sql.SQL('ALTER TABLE {} ADD CONSTRAINT {} {} NOT VALID').format(sql.SQL(row['tab']),sql.Identifier(row['conname']),sql.SQL(row['definition'].removesuffix(' NOT VALID'))))
-            bank.execute(sql.SQL('ALTER TABLE {} VALIDATE CONSTRAINT {}').format(sql.SQL(row['tab']),sql.Identifier(row['conname'])))
+            table = sql.Identifier(row['child_schema'],row['child_table'])
+            bank.execute(sql.SQL('ALTER TABLE {} DROP CONSTRAINT {}').format(table,sql.Identifier(row['conname'])))
+            bank.execute(sql.SQL('ALTER TABLE {} ADD CONSTRAINT {} {} NOT VALID').format(table,sql.Identifier(row['conname']),sql.SQL(row['definition'].removesuffix(' NOT VALID'))))
+            bank.execute(sql.SQL('ALTER TABLE {} VALIDATE CONSTRAINT {}').format(table,sql.Identifier(row['conname'])))
 
 
 class SupersededTarget(Exception):
@@ -306,6 +316,8 @@ def build_once(source, bank_envs, binary):
             require(state['bank'] == label and state['instance_id'] == identity(source)['instance_id'], 'bank identity mismatch')
             require(state['sequence'] <= target['sequence'], 'bank ahead of canonical completion')
             keep_projection = can_keep_projection(source,bank,state,target)
+            fk_impact = foreign_keys.Impact(foreign_keys.catalog(bank)) if keep_projection else None
+            projection_cursor = one(bank,'SELECT coalesce(max(id),0) AS cursor FROM serving_v2.projection_undo')['cursor'] if keep_projection else 0
             epoch = one(bank, 'UPDATE serving_v2.bank SET building=true,verified=false,capture_projection=false,build_epoch=build_epoch+1 RETURNING build_epoch')['build_epoch']
             bank.execute("SELECT set_config('serving_v2.epoch',%s,false)",(str(epoch),))
             bank.execute('SELECT serving_v2.prepare_metadata()')
@@ -327,7 +339,7 @@ def build_once(source, bank_envs, binary):
                     completed = source.execute('SELECT * FROM shadow_v2.completions WHERE sequence>%s AND sequence<=%s ORDER BY sequence LIMIT 1', (current,target['sequence'])).fetchone()
                     if completed is None:
                         break
-                    apply_completion(source,bank,completed)
+                    apply_completion(source,bank,completed,fk_impact)
             set_capture(bank,True)
             environment = dict(os.environ, SHADOW_DATABASE_URL=os.environ[env], SERVING_BUILD_EPOCH=str(epoch))
             with stage('projections', bank=label, sequence=target['sequence']):
@@ -338,7 +350,9 @@ def build_once(source, bank_envs, binary):
             require(one(bank, 'SELECT ready FROM kcc20_owner_action_backfill WHERE singleton')['ready'], 'owner history backfill incomplete')
             require(not one(bank, "SELECT EXISTS(SELECT 1 FROM covenant_utxos u JOIN blocks b ON b.hash=u.created_block WHERE u.status='active' AND (u.spent_block IS NOT NULL OR u.spent_by_txid IS NOT NULL OR NOT b.is_chain_block)) AS invalid")['invalid'], 'active UTXO invariant failed')
             with stage('constraint_verification', bank=label, sequence=target['sequence']):
-                verify_constraints(bank)
+                if fk_impact is not None:
+                    foreign_keys.capture_projection_effects(bank,fk_impact,projection_cursor)
+                verify_constraints(bank,fk_impact)
             state = one(bank, 'SELECT * FROM serving_v2.bank')
             require(state['sequence'] == target['sequence'] and state['revision'] == target['revision']
                     and bytes(state['checkpoint_hash']) == bytes(target['target_hash']), 'projection target changed')
