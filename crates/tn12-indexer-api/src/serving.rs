@@ -480,7 +480,6 @@ mod tests {
         body::{to_bytes, Body},
         routing::get,
     };
-    use tn12_indexer_db::Persister;
     use tokio::sync::Notify;
 
     async fn fixture(pool: &PgPool) {
@@ -574,21 +573,21 @@ mod tests {
 
     #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
     async fn completed_transaction_receipt_survives_stale_bank_without_reingestion(pool: PgPool) {
-        let fixtures: Vec<tn12_indexer_core::RestTransaction> = serde_json::from_str(include_str!(
-            "../../tn12-indexer-db/tests/fixtures/tn10-dense-generic-32.json"
-        ))
-        .unwrap();
-        let mut body = fixtures[0].clone();
-        body.inputs.clear();
-        let writer = tn12_indexer_db::persist::PgPersister::new(pool.clone());
-        writer.persist_tx(&body).await.unwrap();
-        let id = hex::decode(&body.transaction_id).unwrap();
-        let block = hex::decode(body.accepting_block_hash.as_ref().unwrap()).unwrap();
-        let score = body.accepting_block_blue_score.unwrap() as i64;
-        let expected = tn12_indexer_db::repo::actions_by_txid(&pool, &body.transaction_id)
+        let id = vec![0xabu8; 32];
+        let block = vec![0x71u8; 32];
+        let covenant = vec![0x72u8; 32];
+        let txid = hex::encode(&id);
+        let score = 10i64;
+        sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,10,10,'{}',1000,true,1000)")
+            .bind(&block).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO covenants(covenant_id,address,script_version,script_hash,template_name,genesis_txid,genesis_vout,genesis_block,created_at_ms,classification_kind,classification_status) VALUES($1,'kaspatest:fixture',0,$1,'fixture',$2,0,$3,1000,'covenant','matched')")
+            .bind(&covenant).bind(&id).bind(&block).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO covenant_actions(covenant_id,txid,block_hash,block_time_ms,action,outputs) VALUES($1,$2,$3,1000,'deploy','{}')")
+            .bind(&covenant).bind(&id).bind(&block).execute(&pool).await.unwrap();
+        let expected = tn12_indexer_db::repo::actions_by_txid(&pool, &txid)
             .await
             .unwrap();
-        assert!(!expected.is_empty());
+        assert_eq!(expected.len(), 1);
         sqlx::raw_sql(r#"
             CREATE SCHEMA shadow_v2;
             CREATE TABLE shadow_v2.control(checkpoint_score bigint,seed_manifest jsonb,direct_sync_enabled boolean,direct_sync_verified boolean,direct_verified_at timestamptz,direct_verified_epoch bigint);
@@ -617,7 +616,7 @@ mod tests {
             canonical: pool.clone(),
             banks: [pool.clone(), pool.clone()],
         };
-        let response = sync.receipt(&body.transaction_id, false).await;
+        let response = sync.receipt(&txid, false).await;
         assert_eq!(response.status(), StatusCode::OK);
         let receipt: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
@@ -634,19 +633,14 @@ mod tests {
                 .unwrap(),
             0
         );
+        assert_eq!(sync.transaction(&txid).await.status(), StatusCode::OK);
         assert_eq!(
-            sync.transaction(&body.transaction_id).await.status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            sync.transaction(&body.transaction_id.to_ascii_uppercase())
-                .await
-                .status(),
+            sync.transaction(&txid.to_ascii_uppercase()).await.status(),
             StatusCode::OK
         );
         // Existing scope checks apply even when a decoded receipt is available.
         assert_eq!(
-            sync.receipt(&body.transaction_id, true).await.status(),
+            sync.receipt(&txid, true).await.status(),
             StatusCode::BAD_REQUEST
         );
         sqlx::query("UPDATE shadow_v2.control SET direct_sync_enabled=false")
@@ -654,7 +648,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            sync.receipt(&body.transaction_id, false).await.status(),
+            sync.receipt(&txid, false).await.status(),
             StatusCode::METHOD_NOT_ALLOWED
         );
         sqlx::query("UPDATE shadow_v2.control SET direct_sync_enabled=true")
@@ -678,20 +672,16 @@ mod tests {
             ("UPDATE blocks SET is_chain_block=false", "UPDATE blocks SET is_chain_block=true"),
         ] {
             sqlx::raw_sql(invalid).execute(&pool).await.unwrap();
-            assert!(sync.observe_completed(&body.transaction_id,&id).await.unwrap().is_none(),"{invalid}");
+            assert!(sync.observe_completed(&txid,&id).await.unwrap().is_none(),"{invalid}");
             sqlx::raw_sql(restore).execute(&pool).await.unwrap();
-            assert!(sync.observe_completed(&body.transaction_id,&id).await.unwrap().is_some(),"{restore}");
+            assert!(sync.observe_completed(&txid,&id).await.unwrap().is_some(),"{restore}");
         }
         sqlx::query("INSERT INTO shadow_v2.acceptance_events VALUES(2,0,'removed',NULL,$1)")
             .bind(&block)
             .execute(&pool)
             .await
             .unwrap();
-        assert!(sync
-            .observe_completed(&body.transaction_id, &id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(sync.observe_completed(&txid, &id).await.unwrap().is_none());
         sqlx::query("DELETE FROM shadow_v2.acceptance_events WHERE plan_id=2")
             .execute(&pool)
             .await
@@ -702,22 +692,14 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(sync
-            .observe_completed(&body.transaction_id, &id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(sync.observe_completed(&txid, &id).await.unwrap().is_none());
         sqlx::query("DELETE FROM shadow_v2.acceptance_events WHERE plan_id=2")
             .execute(&pool)
             .await
             .unwrap();
         sqlx::query("INSERT INTO indexer_deferred_decodes(txid,block_hash,blue_score,covenant_ids,raw_transaction,reason,status) VALUES($1,$2,10,'{}','{}','fixture','pending')")
             .bind(&id).bind(&block).execute(&pool).await.unwrap();
-        assert!(sync
-            .observe_completed(&body.transaction_id, &id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(sync.observe_completed(&txid, &id).await.unwrap().is_none());
         sqlx::query("DELETE FROM indexer_deferred_decodes WHERE txid=$1")
             .bind(&id)
             .execute(&pool)
@@ -725,11 +707,7 @@ mod tests {
             .unwrap();
         sqlx::query("UPDATE covenant_actions SET decoded_args=jsonb_build_object('oversize',repeat('x',262145)) WHERE txid=$1")
             .bind(&id).execute(&pool).await.unwrap();
-        assert!(sync
-            .observe_completed(&body.transaction_id, &id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(sync.observe_completed(&txid, &id).await.unwrap().is_none());
         sqlx::query("UPDATE covenant_actions SET decoded_args=NULL WHERE txid=$1")
             .bind(&id)
             .execute(&pool)
@@ -740,22 +718,14 @@ mod tests {
             .execute(&mut *bank_lock)
             .await
             .unwrap();
-        assert!(sync
-            .observe_completed(&body.transaction_id, &id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(sync.observe_completed(&txid, &id).await.unwrap().is_none());
         bank_lock.rollback().await.unwrap();
         let mut lock = pool.begin().await.unwrap();
         sqlx::query("SELECT pg_advisory_xact_lock(73421001)")
             .execute(&mut *lock)
             .await
             .unwrap();
-        assert!(sync
-            .observe_completed(&body.transaction_id, &id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(sync.observe_completed(&txid, &id).await.unwrap().is_none());
         lock.rollback().await.unwrap();
     }
 }
