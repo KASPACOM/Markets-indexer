@@ -33,6 +33,7 @@ impl PreparedDirect {
         network: String,
         endpoint: String,
         confirmations: u64,
+        parent_archive: Option<std::path::PathBuf>,
     ) -> Self {
         let (sender, ready) = tokio::sync::mpsc::channel(1);
         let task = tokio::spawn(async move {
@@ -57,7 +58,7 @@ impl PreparedDirect {
                 };
                 let fetch = async {
                     let mut source = ShadowSource::connect(&endpoint, &network).await?;
-                    source.direct_transaction(&rest, &txid, confirmations).await
+                    source.direct_transaction_with_archive(&rest, &txid, confirmations, parent_archive.as_deref()).await
                 };
                 match tokio::time::timeout(Duration::from_secs(8), fetch).await {
                     Ok(Ok((body, anchor))) => slot.send((body, anchor, std::time::Instant::now())),

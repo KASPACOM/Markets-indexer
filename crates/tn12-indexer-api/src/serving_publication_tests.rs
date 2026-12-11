@@ -1,0 +1,338 @@
+use super::*;
+use axum::{
+    body::{to_bytes, Body},
+    routing::get,
+};
+use sqlx::{Connection, PgConnection};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+async fn fixture(pool: &PgPool) {
+    sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(bank text,generation bigint,sequence bigint,reorg_epoch bigint,ready boolean,checkpoint_ms bigint); INSERT INTO shadow_v2.serving VALUES('a',1,1,0,false,(extract(epoch FROM clock_timestamp())*1000)::bigint)")
+        .execute(pool).await.unwrap();
+}
+
+fn read(method: &str) -> Request {
+    Request::builder()
+        .method(method)
+        .uri("/balances")
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn state(pool: &PgPool, calls: Arc<AtomicUsize>) -> Serving {
+    let a = Router::new().route(
+        "/balances",
+        get(|| async {
+            panic!("unpublished bank used");
+            #[allow(unreachable_code)]
+            "a"
+        }),
+    );
+    let b = Router::new().route(
+        "/balances",
+        get(move || {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                "bank-b"
+            }
+        }),
+    );
+    Serving::new(pool.clone(), [a, b])
+}
+
+async fn monitor(pool: &PgPool) -> PgConnection {
+    PgConnection::connect_with(&pool.connect_options())
+        .await
+        .unwrap()
+}
+
+// Observe actual blocked readers before releasing the recovery barrier.
+async fn waiters(conn: &mut PgConnection, count: i64) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND objid=73421001 AND NOT granted")
+                .fetch_one(&mut *conn).await.unwrap();
+            if n == count { return; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+}
+
+async fn publish(conn: &mut PgConnection) {
+    sqlx::query("UPDATE shadow_v2.serving SET ready=true,bank='b',generation=2,sequence=2,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint")
+        .execute(conn).await.unwrap();
+}
+
+async fn delayed_publication(pool: PgPool, initially_stale: bool, method: &'static str) {
+    fixture(&pool).await;
+    if initially_stale {
+        sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=checkpoint_ms-6000")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let state = state(&pool, calls.clone());
+    let mut observer = monitor(&pool).await;
+    let mut barrier = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(73421001)")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let task = tokio::spawn(pinned_with_selection_budget(
+        state,
+        read(method),
+        Duration::from_secs(2),
+    ));
+    waiters(&mut observer, 1).await;
+    barrier.commit().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !task.is_finished(),
+        "temporary publication gap was returned to the caller"
+    );
+    // Reacquiring both pins proves waiting readers do not hold recovery or bank locks.
+    let mut recovery = observer.begin().await.unwrap();
+    sqlx::raw_sql("SET LOCAL lock_timeout='500ms'; SELECT pg_advisory_xact_lock(73421001); SELECT pg_advisory_xact_lock(73421003)")
+        .execute(&mut *recovery).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.serving SET ready=true,bank='b',generation=2,sequence=2,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint")
+        .execute(&mut *recovery).await.unwrap();
+    recovery.commit().await.unwrap();
+    let response = task.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-indexer-serving-generation"], "2");
+    assert_eq!(response.headers()["x-indexer-serving-bank"], "b");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn unpublished_read_waits_and_recovery_can_publish(pool: PgPool) {
+    delayed_publication(pool, false, "GET").await;
+}
+#[sqlx::test(migrations = false)]
+async fn stale_read_selects_new_generation_without_reading_old_bank(pool: PgPool) {
+    delayed_publication(pool, true, "GET").await;
+}
+#[sqlx::test(migrations = false)]
+async fn head_uses_the_same_publication_fence(pool: PgPool) {
+    delayed_publication(pool, false, "HEAD").await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn timeout_never_invokes_handler_and_releases_pins(pool: PgPool) {
+    fixture(&pool).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    for offset_ms in [-6000_i64, 60000_i64] {
+        sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint+$1")
+        .bind(offset_ms)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let start = tokio::time::Instant::now();
+        let response = pinned_with_selection_budget(
+            state(&pool, calls.clone()),
+            read("GET"),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &to_bytes(response.into_body(), 1024).await.unwrap()
+            )
+            .unwrap()["error"],
+            "serving_publication_timeout"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let mut recovery = pool.begin().await.unwrap();
+        sqlx::raw_sql("SET LOCAL lock_timeout='500ms'; SELECT pg_advisory_xact_lock(73421001); SELECT pg_advisory_xact_lock(73421003)").execute(&mut *recovery).await.unwrap();
+        recovery.commit().await.unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn deadline_includes_pool_acquisition(pool: PgPool) {
+    fixture(&pool).await;
+    let single = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let held = single.acquire().await.unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let start = tokio::time::Instant::now();
+    let response = pinned_with_selection_budget(
+        state(&single, calls.clone()),
+        read("GET"),
+        Duration::from_millis(100),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(held);
+    single.close().await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn waiting_readers_keep_admission_bounded_and_resume_after_publication(pool: PgPool) {
+    fixture(&pool).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let state = state(&pool, calls.clone());
+    let mut observer = monitor(&pool).await;
+    let mut barrier = observer.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(73421001)")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        tasks.push(tokio::spawn(dispatch(State(state.clone()), read("GET"))));
+    }
+    let mut lock_monitor = monitor(&pool).await;
+    waiters(&mut lock_monitor, 4).await;
+    barrier.commit().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(tasks.iter().all(|t| !t.is_finished()));
+    for _ in 0..4 {
+        let response = dispatch(State(state.clone()), read("GET")).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &to_bytes(response.into_body(), 1024).await.unwrap()
+            )
+            .unwrap()["error"],
+            "shadow_api_busy"
+        );
+    }
+    publish(&mut observer).await;
+    for task in tasks {
+        assert_eq!(task.await.unwrap().status(), StatusCode::OK);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(state.admission.available_permits(), 4);
+}
+
+#[sqlx::test(migrations = false)]
+async fn mutation_and_database_errors_are_not_retried(pool: PgPool) {
+    fixture(&pool).await;
+    let state = state(&pool, Arc::new(AtomicUsize::new(0)));
+    let response = tokio::time::timeout(
+        Duration::from_millis(500),
+        pinned_with_selection_budget(state.clone(), read("POST"), Duration::from_secs(8)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &to_bytes(response.into_body(), 1024).await.unwrap()
+        )
+        .unwrap()["error"],
+        "serving_generation_not_ready"
+    );
+    sqlx::query("UPDATE shadow_v2.serving SET ready=true,bank='wrong'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_millis(500),
+        pinned(state.clone(), read("GET"))
+    )
+    .await
+    .unwrap()
+    .is_err());
+    sqlx::query("DROP TABLE shadow_v2.serving")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), pinned(state, read("GET")))
+            .await
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn expiry_during_handler_does_not_repeat_the_handler(pool: PgPool) {
+    fixture(&pool).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let route = Router::new().route(
+        "/balances",
+        get({
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5100)).await;
+                    "old"
+                }
+            }
+        }),
+    );
+    let state = Serving::new(pool.clone(), [route.clone(), route]);
+    sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint").execute(&pool).await.unwrap();
+    let response = pinned(state, read("GET")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &to_bytes(response.into_body(), 1024).await.unwrap()
+        )
+        .unwrap()["error"],
+        "serving_snapshot_stale"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn cancelled_wait_releases_admission_and_recovery_pins(pool: PgPool) {
+    fixture(&pool).await;
+    let state = state(&pool, Arc::new(AtomicUsize::new(0)));
+    let mut observer = monitor(&pool).await;
+    let mut barrier = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(73421001)")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let task = tokio::spawn(dispatch(State(state.clone()), read("GET")));
+    waiters(&mut observer, 1).await;
+    barrier.commit().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!task.is_finished());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(state.admission.available_permits(), 4);
+    let mut recovery = observer.begin().await.unwrap();
+    sqlx::raw_sql("SET LOCAL lock_timeout='500ms'; SELECT pg_advisory_xact_lock(73421001); SELECT pg_advisory_xact_lock(73421003)").execute(&mut *recovery).await.unwrap();
+    recovery.commit().await.unwrap();
+}
+
+#[sqlx::test(migrations = false)]
+async fn deadline_includes_recovery_lock_acquisition(pool: PgPool) {
+    fixture(&pool).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut barrier = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(73421001)")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let start = tokio::time::Instant::now();
+    let response = pinned_with_selection_budget(
+        state(&pool, calls.clone()),
+        read("GET"),
+        Duration::from_millis(150),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    barrier.commit().await.unwrap();
+}

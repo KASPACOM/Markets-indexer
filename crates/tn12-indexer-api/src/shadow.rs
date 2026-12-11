@@ -432,7 +432,7 @@ fn unavailable() -> Response {
 
 /// Authenticated caller requests canonical progress; only the writer mutates
 /// protocol state. Never hold a read fence while waiting for publication.
-pub async fn admit_sync(pool: &PgPool, txid: &str, force: bool) -> Result<Vec<u8>, Response> {
+pub async fn validate_sync(pool: &PgPool, txid: &str, force: bool) -> Result<Vec<u8>, Response> {
     if force {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -459,6 +459,11 @@ pub async fn admit_sync(pool: &PgPool, txid: &str, force: bool) -> Result<Vec<u8
         }
         Err(_) => return Err(unavailable()),
     }
+    Ok(id)
+}
+
+pub async fn admit_sync(pool: &PgPool, txid: &str, force: bool) -> Result<Vec<u8>, Response> {
+    let id = validate_sync(pool, txid, force).await?;
     let admitted = async {
         let mut tx = pool.begin().await?;
         sqlx::query("SET LOCAL statement_timeout='2s'")

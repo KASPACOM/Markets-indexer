@@ -87,9 +87,9 @@ uses real format-2 admission, removal and completion with an explicitly
 synchronized HTTP read. Its bank handlers are fixed snapshots, and successful
 node verification is a fixture. It tests API admission, not token projection.
 
-The full-schema worker-split test runs the real projector and pauses it just
+`WorkerSplit.test_reorg_during_projection_rejects_stale_publication` runs the real projector and pauses it just
 before publication. Another connection completes a newer reorg. The old builder
-must reject its target even after invalidation clears, leave the published
+must return a retry without publishing its target even after invalidation clears, leave the published
 selector fenced, and publish the corrected UTXO amount only on its next build.
 Canonical row changes in this test are fenced fixture writes; the Rust cases
 exercise the actual domain rollback. This test runs in the hosted Rust job with
