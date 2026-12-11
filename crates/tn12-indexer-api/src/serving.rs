@@ -16,6 +16,7 @@ pub struct Serving {
     pub canonical: PgPool,
     pub banks: [Router; 2],
     admission: Arc<Semaphore>,
+    waiting: Arc<Semaphore>,
     sync: Option<SplitSync>,
 }
 
@@ -25,6 +26,7 @@ impl Serving {
             canonical,
             banks,
             admission: Arc::new(Semaphore::new(4)),
+            waiting: Arc::new(Semaphore::new(32)),
             sync: None,
         }
     }
@@ -339,10 +341,34 @@ fn unavailable(reason: &str) -> Response {
 }
 
 pub async fn dispatch(State(state): State<Serving>, request: Request) -> Response {
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
-        return unavailable("shadow_api_busy");
+    dispatch_with_budget(state, request, Duration::from_secs(10)).await
+}
+
+async fn dispatch_with_budget(state: Serving, request: Request, budget: Duration) -> Response {
+    let work = async {
+        let _permit = match state.admission.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if !matches!(
+                    request.method(),
+                    &axum::http::Method::GET | &axum::http::Method::HEAD
+                ) {
+                    return Ok(unavailable("shadow_api_busy"));
+                }
+                let Ok(waiting) = state.waiting.clone().try_acquire_owned() else {
+                    return Ok(unavailable("shadow_api_busy"));
+                };
+                // FIFO admission waits outside all DB transactions and pins.
+                // Cancellation or the outer deadline releases both permits.
+                let permit = state.admission.clone().acquire_owned().await?;
+                drop(waiting);
+                permit
+            }
+        };
+        pinned(state, request).await
     };
-    match tokio::time::timeout(Duration::from_secs(10), pinned(state, request)).await {
+    // One deadline covers queueing, publication selection and the handler.
+    match tokio::time::timeout(budget, work).await {
         Ok(Ok(response)) => response,
         Ok(Err(_)) => unavailable("serving_snapshot_unavailable"),
         Err(_) => (
@@ -462,8 +488,11 @@ async fn pinned_with_selection_budget(
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             }
-            let fresh: bool = sqlx::query_scalar("SELECT $1::bigint BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
-            .bind(row.get::<Option<i64>,_>("checkpoint_ms")).fetch_one(&mut *tx).await?;
+            // Leave read handlers 500 ms before the unchanged five-second
+            // response fence. Never replay a handler after it has started.
+            let max_selection_age_ms: i64 = if wait_for_publication { 4500 } else { 5000 };
+            let fresh: bool = sqlx::query_scalar("SELECT $1::bigint BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-$2 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
+            .bind(row.get::<Option<i64>,_>("checkpoint_ms")).bind(max_selection_age_ms).fetch_one(&mut *tx).await?;
             if !fresh {
                 tx.rollback().await?;
                 if wait_for_publication {
