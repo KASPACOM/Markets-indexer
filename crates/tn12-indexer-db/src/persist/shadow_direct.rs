@@ -85,18 +85,13 @@ impl PgPersister {
             let actions = serde_json::to_value(
                 crate::repo::actions_by_txid_on(&mut conn, &body.transaction_id).await?,
             )?;
-            let id = hex::decode(&body.transaction_id)?;
-            let bytes = serde_json::to_vec(&actions)?.len();
-            anyhow::ensure!(
-                bytes <= 262144,
-                "direct action publication byte budget exceeded"
-            );
-            // Keep ahead obligations separately. Evict old absorbed receipts
-            // only when the bounded publication store needs space.
-            sqlx::query("DELETE FROM shadow_v2.direct_publications p WHERE p.txid IN (SELECT p.txid FROM shadow_v2.direct_publications p WHERE NOT EXISTS(SELECT 1 FROM shadow_v2.direct_sync d WHERE d.txid=p.txid) ORDER BY p.published_at,p.txid LIMIT CASE WHEN (SELECT count(*) FROM shadow_v2.direct_publications)>=1024 OR (SELECT coalesce(sum(octet_length(actions::text)),0) FROM shadow_v2.direct_publications)+$1>67108864 THEN 1024 ELSE 0 END)")
-                .bind(i64::try_from(bytes)?).execute(&mut *conn).await?;
-            sqlx::query("INSERT INTO shadow_v2.direct_publications(txid,block_hash,plan_id,actions) VALUES($1,$2,$3,$4) ON CONFLICT(txid) DO UPDATE SET block_hash=excluded.block_hash,plan_id=excluded.plan_id,actions=excluded.actions,published_at=clock_timestamp()")
-                .bind(id).bind(hex::decode(body.accepting_block_hash.as_ref().unwrap())?).bind(plan).bind(actions).execute(&mut *conn).await?;
+            sqlx::query("SELECT shadow_v2.publish_direct_actions($1,$2,$3,$4)")
+                .bind(hex::decode(&body.transaction_id)?)
+                .bind(hex::decode(body.accepting_block_hash.as_ref().unwrap())?)
+                .bind(plan)
+                .bind(actions)
+                .execute(&mut *conn)
+                .await?;
         }
         conn.commit().await?;
         Ok((epoch, plan))
