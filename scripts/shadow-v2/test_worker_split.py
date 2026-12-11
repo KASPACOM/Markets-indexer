@@ -318,6 +318,62 @@ class WorkerSplit(unittest.TestCase):
                         {'bank':'a' if cycle==1 else 'b','sequence':cycle,'ready':True})
                     with psycopg.connect(os.environ[keys[cycle]]) as bank:
                         self.assertEqual(bank.execute('SELECT amount_sompi FROM covenant_utxos WHERE txid=%s',(H1,)).fetchone()[0],5+cycle)
+                # Build a third completion, then commit a newer reorg after the
+                # real projector finishes but before its selector publication.
+                from concurrent.futures import ThreadPoolExecutor
+                from threading import Event
+                from unittest.mock import patch
+                import serving
+                epoch=fixture.scalar("SELECT shadow_v2.acquire('before-reorg')")
+                plan=fixture.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,%s)",
+                    (epoch,H0,H0,Jsonb([{'kind':'anchor','evidence':{'hash':H0.hex()}}])))
+                with fixture.c.transaction():
+                    fixture.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+                    fixture.c.execute('UPDATE covenant_utxos SET amount_sompi=99 WHERE txid=%s',(H1,))
+                    fixture.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(epoch,plan))
+                fixture.c.execute("SELECT shadow_v2.consumer_done(%s,%s,'ingestor')",(epoch,plan))
+                fixture.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,%s)',
+                    (epoch,plan,fixture.scalar('SELECT revision FROM shadow_v2.control')))
+                projected,continue_publication=Event(),Event()
+                real_run=serving.subprocess.run
+                def pause_after_projection(*args,**kwargs):
+                    result=real_run(*args,**kwargs)
+                    projected.set()
+                    if not continue_publication.wait(30):
+                        raise AssertionError('publication synchronization timed out')
+                    return result
+                def build_old_target():
+                    with psycopg.connect(os.environ[keys[0]],autocommit=True,row_factory=dict_row) as concurrent_source:
+                        return build_once(concurrent_source,keys[1:],os.environ['SHADOW_SPLIT_TEST_BINARY'])
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    with patch.object(serving.subprocess,'run',side_effect=pause_after_projection):
+                        pending=executor.submit(build_old_target)
+                        try:
+                            self.assertTrue(projected.wait(60),'projector never reached publication boundary')
+                            epoch=fixture.scalar("SELECT shadow_v2.acquire('reorg')")
+                            plan=fixture.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,%s)",
+                                (epoch,H0,H0,Jsonb([{'kind':'remove','evidence':{'hash':H1.hex()}}])))
+                            self.assertFalse(fixture.scalar('SELECT ready FROM shadow_v2.serving'))
+                            # Canonical effects are fixture writes under real
+                            # fencing. Rust regressions cover domain reversal.
+                            with fixture.c.transaction():
+                                fixture.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+                                fixture.c.execute('UPDATE covenant_utxos SET amount_sompi=5 WHERE txid=%s',(H1,))
+                                fixture.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(epoch,plan))
+                            fixture.c.execute("SELECT shadow_v2.consumer_done(%s,%s,'ingestor')",(epoch,plan))
+                            fixture.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,%s)',
+                                (epoch,plan,fixture.scalar('SELECT revision FROM shadow_v2.control')))
+                        finally:
+                            continue_publication.set()
+                        with self.assertRaisesRegex(ValueError,'reorg invalidated projection target'):
+                            pending.result(timeout=30)
+                self.assertEqual(source.execute('SELECT bank,sequence,ready,reorg_epoch FROM shadow_v2.serving').fetchone(),
+                    {'bank':'b','sequence':2,'ready':False,'reorg_epoch':1})
+                self.assertTrue(build_once(source,keys[1:],os.environ['SHADOW_SPLIT_TEST_BINARY']))
+                self.assertEqual(source.execute('SELECT bank,sequence,ready,reorg_epoch FROM shadow_v2.serving').fetchone(),
+                    {'bank':'a','sequence':4,'ready':True,'reorg_epoch':1})
+                with psycopg.connect(os.environ[keys[1]]) as bank:
+                    self.assertEqual(bank.execute('SELECT amount_sompi FROM covenant_utxos WHERE txid=%s',(H1,)).fetchone()[0],5)
         finally:
             for key,value in old.items():
                 if value is None: os.environ.pop(key,None)

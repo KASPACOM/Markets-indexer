@@ -661,3 +661,219 @@ async fn split_bad_evidence_does_not_leave_an_active_plan(pool: PgPool) {
         .await
         .unwrap();
 }
+
+// Compare semantic rows, excluding only the action sequence ID. Acceptance
+// hashes, spend links, token amounts and all decoded state remain in the oracle.
+async fn recovery_state(pool: &PgPool) -> Value {
+    sqlx::query_scalar("SELECT jsonb_build_object('utxos',COALESCE((SELECT jsonb_agg(to_jsonb(u) ORDER BY txid,vout) FROM covenant_utxos u),'[]'), 'actions',COALESCE((SELECT jsonb_agg(to_jsonb(a)-'id' ORDER BY txid,covenant_id,action) FROM covenant_actions a),'[]'), 'holders',COALESCE((SELECT jsonb_agg(to_jsonb(h) ORDER BY covenant_id,owner_identifier,identifier_type) FROM kcc20_holders h),'[]'))")
+        .fetch_one(pool).await.unwrap()
+}
+
+async fn interrupted_replacement(
+    pool: PgPool,
+    bodies: Vec<RestTransaction>,
+    competing: bool,
+    holders: bool,
+) {
+    use tn12_indexer_db::Persister;
+    let mut replacement = bodies.clone();
+    for (i, body) in replacement.iter_mut().enumerate() {
+        body.accepting_block_hash = Some(hex::encode([0x90 + i as u8; 32]));
+    }
+    if competing {
+        // Synthetic competing acceptance: same inputs, a distinct transaction.
+        // This exercises persistence; it is not evidence of a valid signature.
+        let last = replacement.last_mut().unwrap();
+        last.transaction_id = "a9".repeat(32);
+        for output in &mut last.outputs {
+            output.transaction_id = last.transaction_id.clone();
+        }
+    }
+    // Independent uninterrupted legacy replay through the actual persister.
+    let reference = PgPersister::for_wrpc(pool.clone(), "testnet-10").unwrap();
+    for body in &replacement {
+        reference.persist_tx(body).await.unwrap();
+    }
+    let expected = recovery_state(&pool).await;
+    assert!(!expected["utxos"].as_array().unwrap().is_empty());
+    assert!(!expected["actions"].as_array().unwrap().is_empty());
+    if holders {
+        assert!(
+            !expected["holders"].as_array().unwrap().is_empty(),
+            "balance oracle must contain actual KCC20 holders"
+        );
+    }
+    for body in replacement.iter().rev() {
+        reference
+            .revert_block(&hex::decode(body.accepting_block_hash.as_ref().unwrap()).unwrap())
+            .await
+            .unwrap();
+    }
+    drop(reference);
+    setup_split(&pool).await;
+    let mut writer = PgPersister::for_wrpc(pool.clone(), "testnet-10").unwrap();
+    for body in &bodies {
+        let (epoch, plan) = writer
+            .admit_shadow_direct("ahead", body, &anchor(body))
+            .await
+            .unwrap();
+        finish(&pool, epoch, plan).await;
+    }
+    let mut epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('remove')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let steps: Vec<_> = bodies.iter().rev().map(|b| json!({"kind":"remove","evidence":{"hash":b.accepting_block_hash,"direct_sync_rewind":true}})).collect();
+    let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$2,0,$3)")
+        .bind(epoch)
+        .bind(vec![0u8; 32])
+        .bind(json!(steps))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for cursor in 0..bodies.len() as i64 {
+        assert!(writer.apply_shadow_step(epoch, plan, cursor).await.unwrap());
+        let committed = recovery_state(&pool).await;
+        let count_before: (i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM shadow_v2.undo), (SELECT count(*) FROM shadow_v2.acceptance_events)").fetch_one(&pool).await.unwrap();
+        let progress: (i64,i64,bool) = sqlx::query_as("SELECT p.cursor,c.checkpoint_score,s.ready FROM shadow_v2.plans p CROSS JOIN shadow_v2.control c CROSS JOIN shadow_v2.serving s WHERE p.id=$1")
+            .bind(plan).fetch_one(&pool).await.unwrap();
+        assert_eq!(progress, (cursor + 1, 0, false));
+        // Simulate process loss after each durable removal, including the last
+        // removal before completion. A new client has no session authority.
+        drop(writer);
+        sqlx::query(
+            "UPDATE shadow_v2.control SET heartbeat_at=clock_timestamp()-interval '1 hour'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let previous = epoch;
+        epoch = sqlx::query_scalar("SELECT shadow_v2.acquire('resumed')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(epoch > previous);
+        writer = PgPersister::for_wrpc(pool.clone(), "testnet-10").unwrap();
+        assert!(writer
+            .apply_shadow_step(previous, plan, cursor)
+            .await
+            .is_err());
+        assert!(
+            !writer.apply_shadow_step(epoch, plan, cursor).await.unwrap(),
+            "already committed removal must be a no-op"
+        );
+        assert_eq!(committed, recovery_state(&pool).await);
+        let count_after: (i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM shadow_v2.undo), (SELECT count(*) FROM shadow_v2.acceptance_events)").fetch_one(&pool).await.unwrap();
+        assert_eq!(count_before, count_after);
+        if cursor + 1 < bodies.len() as i64 {
+            let error = sqlx::query("SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))")
+                .bind(epoch).bind(plan).execute(&pool).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("verification revision or cursor mismatch"),
+                "{error}"
+            );
+        }
+    }
+    finish(&pool, epoch, plan).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shadow_v2.direct_sync")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    for body in &replacement {
+        let (epoch, plan) = writer
+            .admit_shadow_direct("replacement", body, &anchor(body))
+            .await
+            .unwrap();
+        finish(&pool, epoch, plan).await;
+    }
+    assert_eq!(
+        expected,
+        recovery_state(&pool).await,
+        "recovered state must match uninterrupted replay"
+    );
+    // Catch-up consumes exactly these acceptances without decoding them twice.
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('history')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let target = replacement.last().unwrap();
+    let steps: Vec<_> = replacement
+        .iter()
+        .map(|b| json!({"kind":"apply","evidence":b}))
+        .collect();
+    let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$3,$4,$5)")
+        .bind(epoch)
+        .bind(vec![0u8; 32])
+        .bind(hex::decode(target.accepting_block_hash.as_ref().unwrap()).unwrap())
+        .bind(target.accepting_block_blue_score.unwrap() as i64)
+        .bind(json!(steps))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for cursor in 0..replacement.len() as i64 {
+        writer.apply_shadow_step(epoch, plan, cursor).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT checkpoint_score FROM shadow_v2.control")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    let repeated_effects: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shadow_v2.undo WHERE plan_id=$1")
+            .bind(plan)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        repeated_effects, 0,
+        "historical duplicates must skip domain writes"
+    );
+    finish(&pool, epoch, plan).await;
+    assert_eq!(expected, recovery_state(&pool).await);
+    for body in &bodies {
+        let counts: (i64,i64) = sqlx::query_as("SELECT count(*) FILTER(WHERE kind='accepted'),count(*) FILTER(WHERE kind='removed') FROM shadow_v2.acceptance_events WHERE block_hash=$1")
+            .bind(hex::decode(body.accepting_block_hash.as_ref().unwrap()).unwrap()).fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            counts,
+            (1, 1),
+            "original acceptance and removal must remain recorded"
+        );
+    }
+    let final_state: (i64,Option<i64>,bool,i64) = sqlx::query_as("SELECT c.checkpoint_score,c.active_plan,s.ready,(SELECT count(*) FROM shadow_v2.direct_sync) FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        final_state,
+        (
+            target.accepting_block_blue_score.unwrap() as i64,
+            None,
+            false,
+            0
+        )
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn split_interrupted_reorg_reaccepts_without_duplicate_history(pool: PgPool) {
+    interrupted_replacement(pool, lineage(), false, false).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn split_interrupted_reorg_replaces_competing_spend(pool: PgPool) {
+    interrupted_replacement(pool, lineage(), true, false).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn split_interrupted_token_reorg_preserves_holder_balances(pool: PgPool) {
+    let token: Vec<RestTransaction> = serde_json::from_str(include_str!(
+        "../../../fixtures/kcom-claim-tn10-live/ordered-token-and-main.json"
+    ))
+    .unwrap();
+    interrupted_replacement(pool, token.into_iter().take(4).collect(), false, true).await;
+}

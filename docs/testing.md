@@ -63,3 +63,34 @@ The fixture `scripts/shadow-v2/fixtures/public-cascades.json` records all public
 foreign keys with cascading, null-setting or default-setting effects at the audit
 baseline. A changed inventory requires review, not automatic regeneration.
 These synthetic checks are not a proof of compact-retention dependency closure.
+
+## Combined split-worker reorg regressions
+
+The [coverage plan](plans/split-reorg-recovery.md) maps the legacy scenarios to
+V2. `shadow_direct_sync` adds three persistence cases:
+
+- `split_interrupted_reorg_reaccepts_without_duplicate_history` interrupts after
+  every committed removal, including the final removal before completion.
+- `split_interrupted_reorg_replaces_competing_spend` uses a synthetic competing
+  transaction with the same inputs and a distinct ID.
+- `split_interrupted_token_reorg_preserves_holder_balances` replays the first four
+  captured token/main transactions and requires a nonempty holder oracle.
+
+Each compares UTXOs, actions (excluding only generated action IDs) and holders
+against uninterrupted legacy persistence, checks stale-owner rejection and
+idempotent cursor retry, then processes historical duplicates. These simulate
+client/owner loss at transaction boundaries; they do not kill a live process or
+validate synthetic transaction signatures.
+
+`serving::recovery_tests::split_reorg_revokes_receipts_and_fences_balances_until_publication`
+uses real format-2 admission, removal and completion with an explicitly
+synchronized HTTP read. Its bank handlers are fixed snapshots, and successful
+node verification is a fixture. It tests API admission, not token projection.
+
+The full-schema worker-split test runs the real projector and pauses it just
+before publication. Another connection completes a newer reorg. The old builder
+must reject its target even after invalidation clears, leave the published
+selector fenced, and publish the corrected UTXO amount only on its next build.
+Canonical row changes in this test are fenced fixture writes; the Rust cases
+exercise the actual domain rollback. This test runs in the hosted Rust job with
+`SHADOW_SPLIT_TEST_BINARY`; the PostgreSQL-only jobs explicitly skip it.
