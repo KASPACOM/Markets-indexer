@@ -1,0 +1,9 @@
+# Split direct sync integration contract
+
+The active writer runs canonical format 2, serving format 3, at image e6c6518. At 00:09 UTC the history score was 634285709 and serving score 634200979, generation 2644. Admission currently requests canonical progress without a split direct consumer. Existing format-1 admission rejects format 2, and SplitSync rejects a stale historical snapshot even if a direct transaction could reach it.
+
+1. Reuse bounded source preparation and existing decoder/undo/replay identity. Admit with begin_canonical at an unchanged history checkpoint, apply atomically, and finish with complete_canonical. Alternate direct and historical work. Reconcile ahead acceptances before history and invalidate published serving reads before any removal.
+2. Add an explicit idempotent format-2 migration. Preserve format-1-to-2 outstanding-ahead refusal. Keep source proof age distinct from the historical checkpoint.
+3. Keep ordered serving delta replay and verified bank publication. A receipt can acknowledge only its accepted decoded transaction when the canonical direct completion is present in that bank and fresh node verification remains valid in the matching reorg epoch. It does not declare global balances, UTXOs or history complete. Ordinary stale reads stay unavailable.
+4. Exercise atomic admission/completion, historical exact replay, competing acceptance/removal, stale ownership and missing dependencies in hosted Rust tests. Exercise additive migration and bank receipt revocation with disposable PostgreSQL tests.
+5. Independently review final code and exact-head CI before merge and digest-pinned DEV rollout; record rollback configuration/images first. Prove a new test-owned transaction through backend while history is behind. Scope any current-state dependent reads explicitly if backend construction needs them.
