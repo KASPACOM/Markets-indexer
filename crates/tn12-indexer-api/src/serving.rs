@@ -480,6 +480,7 @@ mod tests {
         body::{to_bytes, Body},
         routing::get,
     };
+    use tn12_indexer_db::Persister;
     use tokio::sync::Notify;
 
     async fn fixture(pool: &PgPool) {
