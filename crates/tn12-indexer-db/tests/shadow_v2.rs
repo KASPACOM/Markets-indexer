@@ -1136,3 +1136,34 @@ async fn independent_history_defers_for_direct_request_arriving_after_preparatio
     tx.commit().await.unwrap();
     assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn independent_history_lock_contention_defers_without_failure_budget(pool: PgPool) {
+    let (writer,job)=independent_history_fixture(&pool).await;
+    for query in [
+        "SELECT 1 FROM shadow_v2.control FOR SHARE",
+        "SELECT 1 FROM shadow_v2.history_control FOR UPDATE",
+    ] {
+        let before=independent_history_state(&pool).await;
+        let mut reader=pool.begin().await.unwrap();
+        sqlx::query(query).execute(&mut *reader).await.unwrap();
+        for _ in 0..3 {
+            let mut repair=pool.begin().await.unwrap();
+            assert!(writer.apply_history_job_in(&mut repair,job,"writer").await.unwrap().is_none());
+            repair.commit().await.unwrap();
+        }
+        reader.rollback().await.unwrap();
+        assert_eq!(independent_history_state(&pool).await,before,
+            "read/worker contention must leave state, leases and failure counts unchanged");
+    }
+    // The same prepared job remains usable once the transient pressure clears.
+    sqlx::query("UPDATE shadow_v2.control SET direct_verified_at=clock_timestamp(),source_checked_at=clock_timestamp()")
+        .execute(&pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.history_control SET last_sample_at=clock_timestamp()")
+        .execute(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let (epoch,plan)=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().unwrap();
+    writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+}
