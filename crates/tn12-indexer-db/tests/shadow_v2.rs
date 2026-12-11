@@ -959,10 +959,12 @@ async fn independent_history_state(pool: &PgPool) -> Value {
     .fetch_all(pool)
     .await
     .unwrap();
-    sqlx::query_scalar(&format!(
+    // Every identifier and label is quoted by PostgreSQL format(%I/%L) above;
+    // no application or fixture value is interpolated into this statement.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT jsonb_object_agg(name,rows) FROM ({}) snapshots",
         queries.join(" UNION ALL ")
-    ))
+    )))
     .fetch_one(pool)
     .await
     .unwrap()
