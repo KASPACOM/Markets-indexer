@@ -301,6 +301,8 @@ jobs:
     - fix/serving-projection-reuse-20261211
     - docs/header-reorg-reuse-20261211
     - fix/header-reorg-reuse-20261211
+    - docs/serving-replay-role-20261211
+    - fix/serving-replay-role-20261211
   workflow_dispatch: null
 concurrency:
   group: markets-${{ github.workflow }}-${{ github.ref }}
