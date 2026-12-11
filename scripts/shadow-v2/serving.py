@@ -262,8 +262,7 @@ def eligible_target(source):
 def can_keep_projection(source, bank, state, target):
     # Undo stays intact and keeps capturing. Fall back before half of the hard
     # 128 MiB journal limit; the database still enforces the full limit.
-    if (state['sequence'] <= 0 or state['building'] or not state['verified'] or state['projection_bytes'] >= 67108864
-            or state['reorg_epoch'] != target['reorg_epoch']):
+    if state['sequence'] <= 0 or state['building'] or not state['verified'] or state['projection_bytes'] >= 67108864:
         return False
     # A sealed bank can still have failed final publication. Require the exact
     # last successful acknowledgement, not its local verified flag alone.
@@ -271,6 +270,16 @@ def can_keep_projection(source, bank, state, target):
                                   (state['bank'],state['sequence'],state['revision'],state['checkpoint_hash'],state['reorg_epoch'])).fetchone()
     if acknowledged is None:
         return False
+    if state['reorg_epoch'] != target['reorg_epoch']:
+        # Header-only reorgs can leave protocol projections untouched. Inspect
+        # the ENTIRE frozen bank-to-target interval, including captured cascades.
+        # Any protocol, dirty, or unknown table requires full reversal. All
+        # projectors still run, refreshing header-derived scores/time windows.
+        header_tables = ['blocks', 'rest_replay_removed_blocks', 'snapshot_claim_history_revision']
+        changed_protocol = one(source, 'SELECT EXISTS(SELECT 1 FROM shadow_v2.completions c JOIN shadow_v2.undo u ON u.plan_id=c.plan_id AND u.id<=c.undo_end WHERE c.sequence>%s AND c.sequence<=%s AND NOT (u.table_name=ANY(%s))) AS changed',
+                               (state['sequence'],target['sequence'],header_tables))['changed']
+        if changed_protocol:
+            return False
     tables = [row['table_name'] for row in bank.execute('SELECT DISTINCT table_name FROM serving_v2.projection_undo')]
     overlap = one(source, 'SELECT EXISTS(SELECT 1 FROM shadow_v2.completions c JOIN shadow_v2.undo u ON u.plan_id=c.plan_id AND u.id<=c.undo_end WHERE c.sequence>%s AND c.sequence<=%s AND u.table_name=ANY(%s)) AS overlap',
                   (state['sequence'],target['sequence'],tables))['overlap']
