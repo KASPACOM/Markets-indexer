@@ -164,7 +164,8 @@ pub async fn apply_one(
                             body.accepting_block_blue_score
                                 .context("missing acceptance score")?
                         )
-                        .await?,
+                        .await
+                        .context("history source_unavailable")?,
                     "history evidence changed: source acceptance"
                 );
                 source
