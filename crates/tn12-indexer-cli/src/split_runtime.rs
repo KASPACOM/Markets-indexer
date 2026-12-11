@@ -11,6 +11,7 @@ pub async fn run(
     ceiling: usize,
     once: bool,
     sync_rest_url: Option<String>,
+    direct_parent_archive: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let owner = format!(
         "split-{}-{}",
@@ -37,6 +38,7 @@ pub async fn run(
             network.into(),
             endpoint.into(),
             confirmations,
+            direct_parent_archive,
         )
     });
     let mut direct_turn = true;
