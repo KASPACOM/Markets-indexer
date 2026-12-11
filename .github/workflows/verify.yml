@@ -105,7 +105,7 @@ jobs:
     - run: cargo test --locked -p tn12-indexer-crawl shadow_
     - run: cargo test --locked -p tn12-indexer-cli --bin tn10-shadow-indexer
     - run: cargo test --locked -p tn12-indexer-cli --test shadow_replay
-    - run: cargo test --locked -p tn12-indexer-api serving::
+    - run: 'cargo test --locked -p tn12-indexer-api serving::'
     - run: cargo test --locked -p tn12-indexer-api shadow_current_read_contracts
     - run: cargo build --locked -p tn12-indexer-cli --bin tn10-shadow-indexer
     - run: cargo build --locked -p tn12-indexer-cli --example source_benchmark
