@@ -42,3 +42,5 @@ pub mod shadow_source;
 pub mod shadow_pipeline;
 
 mod cached_prevout;
+
+mod prevout_archive;

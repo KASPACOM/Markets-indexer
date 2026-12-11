@@ -49,6 +49,8 @@ jobs:
     - run: python scripts/ci/verify_serving_inventory.py
     - run: python scripts/shadow-v2/test_worker_split.py
     - run: python scripts/shadow-v2/test_completed_sync.py
+    - run: python scripts/shadow-v2/test_serving_retry.py
+    - run: python scripts/shadow-v2/test_serving_reuse.py
     - run: python scripts/shadow-v2/test_coordination.py
     - run: python scripts/shadow-v2/test_database_safety.py
     - run: python scripts/shadow-v2/test_direct_sync.py
@@ -291,6 +293,12 @@ jobs:
     - feat/source-serving-catchup
     - docs/split-direct-sync
     - feat/split-direct-sync
+    - docs/direct-prevout-archive-20261211
+    - feat/direct-prevout-archive-20261211
+    - docs/serving-reorg-retry-20261211
+    - fix/serving-reorg-retry-20261211
+    - docs/serving-projection-reuse-20261211
+    - fix/serving-projection-reuse-20261211
   workflow_dispatch: null
 concurrency:
   group: markets-${{ github.workflow }}-${{ github.ref }}

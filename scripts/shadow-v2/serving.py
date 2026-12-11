@@ -249,6 +249,34 @@ def verify_constraints(bank):
             bank.execute(sql.SQL('ALTER TABLE {} VALIDATE CONSTRAINT {}').format(sql.SQL(row['tab']),sql.Identifier(row['conname'])))
 
 
+class SupersededTarget(Exception):
+    """The node invalidated an unpublished target; canonical progress is retained."""
+
+
+def eligible_target(source):
+    # One statement binds the candidate completion to the current reorg epoch.
+    # Publication still rechecks under REORG_LOCK after all bank validation.
+    return source.execute('SELECT c.* FROM shadow_v2.completions c CROSS JOIN shadow_v2.serving s WHERE NOT s.invalidation_pending AND c.reorg_epoch=s.reorg_epoch ORDER BY c.sequence DESC LIMIT 1').fetchone()
+
+
+def can_keep_projection(source, bank, state, target):
+    # Undo stays intact and keeps capturing. Fall back before half of the hard
+    # 128 MiB journal limit; the database still enforces the full limit.
+    if (state['sequence'] <= 0 or state['building'] or not state['verified'] or state['projection_bytes'] >= 67108864
+            or state['reorg_epoch'] != target['reorg_epoch']):
+        return False
+    # A sealed bank can still have failed final publication. Require the exact
+    # last successful acknowledgement, not its local verified flag alone.
+    acknowledged = source.execute('SELECT 1 FROM shadow_v2.bank_progress WHERE bank=%s AND sequence=%s AND revision=%s AND checkpoint_hash=%s AND reorg_epoch=%s',
+                                  (state['bank'],state['sequence'],state['revision'],state['checkpoint_hash'],state['reorg_epoch'])).fetchone()
+    if acknowledged is None:
+        return False
+    tables = [row['table_name'] for row in bank.execute('SELECT DISTINCT table_name FROM serving_v2.projection_undo')]
+    overlap = one(source, 'SELECT EXISTS(SELECT 1 FROM shadow_v2.completions c JOIN shadow_v2.undo u ON u.plan_id=c.plan_id AND u.id<=c.undo_end WHERE c.sequence>%s AND c.sequence<=%s AND u.table_name=ANY(%s)) AS overlap',
+                  (state['sequence'],target['sequence'],tables))['overlap']
+    return not overlap
+
+
 def build_once(source, bank_envs, binary):
     require(identity(source)['format_version'] == 2, 'wrong canonical format')
     require(one(source,'SELECT pg_try_advisory_lock(%s) AS locked',(BUILDER_LOCK,))['locked'], 'another serving builder owns the network')
@@ -257,7 +285,7 @@ def build_once(source, bank_envs, binary):
         selected = one(source, 'SELECT * FROM shadow_v2.serving')
         label = 'b' if selected['bank'] == 'a' else 'a'
         source.execute('SELECT pg_advisory_lock(%s)', (BANK_LOCKS[label],))
-        target = source.execute('SELECT * FROM shadow_v2.completions ORDER BY sequence DESC LIMIT 1').fetchone()
+        target = eligible_target(source)
         if target is None or target['sequence'] <= selected['sequence']:
             return False
         env = bank_envs[0 if label == 'a' else 1]
@@ -265,11 +293,22 @@ def build_once(source, bank_envs, binary):
             state = one(bank, 'SELECT * FROM serving_v2.bank')
             require(state['bank'] == label and state['instance_id'] == identity(source)['instance_id'], 'bank identity mismatch')
             require(state['sequence'] <= target['sequence'], 'bank ahead of canonical completion')
+            keep_projection = can_keep_projection(source,bank,state,target)
             epoch = one(bank, 'UPDATE serving_v2.bank SET building=true,verified=false,capture_projection=false,build_epoch=build_epoch+1 RETURNING build_epoch')['build_epoch']
             bank.execute("SELECT set_config('serving_v2.epoch',%s,false)",(str(epoch),))
             bank.execute('SELECT serving_v2.prepare_metadata()')
-            with stage('reverse_projection', bank=label, sequence=target['sequence']):
-                reverse_projection(bank)
+            if keep_projection:
+                # The disjointness proof covers this exact frozen target only.
+                print(json.dumps({'stage':'retained_projection','bank':label,'sequence':state['sequence'],
+                                  'target':target['sequence'],'projection_bytes':state['projection_bytes']}), flush=True)
+            else:
+                with stage('reverse_projection', bank=label, sequence=state['sequence']):
+                    reverse_projection(bank)
+                # Reversal can be slow. Do not spend that time aging the target.
+                target = eligible_target(source)
+                if target is None:
+                    raise SupersededTarget('reorg invalidation pending after reversal')
+            require(state['sequence'] <= target['sequence'], 'bank ahead of canonical completion')
             with stage('canonical_transfer', bank=label, sequence=target['sequence']):
                 while True:
                     current = one(bank, 'SELECT sequence FROM serving_v2.bank')['sequence']
@@ -299,13 +338,17 @@ def build_once(source, bank_envs, binary):
                 # This SHARE lock orders publication against reorg invalidation.
                 source.execute('SELECT pg_advisory_xact_lock_shared(%s)', (REORG_LOCK,))
                 current = one(source,'SELECT * FROM shadow_v2.serving FOR UPDATE')
-                require(not current['invalidation_pending'] and current['reorg_epoch'] == target['reorg_epoch'], 'reorg invalidated projection target')
+                if current['invalidation_pending'] or current['reorg_epoch'] != target['reorg_epoch']:
+                    raise SupersededTarget('reorg invalidated projection target')
                 require(current['bank'] != label, 'cannot rewrite published bank')
                 source.execute('UPDATE shadow_v2.bank_progress SET sequence=%s,revision=%s,checkpoint_hash=%s,reorg_epoch=%s WHERE bank=%s',
                                (target['sequence'],target['revision'],target['target_hash'],target['reorg_epoch'],label))
                 source.execute('UPDATE shadow_v2.serving SET bank=%s,sequence=%s,generation=%s,ready=true,checkpoint_hash=%s,checkpoint_score=%s,checkpoint_ms=%s,verified_at=clock_timestamp()',
                                (label,target['sequence'],target['sequence'],target['target_hash'],target['target_score'],checkpoint))
             return True
+    except SupersededTarget as error:
+        print(json.dumps({'stage':'projection_superseded','bank':label,'reason':str(error)}), flush=True)
+        return False
     finally:
         if label is not None:
             source.execute('SELECT pg_advisory_unlock(%s)', (BANK_LOCKS[label],))
