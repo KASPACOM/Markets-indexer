@@ -137,6 +137,29 @@ class History(WorkerSplit):
             blocker.execute('SELECT 1 FROM shadow_v2.history_control FOR UPDATE')
             with self.assertRaises(psycopg.errors.LockNotAvailable):self.scalar('SELECT shadow_v2.history_sample()')
 
+    def test_live_resolution_and_reacceptance_reconcile_jobs(self):
+        self.enqueue();job,epoch=self.claim()[0]
+        self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",(job,epoch))
+        self.c.execute("UPDATE indexer_deferred_decodes SET status='resolved'")
+        self.scalar("SELECT shadow_v2.history_discover('fixture',16)")
+        self.assertEqual(self.scalar('SELECT state FROM shadow_v2.history_jobs'),'superseded')
+        self.assertEqual(self.scalar('SELECT retained_bytes FROM shadow_v2.history_control'),0)
+        self.c.execute("UPDATE indexer_deferred_decodes SET status='pending'")
+        self.scalar("SELECT shadow_v2.history_discover('fixture',16)")
+        self.assertEqual(self.scalar('SELECT state FROM shadow_v2.history_jobs'),'pending')
+        self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
+
+    def test_source_outage_during_admission_stays_unverified(self):
+        self.enqueue()
+        for _ in range(4):
+            job,epoch=self.claim()[0]
+            self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",(job,epoch))
+            self.scalar("SELECT shadow_v2.history_admission_failed(%s,'source_unavailable','node offline')",(job,))
+            self.c.execute('UPDATE shadow_v2.history_jobs SET next_attempt_at=clock_timestamp()')
+        self.assertEqual(self.scalar('SELECT state FROM shadow_v2.history_jobs'),'retry')
+        self.assertEqual(self.scalar("SELECT shadow_v2.history_status()->>'coverageStatus'"),'incomplete')
+        self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
+
     def test_disabled_worker_claims_nothing(self):
         self.enqueue();self.c.execute("UPDATE shadow_v2.history_control SET mode='disabled'")
         self.assertEqual(self.claim(),[])
