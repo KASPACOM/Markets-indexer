@@ -28,8 +28,7 @@ pub async fn prepare(pool: &PgPool, network: &str, once: bool) -> Result<()> {
         sqlx::query("UPDATE shadow_v2.worker_watermarks SET cursor=$1,updated_at=clock_timestamp() WHERE worker='history_prepare'")
             .bind(next).execute(&mut *tx).await?;
         tx.commit().await?;
-        let ready: bool = sqlx::query_scalar("SELECT b.timestamp_ms >= (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 FROM shadow_v2.control c JOIN blocks b ON b.hash=c.checkpoint_hash")
-            .fetch_one(pool).await?;
+        let ready = checkpoint_is_fresh(pool).await?;
         if ready {
             let pending: Vec<Vec<u8>> = sqlx::query_scalar("SELECT txid FROM shadow_v2.repair_queue WHERE state='pending' AND next_attempt_at<=clock_timestamp() ORDER BY next_attempt_at,txid LIMIT 2").fetch_all(pool).await?;
             // join! runs at most two bounded preparation futures, never state writes.
@@ -47,6 +46,13 @@ pub async fn prepare(pool: &PgPool, network: &str, once: bool) -> Result<()> {
         }
         tokio::select! { _=tokio::time::sleep(Duration::from_secs(5))=>{}, _=tokio::signal::ctrl_c()=>return Ok(()) }
     }
+}
+
+// A removed checkpoint block is a not-ready observation during recovery.
+// Keep the control row mandatory, and propagate actual database errors.
+async fn checkpoint_is_fresh(pool: &PgPool) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT COALESCE(b.timestamp_ms >= (extract(epoch FROM clock_timestamp())*1000)::bigint-5000,false) FROM shadow_v2.control c LEFT JOIN blocks b ON b.hash=c.checkpoint_hash")
+        .fetch_one(pool).await?)
 }
 
 async fn prepare_one(pool: &PgPool, writer: &PgPersister, id: Option<Vec<u8>>) -> Result<()> {
@@ -152,6 +158,41 @@ async fn defer_prepared(pool: &PgPool, id: &[u8], reason: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn readiness_fixture(pool: &PgPool) {
+        sqlx::raw_sql(shadow::MIGRATION).execute(pool).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE blocks(hash bytea PRIMARY KEY,timestamp_ms bigint NOT NULL); UPDATE shadow_v2.control SET checkpoint_hash=decode(repeat('00',32),'hex')")
+            .execute(pool).await.unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn missing_checkpoint_block_defers_and_recovers_without_restart(pool: PgPool) {
+        readiness_fixture(&pool).await;
+        assert!(!checkpoint_is_fresh(&pool).await.unwrap());
+        sqlx::query("INSERT INTO blocks SELECT checkpoint_hash,(extract(epoch FROM clock_timestamp())*1000)::bigint FROM shadow_v2.control")
+            .execute(&pool).await.unwrap();
+        assert!(checkpoint_is_fresh(&pool).await.unwrap());
+        sqlx::query("UPDATE blocks SET timestamp_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint-10000")
+            .execute(&pool).await.unwrap();
+        assert!(!checkpoint_is_fresh(&pool).await.unwrap());
+        sqlx::query("DELETE FROM blocks").execute(&pool).await.unwrap();
+        assert!(!checkpoint_is_fresh(&pool).await.unwrap());
+        sqlx::query("INSERT INTO blocks SELECT checkpoint_hash,(extract(epoch FROM clock_timestamp())*1000)::bigint FROM shadow_v2.control")
+            .execute(&pool).await.unwrap();
+        assert!(checkpoint_is_fresh(&pool).await.unwrap());
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn missing_control_and_database_failures_are_still_errors(pool: PgPool) {
+        readiness_fixture(&pool).await;
+        sqlx::query("DELETE FROM shadow_v2.control").execute(&pool).await.unwrap();
+        let error = checkpoint_is_fresh(&pool).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::RowNotFound)));
+        sqlx::query("INSERT INTO shadow_v2.control DEFAULT VALUES").execute(&pool).await.unwrap();
+        sqlx::query("DROP TABLE blocks").execute(&pool).await.unwrap();
+        let error = checkpoint_is_fresh(&pool).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Database(_))));
+    }
 
     #[sqlx::test(migrations = false)]
     async fn immature_unavailable_and_locked_repairs_do_not_hold_canonical_progress(pool: PgPool) {
