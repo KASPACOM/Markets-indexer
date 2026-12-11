@@ -38,38 +38,51 @@ impl ShadowSource {
                 )),
             )
             .await?;
-        ensure!(
-            response.0.entries.len() <= crate::bounded_notification::MAX_CURRENT_UTXOS,
-            "history oversized: UTXO response"
-        );
-        let id: RpcHash = body.transaction_id.parse()?;
-        for output in wanted {
-            let matches: Vec<_> = response
-                .0
-                .entries
-                .iter()
-                .filter(|e| {
-                    e.outpoint.transaction_id == id && u64::from(e.outpoint.index) == output.index
-                })
-                .collect();
-            ensure!(
-                matches.len() == 1,
-                "history integrity: output is spent or current evidence is absent"
-            );
-            let entry = &matches[0].utxo_entry;
-            ensure!(
-                entry.amount == output.amount
-                    && entry.script_public_key.version() == 0
-                    && hex::encode(entry.script_public_key.script()) == output.script_public_key,
-                "history integrity: current output differs"
-            );
-            if let Some(covenant) = output.canonical_covenant_id() {
-                ensure!(
-                    entry.covenant_id == Some(covenant.parse()?),
-                    "history integrity: current covenant differs"
-                );
-            }
-        }
-        Ok(())
+        match_history_outputs(body, &wanted, &response.0.entries)
     }
+}
+
+fn match_history_outputs(
+    body: &RestTransaction,
+    wanted: &[&tn12_indexer_core::RestTxOutput],
+    entries: &[RpcUtxosByAddressesEntry],
+) -> Result<()> {
+    ensure!(
+        entries.len() <= crate::bounded_notification::MAX_CURRENT_UTXOS,
+        "history oversized: UTXO response"
+    );
+    let id: RpcHash = body.transaction_id.parse()?;
+    for output in wanted {
+        let matches: Vec<_> = response
+            .0
+            .entries
+            .iter()
+            .filter(|e| {
+                e.outpoint.transaction_id == id && u64::from(e.outpoint.index) == output.index
+            })
+            .collect();
+        ensure!(
+            matches.len() == 1,
+            "history integrity: output is spent or current evidence is absent"
+        );
+        let entry = &matches[0].utxo_entry;
+        ensure!(
+            entry.amount == output.amount
+                && entry.script_public_key.version() == 0
+                && hex::encode(entry.script_public_key.script()) == output.script_public_key,
+            "history integrity: current output differs"
+        );
+        if let Some(covenant) = output.canonical_covenant_id() {
+            ensure!(
+                entry.covenant_id == Some(covenant.parse()?),
+                "history integrity: current covenant differs"
+            );
+        } else {
+            ensure!(
+                entry.covenant_id.is_none(),
+                "history unsupported: native identity absent from retained output"
+            );
+        }
+    }
+    Ok(())
 }
