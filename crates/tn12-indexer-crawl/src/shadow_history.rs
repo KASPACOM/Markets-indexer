@@ -53,9 +53,7 @@ fn match_history_outputs(
     );
     let id: RpcHash = body.transaction_id.parse()?;
     for output in wanted {
-        let matches: Vec<_> = response
-            .0
-            .entries
+        let matches: Vec<_> = entries
             .iter()
             .filter(|e| {
                 e.outpoint.transaction_id == id && u64::from(e.outpoint.index) == output.index
