@@ -664,8 +664,10 @@ async fn split_bad_evidence_does_not_leave_an_active_plan(pool: PgPool) {
 
 // Compare semantic rows, excluding only the action sequence ID. Acceptance
 // hashes, spend links, token amounts and all decoded state remain in the oracle.
+// Sort actions by the complete semantic row: a transaction may emit multiple
+// continuation actions for the same covenant, so (txid,covenant,action) ties.
 async fn recovery_state(pool: &PgPool) -> Value {
-    sqlx::query_scalar("SELECT jsonb_build_object('utxos',COALESCE((SELECT jsonb_agg(to_jsonb(u) ORDER BY txid,vout) FROM covenant_utxos u),'[]'), 'actions',COALESCE((SELECT jsonb_agg(to_jsonb(a)-'id' ORDER BY txid,covenant_id,action) FROM covenant_actions a),'[]'), 'holders',COALESCE((SELECT jsonb_agg(to_jsonb(h) ORDER BY covenant_id,owner_identifier,identifier_type) FROM kcc20_holders h),'[]'))")
+    sqlx::query_scalar("SELECT jsonb_build_object('utxos',COALESCE((SELECT jsonb_agg(to_jsonb(u) ORDER BY txid,vout) FROM covenant_utxos u),'[]'), 'actions',COALESCE((SELECT jsonb_agg(to_jsonb(a)-'id' ORDER BY (to_jsonb(a)-'id')::text) FROM covenant_actions a),'[]'), 'holders',COALESCE((SELECT jsonb_agg(to_jsonb(h) ORDER BY covenant_id,owner_identifier,identifier_type) FROM kcc20_holders h),'[]'))")
         .fetch_one(pool).await.unwrap()
 }
 
