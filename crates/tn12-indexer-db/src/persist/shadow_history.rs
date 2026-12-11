@@ -9,6 +9,14 @@ async fn affected(conn: &mut sqlx::PgConnection, raw: &Value) -> Result<Value> {
         body.inputs.len() + body.outputs.len() <= 32,
         "history oversized: more than 32 outpoints"
     );
+    // A later undecoded spender may not have a UTXO row yet. Its canonical
+    // retained body is still a conflict, regardless of reason or sequence.
+    let descendant: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block WHERE d.status='pending' AND lower((d.raw_transaction->'inputs')::text)::jsonb @> $1)")
+        .bind(serde_json::json!([{"previous_outpoint_hash":body.transaction_id.to_ascii_lowercase()}])).fetch_one(&mut *conn).await?;
+    anyhow::ensure!(
+        !descendant,
+        "history integrity: retained descendant requires coordinated repair"
+    );
     let mut keys = std::collections::BTreeSet::new();
     for input in &body.inputs {
         keys.insert((
@@ -157,6 +165,11 @@ impl PgPersister {
         .fetch_one(&mut **tx)
         .await?;
         anyhow::ensure!(valid, "history evidence changed: reorg epoch");
+        let published: bool=sqlx::query_scalar("SELECT direct_sync_verified AND direct_verified_epoch=s.reorg_epoch AND direct_verified_at>=clock_timestamp()-interval '5 seconds' AND source_checked_at>=clock_timestamp()-interval '5 seconds' AND NOT s.invalidation_pending FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s").fetch_one(&mut **tx).await?;
+        anyhow::ensure!(
+            published,
+            "history evidence changed: source publication proof is not fresh"
+        );
         let raw: Option<Value> = sqlx::query_scalar("SELECT d.raw_transaction FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block WHERE d.sequence=$1 AND d.txid=$2 AND d.block_hash=$3 AND d.status='pending' AND d.blue_score<=$4-1000 FOR UPDATE OF d")
             .bind(sequence).bind(&id).bind(&block).bind(score).fetch_optional(&mut **tx).await?;
         anyhow::ensure!(

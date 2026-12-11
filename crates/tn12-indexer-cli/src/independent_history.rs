@@ -189,17 +189,8 @@ pub async fn apply_one(
         let Some((epoch, plan)) = writer.apply_history_job_in(&mut tx, id, owner).await? else {
             return Ok(false);
         };
-        // A preflight may overlap a canonical window that retains an undecoded
-        // descendant without creating a spent UTXO row. Recheck under ownership.
-        let raw: Value = sqlx::query_scalar("SELECT evidence->'evidence'->'body' FROM shadow_v2.history_jobs WHERE id=$1").bind(id).fetch_one(&mut *tx).await?;
-        let body: tn12_indexer_core::RestTransaction = serde_json::from_value(raw)?;
-        let mut source=ShadowSource::connect(endpoint,network).await?;
-        source.verify_history_outputs(&body).await?;
-        // Preserve the existing direct-ledger verification contract. No changes
-        // to the other session's tx-sync implementation are needed.
-        super::direct_sync::verify_for_publication(&mut tx, network, Some(endpoint), plan).await?;
-        let verified: bool=sqlx::query_scalar("SELECT direct_sync_verified AND NOT invalidation_pending FROM shadow_v2.control CROSS JOIN shadow_v2.serving").fetch_one(&mut *tx).await?;
-        ensure!(verified,"history evidence changed: publication verification failed");
+        // A repair preserves the checkpoint and direct ledger. The DB checks
+        // their existing publication proof and scoped descendants under ownership.
         writer
             .finish_history_job_in(&mut tx, id, epoch, plan)
             .await?;

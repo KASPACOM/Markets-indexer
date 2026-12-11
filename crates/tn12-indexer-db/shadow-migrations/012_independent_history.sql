@@ -6,7 +6,13 @@ DO $$ BEGIN
  IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='markets_history_worker') THEN
   CREATE ROLE markets_history_worker NOLOGIN;
  END IF;
+ IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='markets_history_observer') THEN
+  CREATE ROLE markets_history_observer NOLOGIN;
+ END IF;
 END $$;
+-- The CLI builds this concurrently before the transactional schema phase.
+CREATE INDEX IF NOT EXISTS history_pending_inputs ON public.indexer_deferred_decodes
+ USING gin ((lower((raw_transaction->'inputs')::text)::jsonb) jsonb_path_ops) WHERE status='pending';
 CREATE TABLE IF NOT EXISTS shadow_v2.history_control (
  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
  mode text NOT NULL DEFAULT 'disabled' CHECK(mode IN ('disabled','prepare','apply')),
@@ -126,7 +132,7 @@ BEGIN
  WHERE id=p_id;
  RETURN true;
 END $$;
-CREATE OR REPLACE FUNCTION shadow_v2.history_status() RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+CREATE OR REPLACE FUNCTION shadow_v2.history_status() RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
  SELECT jsonb_build_object('mode',c.mode,'heartbeatAt',c.heartbeat_at,'pauseReason',c.pause_reason,
  'retainedBytes',c.retained_bytes,'byteLimit',c.byte_limit,'lastCommitAt',c.last_commit_at,
  'coverageStatus','incomplete','lastError',c.last_error,
@@ -191,3 +197,6 @@ BEGIN
   healthy_since=CASE WHEN good THEN coalesce(healthy_since,clock_timestamp()) END;
 END $$;
 REVOKE ALL ON FUNCTION shadow_v2.history_admission_failed(bigint,text,text),shadow_v2.history_retry(bigint),shadow_v2.history_sample() FROM PUBLIC;
+
+GRANT USAGE ON SCHEMA shadow_v2 TO markets_history_observer;
+GRANT EXECUTE ON FUNCTION shadow_v2.history_status() TO markets_history_observer;
