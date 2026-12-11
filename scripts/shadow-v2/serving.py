@@ -31,6 +31,7 @@ KEY_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/007_serving_indexed_k
 ROLE_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/008_serving_replay_role.sql'
 PORTFOLIO_UNDO_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/009_serving_portfolio_undo.sql'
 UNDO_BATCH_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/010_serving_undo_batches.sql'
+BANK_KEY_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/011_serving_bank_key.sql'
 # Decode the candidate, never the indexed column. Invalid or uppercase evidence
 # did not match encode(bytea, 'hex') before and must not acquire new matches.
 GENESIS_MATCH = "c.genesis_txid=CASE WHEN s.evidence->>'transaction_id' ~ '^([0-9a-f][0-9a-f])*$' THEN decode(s.evidence->>'transaction_id','hex') END"
@@ -70,6 +71,7 @@ def migrate(source_env, bank_envs):
                 bank.execute(ROLE_SQL.read_text())
                 bank.execute(PORTFOLIO_UNDO_SQL.read_text())
                 bank.execute(UNDO_BATCH_SQL.read_text())
+                bank.execute(BANK_KEY_SQL.read_text())
 
 
 def require(value, message):
@@ -159,6 +161,7 @@ def seed(source_env, bank_envs):
                         bank.execute(ROLE_SQL.read_text())
                         bank.execute(PORTFOLIO_UNDO_SQL.read_text())
                         bank.execute(UNDO_BATCH_SQL.read_text())
+                        bank.execute(BANK_KEY_SQL.read_text())
                         bank.execute('INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash,revision) VALUES(%s,%s,%s,%s,%s,%s)',
                             (label,ident['instance_id'],ident['network'],control['metadata']['seed_manifest']['decoder_revision'],control['checkpoint_hash'],control['revision']))
                         bank.execute('INSERT INTO shadow_v2.identity(network,instance_id,format_version) VALUES(%s,%s,3)', (ident['network'],ident['instance_id']))
