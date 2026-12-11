@@ -47,6 +47,7 @@ jobs:
     - run: pip install -r scripts/shadow-v2/requirements.txt
     - run: python3 -m unittest discover -s scripts/tests -p test_dev_parity.py -v
     - run: python scripts/ci/verify_serving_inventory.py
+    - run: python scripts/shadow-v2/test_independent_history.py
     - run: python scripts/shadow-v2/test_worker_split.py
     - run: python scripts/shadow-v2/test_completed_sync.py
     - run: python scripts/shadow-v2/test_serving_retry.py
