@@ -273,6 +273,8 @@ class WorkerSplit(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('SHADOW_SPLIT_TEST_BINARY'), 'requires the built Rust projector')
     def test_full_schema_seed_project_publish_and_second_cycle(self):
         import test_database_safety
+        import serving
+        from unittest.mock import patch
         fixture=test_database_safety.DatabaseSafety('runTest')
         banks=[]
         keys=['SPLIT_FULL_SOURCE','SPLIT_FULL_A','SPLIT_FULL_B']
@@ -302,22 +304,28 @@ class WorkerSplit(unittest.TestCase):
                 os.environ[key]='postgresql://'+credentials+'@localhost/'+quote(name,safe='')+'?'+urlencode(parameters)
             seed(keys[0],keys[1:])
             with psycopg.connect(os.environ[keys[0]],autocommit=True,row_factory=dict_row) as source:
-                for cycle in (1,2):
+                for cycle in (1,2,3):
                     epoch=fixture.scalar("SELECT shadow_v2.acquire('full-schema')")
                     plan=fixture.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,%s)",
                         (epoch,H0,H0,Jsonb([{'kind':'anchor','evidence':{'hash':H0.hex()}}])))
                     with fixture.c.transaction():
                         fixture.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
-                        fixture.c.execute('UPDATE covenant_utxos SET amount_sompi=%s WHERE txid=%s',(5+cycle,H1))
+                        if cycle < 3:
+                            fixture.c.execute('UPDATE covenant_utxos SET amount_sompi=%s WHERE txid=%s',(5+cycle,H1))
+                        else:
+                            fixture.c.execute('UPDATE blocks SET timestamp_ms=timestamp_ms+1 WHERE hash=%s',(H0,))
                         fixture.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(epoch,plan))
                     fixture.c.execute("SELECT shadow_v2.consumer_done(%s,%s,'ingestor')",(epoch,plan))
                     revision=fixture.scalar('SELECT revision FROM shadow_v2.control')
                     fixture.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,%s)',(epoch,plan,revision))
-                    self.assertTrue(build_once(source,keys[1:],os.environ['SHADOW_SPLIT_TEST_BINARY']))
+                    with patch.object(serving,'reverse_projection',wraps=serving.reverse_projection) as reverse:
+                        self.assertTrue(build_once(source,keys[1:],os.environ['SHADOW_SPLIT_TEST_BINARY']))
+                        if cycle == 3:
+                            reverse.assert_not_called()
                     self.assertEqual(source.execute('SELECT bank,sequence,ready FROM shadow_v2.serving').fetchone(),
-                        {'bank':'a' if cycle==1 else 'b','sequence':cycle,'ready':True})
-                    with psycopg.connect(os.environ[keys[cycle]]) as bank:
-                        self.assertEqual(bank.execute('SELECT amount_sompi FROM covenant_utxos WHERE txid=%s',(H1,)).fetchone()[0],5+cycle)
+                        {'bank':'a' if cycle%2 else 'b','sequence':cycle,'ready':True})
+                    with psycopg.connect(os.environ[keys[1 if cycle%2 else 2]]) as bank:
+                        self.assertEqual(bank.execute('SELECT amount_sompi FROM covenant_utxos WHERE txid=%s',(H1,)).fetchone()[0],5+min(cycle,2))
         finally:
             for key,value in old.items():
                 if value is None: os.environ.pop(key,None)

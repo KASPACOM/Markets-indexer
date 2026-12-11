@@ -1,0 +1,107 @@
+"""PostgreSQL projection overlay reuse; no node, source or shared DB mutations."""
+import unittest
+from unittest.mock import patch
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+import serving
+import test_serving_retry
+import test_worker_split
+
+
+class ProjectionReuse(unittest.TestCase):
+    def setUp(self):
+        self.fixture=test_serving_retry.ServingRetry('runTest')
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.starts=[]
+        self.project_patch=patch.object(serving.subprocess,'run',side_effect=self.project)
+        self.project_patch.start()
+        self.addCleanup(self.project_patch.stop)
+
+    def project(self,*args,**kwargs):
+        with psycopg.connect(kwargs['env']['SHADOW_DATABASE_URL'],autocommit=True) as bank:
+            bank.execute("SELECT set_config('serving_v2.epoch',%s,false)",(kwargs['env']['SERVING_BUILD_EPOCH'],))
+            value=bank.execute("SELECT last_dirty_id FROM kcc20_projection_state WHERE name='activity_feed'").fetchone()[0]
+            self.starts.append(value)
+            bank.execute("UPDATE kcc20_projection_state SET last_dirty_id=last_dirty_id+1 WHERE name='activity_feed'")
+
+    def build(self,value,**kwargs):
+        self.fixture.complete(value,**kwargs)
+        self.assertTrue(self.fixture.build())
+
+    def warm(self):
+        self.build('first')
+        self.build('second')
+        self.assertEqual(self.starts,[0,0])
+
+    def test_disjoint_canonical_updates_retain_overlay_and_undo_stays_reversible(self):
+        self.warm()
+        with patch.object(serving,'reverse_projection',wraps=serving.reverse_projection) as reverse:
+            self.build('third')
+            reverse.assert_not_called()
+        self.assertEqual(self.starts,[0,0,1])
+        # Reorg forces complete reverse of BOTH retained projection writes.
+        self.build('fourth',reorg=True)
+        self.build('fifth')
+        self.assertEqual(self.starts[-2:],[0,0])
+        self.fixture.assert_bank_value('fifth')
+
+    def test_canonical_overlap_reverses_before_exact_preimage_application(self):
+        self.warm()
+        f=self.fixture.fixture
+        epoch=f.scalar("SELECT shadow_v2.acquire('overlap')")
+        plan=f.scalar('SELECT shadow_v2.begin_canonical(%s,%s,%s,10,%s)',
+                      (epoch,test_worker_split.H0,test_worker_split.H0,Jsonb([{'kind':'anchor','evidence':{'hash':test_worker_split.H0.hex()}}])))
+        with f.c.transaction():
+            f.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            f.c.execute("UPDATE kcc20_projection_state SET last_dirty_id=5 WHERE name='activity_feed'")
+            f.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(epoch,plan))
+        f.finish(epoch,plan)
+        with patch.object(serving,'reverse_projection',wraps=serving.reverse_projection) as reverse:
+            self.assertTrue(self.fixture.build())
+            reverse.assert_called_once()
+        self.assertEqual(self.starts[-1],5)
+
+    def test_unacknowledged_sealed_bank_reverses(self):
+        self.warm()
+        self.fixture.source.execute("UPDATE shadow_v2.bank_progress SET revision=revision+1 WHERE bank='a'")
+        with patch.object(serving,'reverse_projection',wraps=serving.reverse_projection) as reverse:
+            self.build('third')
+            reverse.assert_called_once()
+        self.assertEqual(self.starts[-1],0)
+
+    def test_partially_built_bank_reverses(self):
+        self.warm()
+        with serving.connect(self.fixture.keys[1]) as bank:
+            bank.execute('UPDATE serving_v2.bank SET building=true,verified=false')
+        self.build('third')
+        self.assertEqual(self.starts[-1],0)
+
+    def test_half_budget_and_epoch_boundary_reject_reuse_before_queries(self):
+        self.warm()
+        with serving.connect(self.fixture.keys[1]) as bank:
+            state=serving.one(bank,'SELECT * FROM serving_v2.bank')
+        target=serving.eligible_target(self.fixture.source)
+        self.assertFalse(serving.can_keep_projection(None,None,dict(state,projection_bytes=67108864),target))
+        self.assertFalse(serving.can_keep_projection(None,None,state,dict(target,reorg_epoch=target['reorg_epoch']+1)))
+
+    def test_new_completion_does_not_extend_checked_target(self):
+        self.warm()
+        self.fixture.complete('third')
+        keep=serving.can_keep_projection
+        def advance(source,bank,state,target):
+            result=keep(source,bank,state,target)
+            self.assertTrue(result)
+            self.fixture.complete('fourth')
+            return result
+        with patch.object(serving,'can_keep_projection',side_effect=advance):
+            self.assertTrue(self.fixture.build())
+        self.assertEqual(self.fixture.published()['sequence'],3)
+        self.fixture.assert_bank_value('third')
+        self.assertTrue(self.fixture.build())
+        self.fixture.assert_bank_value('fourth')
+
+
+if __name__=='__main__':
+    unittest.main()
