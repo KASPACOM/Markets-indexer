@@ -471,8 +471,11 @@ async fn pinned_with_selection_budget(
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             }
-            let fresh: bool = sqlx::query_scalar("SELECT $1::bigint BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
-            .bind(row.get::<Option<i64>,_>("checkpoint_ms")).fetch_one(&mut *tx).await?;
+            // Leave read handlers 500 ms before the unchanged five-second
+            // response fence. Never replay a handler after it has started.
+            let max_selection_age_ms: i64 = if wait_for_publication { 4500 } else { 5000 };
+            let fresh: bool = sqlx::query_scalar("SELECT $1::bigint BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-$2 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
+            .bind(row.get::<Option<i64>,_>("checkpoint_ms")).bind(max_selection_age_ms).fetch_one(&mut *tx).await?;
             if !fresh {
                 tx.rollback().await?;
                 if wait_for_publication {
