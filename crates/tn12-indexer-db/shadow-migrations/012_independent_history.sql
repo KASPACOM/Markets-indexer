@@ -76,12 +76,14 @@ BEGIN
   RAISE EXCEPTION 'invalid history decoder';
  END IF;
  SELECT * INTO STRICT c FROM shadow_v2.history_control WHERE singleton FOR UPDATE;
- IF c.decoder_revision=p_decoder THEN RETURN; END IF;
  UPDATE shadow_v2.history_jobs j SET state='superseded',evidence=NULL,affected=NULL,
   evidence_digest=NULL,source_epoch=NULL,prepared_at=NULL,lease_owner=NULL,lease_until=NULL,
   lease_epoch=lease_epoch+1,updated_at=clock_timestamp()
  WHERE j.decoder_revision<>p_decoder AND j.state<>'complete'
   AND NOT EXISTS(SELECT 1 FROM shadow_v2.history_receipts r WHERE r.job_id=j.id);
+ -- Older migrations may have already set this decoder without retiring jobs.
+ -- Always clean those jobs, but preserve mode and cursor on a repeat migration.
+ IF c.decoder_revision=p_decoder THEN RETURN; END IF;
  UPDATE shadow_v2.history_control SET decoder_revision=p_decoder,scan_cursor=0,
   mode='disabled',healthy_since=NULL,last_sample_at=NULL WHERE singleton;
 END $$;

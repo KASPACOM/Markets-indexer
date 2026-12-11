@@ -162,6 +162,14 @@ impl PgPersister {
         if canonical_available.is_none() {
             return Ok(None);
         }
+        // request_tx_sync uses this transaction lock for admission. Hold it
+        // through ownership acquisition so no request can slip past the check.
+        let admission_available: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(1415074642,1)",
+        ).fetch_one(&mut **tx).await?;
+        if !admission_available {
+            return Ok(None);
+        }
         let direct_pending: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM shadow_v2.tx_sync_requests WHERE expires_at>clock_timestamp())",
         ).fetch_one(&mut **tx).await?;
