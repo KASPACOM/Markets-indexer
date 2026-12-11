@@ -100,6 +100,74 @@ class ProjectionReuse(unittest.TestCase):
         target=serving.eligible_target(self.fixture.source)
         self.assertFalse(serving.can_keep_projection(None,None,dict(state,projection_bytes=67108864),target))
 
+    def header_completion(self, extra=None):
+        f=self.fixture.fixture
+        epoch=f.scalar("SELECT shadow_v2.acquire('headers')")
+        plan=f.scalar('SELECT shadow_v2.begin_canonical(%s,%s,%s,10,%s)',
+                      (epoch,test_worker_split.H0,test_worker_split.H0,Jsonb([{'kind':'remove','evidence':{'hash':test_worker_split.H0.hex()}}])))
+        with f.c.transaction():
+            f.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            f.c.execute('UPDATE blocks SET timestamp_ms=timestamp_ms+1')
+            if extra:
+                f.c.execute(extra)
+            f.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(epoch,plan))
+        f.finish(epoch,plan)
+
+    def warm_headers(self):
+        self.warm()
+        # Move both banks beyond the earlier fixture writes.
+        for _ in range(2):
+            self.header_completion()
+            self.assertTrue(self.fixture.build())
+
+    def test_header_only_epoch_change_retains_overlay_and_refreshes_header(self):
+        self.warm_headers()
+        self.header_completion()
+        with patch.object(serving,'reverse_projection',wraps=serving.reverse_projection) as reverse:
+            self.assertTrue(self.fixture.build())
+            reverse.assert_not_called()
+        self.assertEqual(self.starts[-1],1)
+        self.assertEqual(self.fixture.source.execute('SELECT checkpoint_ms FROM shadow_v2.serving').fetchone()['checkpoint_ms'],1003)
+
+    def test_entire_interval_is_checked_not_only_final_header_completion(self):
+        self.warm()
+        # Bank A still needs the sequence-2 fixture write, so this header-only
+        # target cannot reuse A's projection even though the last delta is safe.
+        self.header_completion()
+        with patch.object(serving,'reverse_projection',wraps=serving.reverse_projection) as reverse:
+            self.assertTrue(self.fixture.build())
+            reverse.assert_called_once()
+
+    def test_non_header_tables_always_reject_cross_epoch_reuse(self):
+        self.warm_headers()
+        for statement in (
+            'INSERT INTO kcc20_projection_dirty VALUES(0)',
+            "INSERT INTO covenants VALUES(decode(repeat('01',32),'hex'),decode(repeat('02',32),'hex'))",
+            "UPDATE fixture SET value='unknown-table'",
+        ):
+            with self.subTest(statement=statement):
+                self.header_completion(statement)
+                with serving.connect(self.fixture.keys[1]) as bank:
+                    state=serving.one(bank,'SELECT * FROM serving_v2.bank')
+                    self.assertFalse(serving.can_keep_projection(self.fixture.source,bank,state,serving.eligible_target(self.fixture.source)))
+                # Restore both bank baselines so every case is independent.
+                with patch.object(serving,'can_keep_projection',return_value=False):
+                    self.assertTrue(self.fixture.build())
+                    self.header_completion()
+                    self.assertTrue(self.fixture.build())
+
+    def test_header_reuse_still_rejects_projection_overlap_and_missing_ack(self):
+        self.warm_headers()
+        self.header_completion()
+        with serving.connect(self.fixture.keys[1]) as bank:
+            state=serving.one(bank,'SELECT * FROM serving_v2.bank')
+            target=serving.eligible_target(self.fixture.source)
+            self.assertTrue(serving.can_keep_projection(self.fixture.source,bank,state,target))
+            bank.execute("UPDATE serving_v2.projection_undo SET table_name='blocks'")
+            self.assertFalse(serving.can_keep_projection(self.fixture.source,bank,state,target))
+            self.fixture.source.execute("UPDATE shadow_v2.bank_progress SET revision=revision+1 WHERE bank='a'")
+            self.assertFalse(serving.can_keep_projection(self.fixture.source,bank,state,target))
+
     def test_new_completion_does_not_extend_checked_target(self):
         self.warm()
         self.fixture.complete('third')

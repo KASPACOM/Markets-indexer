@@ -305,10 +305,13 @@ class WorkerSplit(unittest.TestCase):
             seed(keys[0],keys[1:])
             with psycopg.connect(os.environ[keys[0]],autocommit=True,row_factory=dict_row) as source:
                 projected=None
-                for cycle in (1,2,3,4):
+                header_projection=None
+                old_header,new_header=bytes([91])*32,bytes([92])*32
+                for cycle in (1,2,3,4,5,6,7):
                     epoch=fixture.scalar("SELECT shadow_v2.acquire('full-schema')")
-                    plan=fixture.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,%s)",
-                        (epoch,H0,H0,Jsonb([{'kind':'anchor','evidence':{'hash':H0.hex()}}])))
+                    plan=fixture.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,%s,%s)",
+                        (epoch,new_header if cycle>=6 else H0,new_header if cycle>=5 else H0,11 if cycle>=5 else 10,
+                         Jsonb([{'kind':'remove' if cycle in (5,7) else 'anchor','evidence':{'hash':(old_header if cycle==5 else H0).hex()}}])))
                     with fixture.c.transaction():
                         fixture.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
                         if cycle == 1:
@@ -316,25 +319,42 @@ class WorkerSplit(unittest.TestCase):
                                               (bytes([49])*32,bytes([81])*32,H1,H0))
                             fixture.c.execute("INSERT INTO kcc20_holders(covenant_id,owner_identifier,identifier_type,amount_total,utxo_count,is_minter,last_change_ms) VALUES(%s,%s,0,25,1,false,1000)",
                                               (bytes([49])*32,bytes([17])*32))
+                            fixture.c.execute('INSERT INTO blocks VALUES(%s,9,9,ARRAY[]::bytea[],900,true,900)',(old_header,))
+                            fixture.c.execute("INSERT INTO covenant_actions(covenant_id,txid,block_hash,block_time_ms,action,entrypoint,decoded_args) VALUES(%s,%s,%s,1000,'spend','fillAskPartial',%s)",
+                                              (bytes([49])*32,H1,H0,Jsonb({'canonicalTokenId':(bytes([49])*32).hex(),'fillAmount':'2','unitPriceSompi':'5'})))
                         elif cycle < 4:
                             fixture.c.execute('UPDATE kcc20_holders SET amount_total=%s',(24+min(cycle,3),))
                         if cycle < 3:
                             fixture.c.execute('UPDATE covenant_utxos SET amount_sompi=%s WHERE txid=%s',(5+cycle,H1))
                         elif cycle == 3:
                             fixture.c.execute('UPDATE blocks SET timestamp_ms=timestamp_ms+1 WHERE hash=%s',(H0,))
+                        if cycle == 5:
+                            fixture.c.execute('DELETE FROM blocks WHERE hash=%s',(old_header,))
+                            fixture.c.execute('INSERT INTO blocks VALUES(%s,11,11,ARRAY[]::bytea[],86402000,true,86402000)',(new_header,))
+                            fixture.c.execute('INSERT INTO rest_replay_removed_blocks VALUES(%s,1,86402000)',(old_header,))
+                            fixture.c.execute('UPDATE snapshot_claim_history_revision SET revision=revision+1')
+                        elif cycle == 7:
+                            # A header delete that cascades into protocol state
+                            # must never qualify as a header-only transition.
+                            fixture.c.execute('DELETE FROM blocks WHERE hash=%s',(H0,))
                         fixture.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(epoch,plan))
                     fixture.c.execute("SELECT shadow_v2.consumer_done(%s,%s,'ingestor')",(epoch,plan))
                     revision=fixture.scalar('SELECT revision FROM shadow_v2.control')
                     fixture.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,%s)',(epoch,plan,revision))
-                    with patch.object(serving,'can_keep_projection',side_effect=serving.can_keep_projection if cycle<4 else lambda *args:False), patch.object(serving,'reverse_projection',wraps=serving.reverse_projection) as reverse:
+                    with patch.object(serving,'can_keep_projection',side_effect=serving.can_keep_projection if cycle not in (4,6) else lambda *args:False), patch.object(serving,'reverse_projection',wraps=serving.reverse_projection) as reverse:
                         self.assertTrue(build_once(source,keys[1:],os.environ['SHADOW_SPLIT_TEST_BINARY']))
-                        if cycle == 3:
+                        if cycle in (3,5):
                             reverse.assert_not_called()
-                        if cycle == 4:
+                        if cycle in (4,6,7):
                             reverse.assert_called_once()
                     self.assertEqual(source.execute('SELECT bank,sequence,ready FROM shadow_v2.serving').fetchone(),
                         {'bank':'a' if cycle%2 else 'b','sequence':cycle,'ready':True})
                     with psycopg.connect(os.environ[keys[1 if cycle%2 else 2]]) as bank:
+                        if cycle == 7:
+                            self.assertEqual(bank.execute('SELECT count(*) FROM covenant_utxos WHERE txid=%s',(H1,)).fetchone()[0],0)
+                            changed={r[0] for r in fixture.c.execute('SELECT DISTINCT table_name FROM shadow_v2.undo WHERE plan_id=%s',(plan,))}
+                            self.assertIn('covenant_utxos',changed)
+                            continue
                         self.assertEqual(bank.execute('SELECT amount_sompi FROM covenant_utxos WHERE txid=%s',(H1,)).fetchone()[0],5+min(cycle,2))
                         self.assertEqual(bank.execute('SELECT total_balance::text FROM kcc20_owner_portfolio_assets WHERE owner_identifier=%s AND canonical_token_id=%s',
                                                       (bytes([17])*32,bytes([49])*32)).fetchone()[0],str(24+min(cycle,3)))
@@ -344,6 +364,19 @@ class WorkerSplit(unittest.TestCase):
                             projected=derived
                         if cycle == 4:
                             self.assertEqual(derived,projected,'retained projection differs from full rebuild')
+                        market=bank.execute('SELECT volume_24h_sompi::text,volume_7d_sompi::text,source_blue_score FROM kcc20_market_summaries WHERE token_id=%s',(bytes([49])*32,)).fetchone()
+                        self.assertEqual(market,('10','10',10) if cycle<5 else ('0','10',11))
+                        if cycle>=5:
+                            self.assertEqual(bank.execute('SELECT revision,removed_at_ms FROM rest_replay_removed_blocks WHERE block_hash=%s',(old_header,)).fetchone(),(1,86402000))
+                            self.assertEqual(bank.execute('SELECT epoch,revision FROM snapshot_claim_history_revision').fetchone(),fixture.c.execute('SELECT epoch,revision FROM snapshot_claim_history_revision').fetchone())
+                            # Compare every derived table touched by the real
+                            # projector, not just one balance or row count.
+                            tables=[r[0] for r in bank.execute('SELECT DISTINCT table_name FROM serving_v2.projection_undo ORDER BY table_name')]
+                            snapshot={table:bank.execute(sql.SQL("SELECT coalesce(jsonb_agg(v ORDER BY v::text),'[]'::jsonb) FROM (SELECT to_jsonb(p)-'refreshed_at_ms'-'updated_at_ms' AS v FROM {} p) q").format(sql.Identifier(table))).fetchone()[0] for table in tables}
+                            if cycle==5:
+                                header_projection=snapshot
+                            else:
+                                self.assertEqual(snapshot,header_projection,'header-only retained projection differs from forced reversal')
         finally:
             for key,value in old.items():
                 if value is None: os.environ.pop(key,None)
