@@ -51,6 +51,8 @@ fn failure_kind(error: &str) -> &'static str {
         "integrity"
     } else if error.contains("unsupported") {
         "unsupported"
+    } else if error.contains("source_unavailable") {
+        "source_unavailable"
     } else if error.contains("evidence changed") {
         "changed"
     } else {
@@ -150,7 +152,9 @@ pub async fn apply_one(
             let checked: Result<std::time::Instant> = async {
                 let body: tn12_indexer_core::RestTransaction =
                     serde_json::from_value(evidence["evidence"]["body"].clone())?;
-                let mut source = ShadowSource::connect(&endpoint, &network).await?;
+                let mut source = ShadowSource::connect(&endpoint, &network)
+                    .await
+                    .context("history source_unavailable")?;
                 ensure!(
                     source
                         .direct_block_is_canonical(
@@ -163,7 +167,10 @@ pub async fn apply_one(
                         .await?,
                     "history evidence changed: source acceptance"
                 );
-                source.verify_history_outputs(&body).await?;
+                source
+                    .verify_history_outputs(&body)
+                    .await
+                    .context("history source_unavailable")?;
                 Ok(std::time::Instant::now())
             }
             .await;
@@ -181,10 +188,9 @@ pub async fn apply_one(
     let (id, checked) = admission.pending.take().unwrap().await?;
     let result: Result<bool> = async {
         let observed = checked?;
-        ensure!(
-            observed.elapsed() <= Duration::from_secs(3),
-            "history evidence changed: prepared source observation expired"
-        );
+        if observed.elapsed() > Duration::from_secs(3) {
+            return Ok(false);
+        }
         let mut tx = pool.begin().await?;
         let Some((epoch, plan)) = writer.apply_history_job_in(&mut tx, id, owner).await? else {
             return Ok(false);
