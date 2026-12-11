@@ -1047,7 +1047,7 @@ async fn independent_history_restricted_worker_passes_real_startup_and_preparati
     shadow::verify_decoder(&restricted,"fixture").await.unwrap();
     let sequence:i64=sqlx::query_scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE id=$1")
         .bind(job).fetch_one(&restricted).await.unwrap();
-    let worker=PgPersister::for_wrpc(restricted.clone(),"testnet-10".into()).unwrap();
+    let worker=PgPersister::for_wrpc(restricted.clone(),"testnet-10").unwrap();
     assert!(worker.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().is_some());
     assert!(sqlx::query("DELETE FROM shadow_v2.guarded_tables").execute(&restricted).await.is_err());
     assert!(sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=9999").execute(&restricted).await.is_err());
