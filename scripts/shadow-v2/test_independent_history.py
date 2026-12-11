@@ -160,6 +160,32 @@ class History(WorkerSplit):
         self.assertEqual(self.scalar("SELECT shadow_v2.history_status()->>'coverageStatus'"),'incomplete')
         self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
 
+    def test_provisioned_worker_and_api_have_only_intended_access(self):
+        import sys,uuid,secrets
+        from psycopg import sql
+        sys.path.insert(0,str(ROOT/'scripts/hetzner'))
+        from provision_history_roles import provision
+        suffix=uuid.uuid4().hex
+        worker='history_test_'+suffix
+        api='history_api_'+suffix
+        self.c.execute('CREATE TABLE covenant_utxos(txid bytea)')
+        self.c.execute(sql.SQL('CREATE ROLE {} NOLOGIN').format(sql.Identifier(api)))
+        try:
+            instance=self.scalar('SELECT instance_id::text FROM shadow_v2.identity')
+            provision(self.c,instance,worker,api,secrets.token_urlsafe(24))
+            self.c.execute(sql.SQL('SET ROLE {}').format(sql.Identifier(worker)))
+            self.assertFalse(self.scalar("SELECT has_table_privilege(current_user,'shadow_v2.control','UPDATE')"))
+            self.assertEqual(self.scalar("SELECT shadow_v2.history_status()->>'coverageStatus'"),'incomplete')
+            self.c.execute('RESET ROLE')
+            self.c.execute(sql.SQL('SET ROLE {}').format(sql.Identifier(api)))
+            self.assertEqual(self.scalar("SELECT shadow_v2.history_status()->>'mode'"),'prepare')
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):self.scalar("SELECT shadow_v2.history_claim('bad',1)")
+        finally:
+            self.c.execute('RESET ROLE')
+            for role in [worker,api]:
+                self.c.execute(sql.SQL('DROP OWNED BY {}').format(sql.Identifier(role)))
+                self.c.execute(sql.SQL('DROP ROLE {}').format(sql.Identifier(role)))
+
     def test_disabled_worker_claims_nothing(self):
         self.enqueue();self.c.execute("UPDATE shadow_v2.history_control SET mode='disabled'")
         self.assertEqual(self.claim(),[])
