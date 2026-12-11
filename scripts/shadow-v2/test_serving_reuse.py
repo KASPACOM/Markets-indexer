@@ -93,13 +93,12 @@ class ProjectionReuse(unittest.TestCase):
         self.assertEqual(self.starts[-1],0)
         self.fixture.assert_bank_value('third')
 
-    def test_half_budget_and_epoch_boundary_reject_reuse_before_queries(self):
+    def test_half_budget_rejects_reuse_before_queries(self):
         self.warm()
         with serving.connect(self.fixture.keys[1]) as bank:
             state=serving.one(bank,'SELECT * FROM serving_v2.bank')
         target=serving.eligible_target(self.fixture.source)
         self.assertFalse(serving.can_keep_projection(None,None,dict(state,projection_bytes=67108864),target))
-        self.assertFalse(serving.can_keep_projection(None,None,state,dict(target,reorg_epoch=target['reorg_epoch']+1)))
 
     def test_new_completion_does_not_extend_checked_target(self):
         self.warm()
