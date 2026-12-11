@@ -30,6 +30,7 @@ jobs:
         ports: [5432:5432]
         options: --health-cmd="pg_isready -U postgres" --health-interval=5s --health-timeout=5s --health-retries=10
     env:
+      SHADOW_PG_BIN: /tmp/shadow-pg-client
       SHADOW_TEST_ADMIN_DSN: postgresql://postgres:disposable_test_only@127.0.0.1:5432/postgres
       SHADOW_BOOTSTRAP_IMAGE: ${{ matrix.image }}
       SHADOW_BOOTSTRAP_MAJOR: ${{ matrix.major }}
@@ -39,6 +40,14 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r scripts/shadow-v2/requirements.txt
+      - name: Use clients from the tested PostgreSQL image
+        run: |
+          mkdir -p "$SHADOW_PG_BIN"
+          for tool in pg_dump pg_restore psql; do
+            docker cp '${{ job.services.postgres.id }}:/usr/lib/postgresql/${{ matrix.major }}/bin/'"$tool" "$SHADOW_PG_BIN/"
+          done
+          "$SHADOW_PG_BIN/pg_dump" --version
+          "$SHADOW_PG_BIN/pg_restore" --version
       - name: Verify syntax and import boundary
         run: |
           python -m py_compile scripts/shadow-v2/adopt_clone.py scripts/shadow-v2/clone_provenance.py scripts/dev/attest_clone.py
@@ -48,6 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p evidence
+          python scripts/shadow-v2/test_serving_retry.py -v 2>&1 | tee evidence/serving-retry.txt
           python scripts/shadow-v2/test_clone_provenance.py -v 2>&1 | tee evidence/provenance.txt
           python scripts/dev/test_clone_attestor.py -v 2>&1 | tee evidence/attestor.txt
           python scripts/dev/test_checkpoint_supplement.py -v 2>&1 | tee evidence/checkpoint.txt
