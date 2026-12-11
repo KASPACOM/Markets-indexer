@@ -201,3 +201,7 @@ pub(crate) fn output_commitment_matches(tx: &RestTransaction) -> bool {
     })()
     .unwrap_or(false)
 }
+
+#[cfg(test)]
+#[path = "prevout_archive_tests.rs"]
+mod tests;
