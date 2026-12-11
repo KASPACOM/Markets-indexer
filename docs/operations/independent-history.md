@@ -20,7 +20,8 @@ correction in one transaction. No new database or host is involved.
    new worker login and existing canonical API login as `--worker-login` and
    `--api-login`. The script verifies database identity and refuses reuse of a
    canonically privileged worker. The API receives the observer role before its
-   updated runtime starts.
+   updated runtime starts. A `NOINHERIT` API login receives the narrow status
+   function permission directly; its other role inheritance stays unchanged.
 4. Install a mode-0600 `/etc/markets-indexer/history.env` using the restricted
    login in `SHADOW_DATABASE_URL`, the current `SHADOW_INSTANCE_ID` and the normal
    logging configuration. Use the existing pinned image file. The supplied
@@ -91,3 +92,11 @@ Monitor accepted-to-queryable p95 below two seconds, occasional latency no highe
 than three seconds, queued work and current-serving parity. Completion still
 requires the planned load/failure scenarios and 24 continuous clean hours.
 This runbook and a green CI result do not establish that acceptance period.
+
+During a writer handoff, inspect its systemd dependents. On this host both
+`markets-projector` and `markets-repair` have `PartOf=markets-writer.service`.
+An explicit stop followed by start does not restart those dependents. Start the
+projector and verify serving checkpoint progress before declaring API recovery.
+The canonical migration must be owned by `markets_owner`; an administrator can
+pre-create the two NOLOGIN history groups before running `migrate-history` with
+the canonical owner credential.
