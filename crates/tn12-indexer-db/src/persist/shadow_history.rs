@@ -122,9 +122,14 @@ impl PgPersister {
         owner: &str,
     ) -> Result<Option<(i64, i64)>> {
         Self::set_persist_query_limits(tx).await?;
-        sqlx::query("SELECT 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE NOWAIT")
-            .execute(&mut **tx)
-            .await?;
+        // Contention is admission pressure, not a failed repair. A normal API
+        // reader or preparation worker must not consume this job's retry budget.
+        let history_available: Option<bool> = sqlx::query_scalar(
+            "SELECT true FROM shadow_v2.history_control WHERE singleton FOR UPDATE SKIP LOCKED",
+        ).fetch_optional(&mut **tx).await?;
+        if history_available.is_none() {
+            return Ok(None);
+        }
         let receipt: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM shadow_v2.history_receipts WHERE job_id=$1)",
         )
@@ -151,8 +156,12 @@ impl PgPersister {
         // A direct request may arrive during the asynchronous node check.
         // Serialize this final admission decision with canonical mutations, but
         // leave ownership and durable state unchanged when direct work is due.
-        sqlx::query("SELECT 1 FROM shadow_v2.control FOR UPDATE NOWAIT")
-            .execute(&mut **tx).await?;
+        let canonical_available: Option<bool> = sqlx::query_scalar(
+            "SELECT true FROM shadow_v2.control FOR UPDATE SKIP LOCKED",
+        ).fetch_optional(&mut **tx).await?;
+        if canonical_available.is_none() {
+            return Ok(None);
+        }
         let direct_pending: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM shadow_v2.tx_sync_requests WHERE expires_at>clock_timestamp())",
         ).fetch_one(&mut **tx).await?;
