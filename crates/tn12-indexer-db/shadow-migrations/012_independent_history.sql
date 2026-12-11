@@ -160,7 +160,7 @@ REVOKE ALL ON FUNCTION shadow_v2.history_account(),shadow_v2.history_discover(te
  shadow_v2.history_failed(bigint,bigint,text,text,text),shadow_v2.history_status() FROM PUBLIC;
 GRANT USAGE ON SCHEMA public,shadow_v2 TO markets_history_worker;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO markets_history_worker;
-GRANT SELECT ON shadow_v2.identity,shadow_v2.control,shadow_v2.serving,shadow_v2.steps,shadow_v2.acceptance_events,
+GRANT SELECT ON shadow_v2.identity,shadow_v2.guarded_tables,shadow_v2.control,shadow_v2.serving,shadow_v2.steps,shadow_v2.acceptance_events,
  shadow_v2.history_control,shadow_v2.history_jobs,shadow_v2.history_receipts,shadow_v2.repair_queue TO markets_history_worker;
 GRANT EXECUTE ON FUNCTION shadow_v2.history_discover(text,integer),shadow_v2.history_claim(text,integer),
  shadow_v2.history_prepared(bigint,bigint,text,jsonb,jsonb,bigint),shadow_v2.history_failed(bigint,bigint,text,text,text),
