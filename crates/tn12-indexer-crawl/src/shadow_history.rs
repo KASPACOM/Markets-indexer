@@ -68,6 +68,11 @@ impl ShadowSource {
                     entry.covenant_id == Some(covenant.parse()?),
                     "history integrity: current covenant differs"
                 );
+            } else {
+                ensure!(
+                    entry.covenant_id.is_none(),
+                    "history unsupported: native identity absent from retained output"
+                );
             }
         }
         Ok(())

@@ -4,10 +4,10 @@ DO $$ BEGIN
   RAISE EXCEPTION 'independent history requires TN10 format 2';
  END IF;
  IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='markets_history_worker') THEN
-  CREATE ROLE markets_history_worker NOLOGIN;
+  BEGIN CREATE ROLE markets_history_worker NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END;
  END IF;
  IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='markets_history_observer') THEN
-  CREATE ROLE markets_history_observer NOLOGIN;
+  BEGIN CREATE ROLE markets_history_observer NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END;
  END IF;
 END $$;
 -- The CLI builds this concurrently before the transactional schema phase.
@@ -83,6 +83,9 @@ BEGIN
   VALUES(item.sequence,p_decoder,item.txid,item.block_hash,
    greatest(item.attempts,coalesce((SELECT attempts FROM shadow_v2.repair_queue WHERE txid=item.txid),0)),
    left(coalesce((SELECT last_error FROM shadow_v2.repair_queue WHERE txid=item.txid),item.last_error),512)) ON CONFLICT DO NOTHING;
+  UPDATE shadow_v2.history_jobs SET state='needs_review',error_kind='reopened_obligation',
+   last_error='previously committed obligation is pending again; retained receipt requires review',updated_at=clock_timestamp()
+  WHERE obligation_sequence=item.sequence AND decoder_revision=p_decoder AND state='complete';
   last_seen:=item.sequence;n:=n+1;
  END LOOP;
  UPDATE shadow_v2.history_control SET scan_cursor=coalesce(last_seen,0),decoder_revision=p_decoder,
@@ -200,3 +203,10 @@ REVOKE ALL ON FUNCTION shadow_v2.history_admission_failed(bigint,text,text),shad
 
 GRANT USAGE ON SCHEMA shadow_v2 TO markets_history_observer;
 GRANT EXECUTE ON FUNCTION shadow_v2.history_status() TO markets_history_observer;
+
+CREATE OR REPLACE FUNCTION shadow_v2.history_receipt_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN RAISE EXCEPTION 'historical commit receipts are immutable'; END $$;
+REVOKE ALL ON FUNCTION shadow_v2.history_receipt_immutable() FROM PUBLIC;
+DROP TRIGGER IF EXISTS history_receipt_guard ON shadow_v2.history_receipts;
+CREATE TRIGGER history_receipt_guard BEFORE UPDATE OR DELETE OR TRUNCATE ON shadow_v2.history_receipts
+FOR EACH STATEMENT EXECUTE FUNCTION shadow_v2.history_receipt_immutable();
