@@ -151,8 +151,8 @@ CREATE OR REPLACE FUNCTION shadow_v2.history_admission_failed(p_id bigint,p_kind
 RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 DECLARE j shadow_v2.history_jobs; failures integer;
 BEGIN
- PERFORM 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE;
- SELECT * INTO j FROM shadow_v2.history_jobs WHERE id=p_id FOR UPDATE;
+ PERFORM 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE NOWAIT;
+ SELECT * INTO j FROM shadow_v2.history_jobs WHERE id=p_id FOR UPDATE NOWAIT;
  IF NOT FOUND OR j.state<>'prepared' OR EXISTS(SELECT 1 FROM shadow_v2.history_receipts WHERE job_id=p_id) THEN RETURN; END IF;
  failures:=CASE WHEN j.error_kind=p_kind AND j.last_error=left(p_error,512) THEN j.consecutive_failures+1 ELSE 1 END;
  UPDATE shadow_v2.history_jobs SET state=CASE WHEN p_kind IN ('integrity','unsupported','oversized') OR failures>=3 THEN 'needs_review' ELSE 'retry' END,
@@ -163,7 +163,7 @@ END $$;
 CREATE OR REPLACE FUNCTION shadow_v2.history_retry(p_id bigint)
 RETURNS boolean LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 BEGIN
- PERFORM 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE;
+ PERFORM 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE NOWAIT;
  UPDATE shadow_v2.history_jobs SET state='pending',evidence=NULL,affected=NULL,evidence_digest=NULL,
   next_attempt_at=clock_timestamp(),lease_owner=NULL,lease_until=NULL,lease_epoch=lease_epoch+1,
   consecutive_failures=0,updated_at=clock_timestamp()
@@ -173,7 +173,7 @@ END $$;
 CREATE OR REPLACE FUNCTION shadow_v2.history_sample() RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 DECLARE source_age bigint; serving_age bigint; p95 double precision; good boolean; n integer;
 BEGIN
- PERFORM 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE;
+ PERFORM 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE NOWAIT;
  IF EXISTS(SELECT 1 FROM shadow_v2.history_control WHERE last_sample_at>clock_timestamp()-interval '1 second') THEN RETURN; END IF;
  UPDATE shadow_v2.history_control SET healthy_since=NULL WHERE last_sample_at<clock_timestamp()-interval '5 seconds';
  SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint-b.timestamp_ms,

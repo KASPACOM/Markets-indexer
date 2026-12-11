@@ -114,7 +114,7 @@ impl PgPersister {
         owner: &str,
     ) -> Result<Option<(i64, i64)>> {
         Self::set_persist_query_limits(tx).await?;
-        sqlx::query("SELECT 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE")
+        sqlx::query("SELECT 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE NOWAIT")
             .execute(&mut **tx)
             .await?;
         let receipt: bool = sqlx::query_scalar(
@@ -126,7 +126,7 @@ impl PgPersister {
         if receipt {
             return Ok(None);
         }
-        let row: Option<(i64,String,Vec<u8>,Vec<u8>,Value,Value,i64)> = sqlx::query_as("SELECT obligation_sequence,decoder_revision,txid,block_hash,evidence,affected,source_epoch FROM shadow_v2.history_jobs WHERE id=$1 AND state='prepared' FOR UPDATE")
+        let row: Option<(i64,String,Vec<u8>,Vec<u8>,Value,Value,i64)> = sqlx::query_as("SELECT obligation_sequence,decoder_revision,txid,block_hash,evidence,affected,source_epoch FROM shadow_v2.history_jobs WHERE id=$1 AND state='prepared' FOR UPDATE NOWAIT")
             .bind(job).fetch_optional(&mut **tx).await?;
         let Some((sequence, decoder, id, block, evidence, snapshot, source_epoch)) = row else {
             return Ok(None);
