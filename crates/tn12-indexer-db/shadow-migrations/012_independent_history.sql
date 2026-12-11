@@ -175,6 +175,7 @@ DECLARE source_age bigint; serving_age bigint; p95 double precision; good boolea
 BEGIN
  PERFORM 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE;
  IF EXISTS(SELECT 1 FROM shadow_v2.history_control WHERE last_sample_at>clock_timestamp()-interval '1 second') THEN RETURN; END IF;
+ UPDATE shadow_v2.history_control SET healthy_since=NULL WHERE last_sample_at<clock_timestamp()-interval '5 seconds';
  SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint-b.timestamp_ms,
    CASE WHEN s.ready AND NOT s.invalidation_pending THEN (extract(epoch FROM clock_timestamp())*1000)::bigint-s.checkpoint_ms END
  INTO source_age,serving_age FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s LEFT JOIN public.blocks b ON b.hash=c.checkpoint_hash

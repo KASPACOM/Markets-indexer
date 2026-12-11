@@ -223,8 +223,9 @@ impl PgPersister {
         .bind(plan)
         .execute(&mut **tx)
         .await?;
-        sqlx::query("INSERT INTO shadow_v2.history_receipts(job_id,plan_id,evidence_digest) SELECT id,$2,evidence_digest FROM shadow_v2.history_jobs WHERE id=$1 AND state='prepared'")
-            .bind(job).bind(plan).execute(&mut **tx).await?;
+        let inserted=sqlx::query("INSERT INTO shadow_v2.history_receipts(job_id,plan_id,evidence_digest) SELECT id,$2,evidence_digest FROM shadow_v2.history_jobs WHERE id=$1 AND state='prepared'")
+            .bind(job).bind(plan).execute(&mut **tx).await?.rows_affected();
+        anyhow::ensure!(inserted == 1, "history receipt insertion count mismatch");
         sqlx::query("UPDATE shadow_v2.history_jobs SET state='complete',evidence=NULL,affected=NULL,updated_at=clock_timestamp(),last_error=NULL,error_kind=NULL WHERE id=$1")
             .bind(job).execute(&mut **tx).await?;
         sqlx::query("UPDATE shadow_v2.history_control SET last_commit_at=clock_timestamp(),last_commit_sequence=(SELECT max(sequence) FROM shadow_v2.completions),last_error=NULL")
