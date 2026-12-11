@@ -419,6 +419,18 @@ async fn split_direct_sync_applies_before_history_and_replay_is_exact_noop(pool:
         .admit_shadow_direct("test", &body, &anchor(&body))
         .await
         .unwrap();
+    let publication: Value =
+        sqlx::query_scalar("SELECT actions FROM shadow_v2.direct_publications WHERE plan_id=$1")
+            .bind(plan)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        !publication.as_array().unwrap().is_empty(),
+        "actual decoded actions must be in the independent serving snapshot"
+    );
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.direct_publications p JOIN shadow_v2.completions c ON c.plan_id=p.plan_id").fetch_one(&pool).await.unwrap();
+    assert_eq!(visible, 0, "effect commit is not a completed publication");
     finish(&pool, epoch, plan).await;
     let checkpoint: i64 = sqlx::query_scalar("SELECT checkpoint_score FROM shadow_v2.control")
         .fetch_one(&pool)
@@ -606,4 +618,46 @@ async fn split_direct_effect_commit_resumes_after_owner_loss_without_duplicate_e
         .await
         .unwrap();
     assert_eq!(count, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn split_bad_evidence_does_not_leave_an_active_plan(pool: PgPool) {
+    let mut body = setup_split(&pool).await;
+    body.is_accepted = false;
+    let writer = PgPersister::for_wrpc(pool.clone(), "testnet-10").unwrap();
+    assert!(writer
+        .admit_shadow_direct("test", &body, &anchor(&body))
+        .await
+        .is_err());
+    let active: Option<i64> = sqlx::query_scalar("SELECT active_plan FROM shadow_v2.control")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(active, None);
+    body.is_accepted = true;
+    sqlx::query("UPDATE shadow_v2.control SET source_validated=false")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = writer
+        .admit_shadow_direct("test", &body, &anchor(&body))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("admitted source state"));
+    let active: Option<i64> = sqlx::query_scalar("SELECT active_plan FROM shadow_v2.control")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        active, None,
+        "an unvalidated seed must remain available for normal activation"
+    );
+    sqlx::query("UPDATE shadow_v2.control SET source_validated=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    writer
+        .admit_shadow_direct("test", &body, &anchor(&body))
+        .await
+        .unwrap();
 }

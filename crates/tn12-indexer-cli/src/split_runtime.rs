@@ -46,15 +46,21 @@ pub async fn run(
     loop {
         let outcome = tokio::select! {
             result = async {
+                let observed_epoch: i64 = sqlx::query_scalar("SELECT reorg_epoch FROM shadow_v2.serving").fetch_one(pool).await?;
                 if super::direct_sync::tick(url, pool, &owner, network, endpoint, confirmations, direct.as_mut(), direct_turn).await? {
-                    // A direct rewind changes the observation epoch. Rebuild any
-                    // prefetched windows before admitting more canonical work.
-                    source = None;
+                    let current_epoch: i64 = sqlx::query_scalar("SELECT reorg_epoch FROM shadow_v2.serving").fetch_one(pool).await?;
+                    if current_epoch != observed_epoch {
+                        source = None;
+                    }
                     direct_turn = false;
                     return Ok(true);
                 }
                 let result = cycle(pool, &writer, &owner, network, endpoint, confirmations, ceiling, &mut source, direct_enabled).await;
-                direct_turn = true;
+                // A 100ms preparation timeout is not a historical turn. Preserve
+                // both its reserved window and its turn until completion/idle.
+                if matches!(result, Ok(true)) {
+                    direct_turn = true;
+                }
                 result
             } => result,
             _ = tokio::signal::ctrl_c() => break,
