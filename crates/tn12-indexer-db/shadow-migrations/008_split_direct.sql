@@ -69,9 +69,14 @@ BEGIN
         v_count:=v_count-1; v_bytes:=v_bytes-victim.bytes;
     END LOOP;
     IF v_count>1024 OR v_bytes>67108864 THEN RAISE EXCEPTION 'direct publication capacity pending'; END IF;
-    INSERT INTO shadow_v2.direct_publications(txid,block_hash,plan_id,actions)
-        VALUES(p_txid,p_block,p_plan,p_actions)
-        ON CONFLICT(txid) DO UPDATE SET block_hash=excluded.block_hash,plan_id=excluded.plan_id,
-            actions=excluded.actions,published_at=clock_timestamp();
+    -- BEFORE INSERT runs before conflict resolution. A replacement must use
+    -- UPDATE directly so full-capacity stores do not charge a fictitious row.
+    IF v_old IS NULL THEN
+        INSERT INTO shadow_v2.direct_publications(txid,block_hash,plan_id,actions)
+            VALUES(p_txid,p_block,p_plan,p_actions);
+    ELSE
+        UPDATE shadow_v2.direct_publications SET block_hash=p_block,plan_id=p_plan,
+            actions=p_actions,published_at=clock_timestamp() WHERE txid=p_txid;
+    END IF;
 END $$;
 REVOKE ALL ON FUNCTION shadow_v2.publish_direct_actions(bytea,bytea,bigint,jsonb) FROM PUBLIC;

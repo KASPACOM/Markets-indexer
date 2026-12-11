@@ -119,6 +119,9 @@ class WorkerSplit(unittest.TestCase):
                 self.c.execute("SELECT shadow_v2.publish_direct_actions(%s,%s,%s,'[]')",(txid,H1,plan))
                 if n != 1: # Keep one old ahead proof pinned through eviction.
                     self.c.execute('DELETE FROM shadow_v2.direct_sync WHERE txid=%s',(txid,))
+            # Replacing the pinned existing proof at full capacity neither
+            # inserts another row nor evicts an unrelated absorbed receipt.
+            self.c.execute("SELECT shadow_v2.publish_direct_actions(%s,%s,%s,%s)",((1).to_bytes(32,'big'),H1,plan,Jsonb([{'updated':True}])))
         self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.direct_publications'),1024)
         self.assertFalse(self.scalar('SELECT EXISTS(SELECT 1 FROM shadow_v2.direct_publications WHERE txid=%s)',(bytes(32),)))
         self.assertTrue(self.scalar('SELECT EXISTS(SELECT 1 FROM shadow_v2.direct_publications WHERE txid=%s)',((1).to_bytes(32,'big'),)))
