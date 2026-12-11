@@ -78,6 +78,21 @@ class ProjectionReuse(unittest.TestCase):
         self.build('third')
         self.assertEqual(self.starts[-1],0)
 
+    def test_failure_after_appending_retained_undo_recovers_full_overlay(self):
+        self.warm()
+        self.fixture.complete('third')
+        def fail_after_write(*args,**kwargs):
+            self.project(*args,**kwargs)
+            raise RuntimeError('injected projection interruption')
+        with patch.object(serving.subprocess,'run',side_effect=fail_after_write):
+            with self.assertRaisesRegex(RuntimeError,'injected projection interruption'):
+                self.fixture.build()
+        self.assertEqual(self.starts[-1],1)
+        self.assertEqual(self.fixture.published()['sequence'],2)
+        self.assertTrue(self.fixture.build())
+        self.assertEqual(self.starts[-1],0)
+        self.fixture.assert_bank_value('third')
+
     def test_half_budget_and_epoch_boundary_reject_reuse_before_queries(self):
         self.warm()
         with serving.connect(self.fixture.keys[1]) as bank:
