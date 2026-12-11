@@ -290,6 +290,8 @@ jobs:
     - feat/source-serving-catchup
     - docs/split-direct-sync
     - feat/split-direct-sync
+    - docs/direct-prevout-archive-20261211
+    - feat/direct-prevout-archive-20261211
   workflow_dispatch: null
 concurrency:
   group: markets-${{ github.workflow }}-${{ github.ref }}
