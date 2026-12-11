@@ -1,0 +1,198 @@
+"""History coordination contracts, using disposable databases only."""
+import unittest
+from pathlib import Path
+import psycopg
+from psycopg.types.json import Jsonb
+from test_worker_split import WorkerSplit,H0,H1,ROOT
+
+class History(WorkerSplit):
+    # Do not inherit the unrelated split test methods into this suite.
+    def setUp(self):
+        super().setUp()
+        self.c.execute("CREATE TABLE blocks(hash bytea PRIMARY KEY,blue_score bigint,timestamp_ms bigint,is_chain_block boolean)")
+        self.c.execute("INSERT INTO blocks VALUES(%s,10,(extract(epoch from clock_timestamp())*1000)::bigint,true)",(H0,))
+        self.c.execute("CREATE TABLE indexer_deferred_decodes(sequence bigint PRIMARY KEY,txid bytea,block_hash bytea,blue_score bigint,status text,reason text,raw_transaction jsonb,attempts integer DEFAULT 0,next_retry_at_ms bigint DEFAULT 0,last_error text,decoded_at_ms bigint)")
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/012_independent_history.sql').read_text())
+        self.c.execute("UPDATE shadow_v2.history_control SET mode='prepare',decoder_revision='fixture'")
+
+    def enqueue(self,n=1):
+        self.c.execute("INSERT INTO indexer_deferred_decodes(sequence,txid,block_hash,blue_score,status,reason,raw_transaction,attempts) VALUES(%s,%s,%s,1,'pending','identity_dependency:parent','{}',2)",(n,n.to_bytes(32,'big'),H0))
+        return self.scalar("SELECT shadow_v2.history_discover('fixture',16)")
+
+    def claim(self):
+        return self.c.execute("SELECT id,lease_epoch FROM shadow_v2.history_claim('worker',2)").fetchall()
+
+    def test_discovery_idempotent_and_keeps_old_attempts(self):
+        self.enqueue()
+        self.scalar("SELECT shadow_v2.history_discover('fixture',16)")
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_jobs'),1)
+        self.assertEqual(self.scalar('SELECT attempts FROM shadow_v2.history_jobs'),2)
+        self.assertEqual(self.scalar('SELECT checkpoint_score FROM shadow_v2.control'),10)
+        self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
+
+    def test_expired_lease_cannot_publish_after_takeover(self):
+        self.enqueue();job,epoch=self.claim()[0]
+        self.c.execute("UPDATE shadow_v2.history_jobs SET lease_until=clock_timestamp()-interval '1 second'")
+        other,new_epoch=self.claim()[0]
+        self.assertEqual(other,job);self.assertGreater(new_epoch,epoch)
+        self.assertFalse(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",(job,epoch)))
+        self.assertTrue(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",(job,new_epoch)))
+
+    def test_retry_does_not_block_another_job(self):
+        self.enqueue(1);self.enqueue(2)
+        claimed=self.claim();self.assertEqual(len(claimed),2)
+        job,epoch=claimed[0]
+        self.scalar("SELECT shadow_v2.history_failed(%s,%s,'worker','source_unavailable','missing parent')",(job,epoch))
+        other,e=claimed[1]
+        self.assertTrue(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",(other,e)))
+        self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_jobs WHERE state='prepared'"),1)
+        self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_jobs WHERE state='retry'"),1)
+
+    def test_repeated_same_failure_requires_review(self):
+        self.enqueue();job=0
+        for _ in range(3):
+            job,epoch=self.claim()[0]
+            self.scalar("SELECT shadow_v2.history_failed(%s,%s,'worker','database','same failure')",(job,epoch))
+            self.c.execute("UPDATE shadow_v2.history_jobs SET next_attempt_at=clock_timestamp() WHERE id=%s",(job,))
+        self.assertEqual(self.scalar('SELECT state FROM shadow_v2.history_jobs WHERE id=%s',(job,)),'needs_review')
+        self.assertEqual(self.scalar("SELECT status FROM indexer_deferred_decodes"),'pending')
+
+    def test_source_absence_stays_unverified_without_review_loop(self):
+        self.enqueue()
+        for _ in range(4):
+            job,epoch=self.claim()[0]
+            self.scalar("SELECT shadow_v2.history_failed(%s,%s,'worker','source_unavailable','pruned')",(job,epoch))
+            self.c.execute('UPDATE shadow_v2.history_jobs SET next_attempt_at=clock_timestamp()')
+        self.assertEqual(self.scalar('SELECT state FROM shadow_v2.history_jobs'),'retry')
+        self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
+
+    def test_capacity_stops_preparation_without_deleting_jobs(self):
+        self.enqueue();job,epoch=self.claim()[0]
+        self.c.execute('UPDATE shadow_v2.history_control SET byte_limit=1024')
+        with self.assertRaisesRegex(psycopg.Error,'history evidence capacity'):
+            self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker',%s,'{}',0)",(job,epoch,Jsonb({'x':'x'*2048})))
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_jobs'),1)
+        self.assertEqual(self.scalar('SELECT retained_bytes FROM shadow_v2.history_control'),0)
+        self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
+
+    def test_repair_transaction_rollback_leaves_no_global_plan(self):
+        self.enqueue()
+        with self.assertRaises(RuntimeError):
+            with self.c.transaction():
+                epoch=self.scalar("SELECT shadow_v2.acquire('history')")
+                plan=self.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,'[]')",(epoch,H0,H0))
+                self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+                self.c.execute("INSERT INTO fixture VALUES(1,'repair')")
+                raise RuntimeError('crash before commit')
+        self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
+        self.assertIsNone(self.scalar('SELECT owner_id FROM shadow_v2.control'))
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.plans'),0)
+        self.assertEqual(self.scalar('SELECT count(*) FROM fixture'),0)
+
+    def test_worker_cannot_write_live_state_receipt_or_mode(self):
+        self.c.execute('SET ROLE markets_history_worker')
+        try:
+            for query in ["UPDATE shadow_v2.control SET checkpoint_score=999", "INSERT INTO fixture VALUES(1,'bad')", "UPDATE shadow_v2.history_control SET mode='apply'", "INSERT INTO shadow_v2.history_receipts VALUES(1,1,'x',clock_timestamp())"]:
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege): self.c.execute(query)
+            self.assertIsNotNone(self.c.execute('SELECT * FROM shadow_v2.history_status()').fetchone())
+        finally:self.c.execute('RESET ROLE')
+
+    def test_null_limits_and_decoder_spam_are_rejected(self):
+        for query in ["SELECT shadow_v2.history_discover('fixture',NULL)","SELECT * FROM shadow_v2.history_claim('worker',NULL)","SELECT shadow_v2.history_discover('unapproved',16)"]:
+            with self.assertRaises(psycopg.Error):self.c.execute(query)
+
+    def test_global_lease_cap_and_metadata_cap(self):
+        for n in range(1,5):self.enqueue(n)
+        self.assertEqual(len(self.claim()),2)
+        self.assertEqual(self.claim(),[])
+        self.c.execute('UPDATE shadow_v2.history_control SET job_limit=4')
+        self.enqueue(5)
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_jobs'),4)
+        self.assertEqual(self.scalar('SELECT last_error FROM shadow_v2.history_control'),'history job capacity reached')
+
+    def test_admission_failures_survive_repreparation_and_need_review(self):
+        self.enqueue()
+        for _ in range(3):
+            job,epoch=self.claim()[0]
+            self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",(job,epoch))
+            self.scalar("SELECT shadow_v2.history_admission_failed(%s,'unexpected','same commit failure')",(job,))
+            self.c.execute('UPDATE shadow_v2.history_jobs SET next_attempt_at=clock_timestamp()')
+        self.assertEqual(self.scalar('SELECT state FROM shadow_v2.history_jobs'),'needs_review')
+        self.assertTrue(self.scalar('SELECT shadow_v2.history_retry(%s)',(job,)))
+        self.assertEqual(self.scalar('SELECT state FROM shadow_v2.history_jobs'),'pending')
+        self.assertIsNone(self.scalar('SELECT evidence FROM shadow_v2.history_jobs'))
+
+    def test_status_role_can_observe_but_cannot_prepare_or_write(self):
+        self.c.execute('SET ROLE markets_history_observer')
+        try:
+            self.assertEqual(self.scalar("SELECT shadow_v2.history_status()->>'coverageStatus'"),'incomplete')
+            for query in ["SELECT shadow_v2.history_discover('fixture',1)","SELECT * FROM shadow_v2.history_jobs","UPDATE shadow_v2.history_control SET mode='apply'"]:
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):self.c.execute(query)
+        finally:self.c.execute('RESET ROLE')
+
+    def test_locked_worker_does_not_block_canonical_pressure_sampling(self):
+        import psycopg.conninfo
+        conninfo=psycopg.conninfo.make_conninfo(self.dsn,dbname=self.name)
+        with psycopg.connect(conninfo) as blocker:
+            blocker.execute('SELECT 1 FROM shadow_v2.history_control FOR UPDATE')
+            with self.assertRaises(psycopg.errors.LockNotAvailable):self.scalar('SELECT shadow_v2.history_sample()')
+
+    def test_live_resolution_and_reacceptance_reconcile_jobs(self):
+        self.enqueue();job,epoch=self.claim()[0]
+        self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",(job,epoch))
+        self.c.execute("UPDATE indexer_deferred_decodes SET status='resolved'")
+        self.scalar("SELECT shadow_v2.history_discover('fixture',16)")
+        self.assertEqual(self.scalar('SELECT state FROM shadow_v2.history_jobs'),'superseded')
+        self.assertEqual(self.scalar('SELECT retained_bytes FROM shadow_v2.history_control'),0)
+        self.c.execute("UPDATE indexer_deferred_decodes SET status='pending'")
+        self.scalar("SELECT shadow_v2.history_discover('fixture',16)")
+        self.assertEqual(self.scalar('SELECT state FROM shadow_v2.history_jobs'),'pending')
+        self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
+
+    def test_source_outage_during_admission_stays_unverified(self):
+        self.enqueue()
+        for _ in range(4):
+            job,epoch=self.claim()[0]
+            self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",(job,epoch))
+            self.scalar("SELECT shadow_v2.history_admission_failed(%s,'source_unavailable','node offline')",(job,))
+            self.c.execute('UPDATE shadow_v2.history_jobs SET next_attempt_at=clock_timestamp()')
+        self.assertEqual(self.scalar('SELECT state FROM shadow_v2.history_jobs'),'retry')
+        self.assertEqual(self.scalar("SELECT shadow_v2.history_status()->>'coverageStatus'"),'incomplete')
+        self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
+
+    def test_provisioned_worker_and_api_have_only_intended_access(self):
+        import sys,uuid,secrets
+        from psycopg import sql
+        sys.path.insert(0,str(ROOT/'scripts/hetzner'))
+        from provision_history_roles import provision
+        suffix=uuid.uuid4().hex
+        worker='history_test_'+suffix
+        api='history_api_'+suffix
+        self.c.execute('CREATE TABLE covenant_utxos(txid bytea)')
+        self.c.execute(sql.SQL('CREATE ROLE {} NOLOGIN').format(sql.Identifier(api)))
+        try:
+            instance=self.scalar('SELECT instance_id::text FROM shadow_v2.identity')
+            provision(self.c,instance,worker,api,secrets.token_urlsafe(24))
+            self.c.execute(sql.SQL('SET ROLE {}').format(sql.Identifier(worker)))
+            self.assertFalse(self.scalar("SELECT has_table_privilege(current_user,'shadow_v2.control','UPDATE')"))
+            self.assertEqual(self.scalar("SELECT shadow_v2.history_status()->>'coverageStatus'"),'incomplete')
+            self.c.execute('RESET ROLE')
+            self.c.execute(sql.SQL('SET ROLE {}').format(sql.Identifier(api)))
+            self.assertEqual(self.scalar("SELECT shadow_v2.history_status()->>'mode'"),'prepare')
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):self.scalar("SELECT shadow_v2.history_claim('bad',1)")
+        finally:
+            self.c.execute('RESET ROLE')
+            for role in [worker,api]:
+                self.c.execute(sql.SQL('DROP OWNED BY {}').format(sql.Identifier(role)))
+                self.c.execute(sql.SQL('DROP ROLE {}').format(sql.Identifier(role)))
+
+    def test_disabled_worker_claims_nothing(self):
+        self.enqueue();self.c.execute("UPDATE shadow_v2.history_control SET mode='disabled'")
+        self.assertEqual(self.claim(),[])
+
+# Keep the fixture helpers, not its inherited tests.
+for name in dir(WorkerSplit):
+    if name.startswith('test_') and name not in History.__dict__:
+        setattr(History,name,None)
+del WorkerSplit
+if __name__=='__main__':unittest.main()

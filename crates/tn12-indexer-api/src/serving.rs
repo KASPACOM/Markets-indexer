@@ -821,3 +821,7 @@ mod recovery_tests;
 #[cfg(test)]
 #[path = "serving_publication_tests.rs"]
 mod publication_tests;
+
+#[cfg(test)]
+#[path = "serving_history_tests.rs"]
+mod history_tests;
