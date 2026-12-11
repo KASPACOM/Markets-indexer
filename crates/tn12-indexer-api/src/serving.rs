@@ -97,6 +97,30 @@ impl SplitSync {
         }
         response
     }
+    /// The backend follows sync with this existing immutable-action lookup.
+    /// Reuse exactly the receipt proof; never authorize unrelated bank reads.
+    pub async fn transaction(&self, txid: &str) -> Response {
+        let id = match hex::decode(txid) {
+            Ok(id) if id.len() == 32 => id,
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        match tokio::time::timeout(Duration::from_secs(2), self.observe(txid, &id)).await {
+            Ok(Ok(Some(body))) if body["indexed"] == true => {
+                let mut response = (
+                    [("cache-control", "no-store")],
+                    Json(body["actions"].clone()),
+                )
+                    .into_response();
+                response.headers_mut().insert(
+                    "x-indexer-verification-scope",
+                    HeaderValue::from_static("accepted-transaction"),
+                );
+                response
+            }
+            _ => unavailable("transaction_proof_pending"),
+        }
+    }
+
     async fn observe(&self, txid: &str, id: &[u8]) -> anyhow::Result<Option<serde_json::Value>> {
         let mut tx = self.canonical.begin().await?;
         // Sync is advisory: never wait behind recovery or bank reuse.
@@ -107,9 +131,12 @@ impl SplitSync {
             tx.rollback().await?;
             return Ok(None);
         }
-        let selected:Option<(String,i64,i64)>=sqlx::query_as("SELECT bank,generation,checkpoint_ms FROM shadow_v2.serving WHERE ready AND NOT invalidation_pending AND checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
-            .fetch_optional(&mut *tx).await?;
-        let Some((bank, generation, checkpoint)) = selected else {
+        // Old history cannot certify balances or UTXOs. It can certify this
+        // immutable accepted transaction after its exact direct completion has
+        // reached a fully projected bank, while current node proof still holds.
+        let selected:Option<(String,i64,i64,bool)>=sqlx::query_as("SELECT s.bank,s.generation,s.checkpoint_ms,(s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) AS history_fresh FROM shadow_v2.serving s CROSS JOIN shadow_v2.control c WHERE s.ready AND NOT s.invalidation_pending AND ((s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) OR (c.direct_sync_verified AND COALESCE(extract(epoch FROM clock_timestamp()-(to_jsonb(c)->>'direct_verified_at')::timestamptz) BETWEEN 0 AND 60,false) AND EXISTS(SELECT 1 FROM shadow_v2.direct_sync d JOIN shadow_v2.completions k ON k.plan_id=d.plan_id WHERE d.txid=$1 AND k.sequence<=s.sequence AND k.reorg_epoch=s.reorg_epoch)))")
+            .bind(id).fetch_optional(&mut *tx).await?;
+        let Some((bank, generation, checkpoint, history_fresh)) = selected else {
             tx.rollback().await?;
             return Ok(None);
         };
@@ -141,14 +168,11 @@ impl SplitSync {
         };
         let decoded = accepted && actions.is_some();
         let actions = actions.unwrap_or_default();
-        let fresh: bool = sqlx::query_scalar(
-            "SELECT $1::bigint >= (extract(epoch FROM clock_timestamp())*1000)::bigint-5000",
-        )
-        .bind(checkpoint)
-        .fetch_one(&mut *tx)
-        .await?;
+        // The reorg/bank pins remain held through the last proof-age check.
+        let fresh: bool = sqlx::query_scalar("SELECT ($1::boolean AND $2::bigint >= (extract(epoch FROM clock_timestamp())*1000)::bigint-5000) OR (NOT $1::boolean AND direct_sync_verified AND COALESCE(extract(epoch FROM clock_timestamp()-(to_jsonb(c)->>'direct_verified_at')::timestamptz) BETWEEN 0 AND 60,false)) FROM shadow_v2.control c")
+            .bind(history_fresh).bind(checkpoint).fetch_one(&mut *tx).await?;
         tx.commit().await?;
-        Ok(fresh.then(||json!({"indexed":decoded,"ingested":accepted,"actions":actions,"actionCount":actions.len(),"generation":generation})))
+        Ok(fresh.then(||json!({"indexed":decoded,"ingested":accepted,"actions":actions,"actionCount":actions.len(),"generation":generation,"verificationScope":if history_fresh {"historical-checkpoint"} else {"accepted-transaction"},"historicalCheckpointFresh":history_fresh,"currentStateVerified":history_fresh})))
     }
 }
 
@@ -185,6 +209,11 @@ async fn pinned(state: Serving, mut request: Request) -> anyhow::Result<Response
             .ok_or_else(|| anyhow::anyhow!("sync metadata is not configured"))?;
         request.extensions_mut().insert(sync);
         return Ok(state.banks[0].clone().oneshot(request).await?);
+    }
+    if request.method() == axum::http::Method::GET && matches!(parts.as_slice(), ["tx", _]) {
+        if let Some(sync) = state.sync.as_ref() {
+            return Ok(sync.transaction(parts[1]).await);
+        }
     }
     if request.uri().path() == "/livez" {
         return Ok(Json(json!({"live":true})).into_response());

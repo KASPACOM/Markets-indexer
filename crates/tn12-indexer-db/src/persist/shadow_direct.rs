@@ -17,7 +17,10 @@ impl PgPersister {
         let format: i32 = sqlx::query_scalar("SELECT format_version FROM shadow_v2.identity")
             .fetch_one(&mut *conn)
             .await?;
-        anyhow::ensure!(format == 1, "direct sync requires the format-1 publisher");
+        anyhow::ensure!(
+            matches!(format, 1 | 2),
+            "direct sync requires canonical format 1 or 2"
+        );
         let validated:bool=sqlx::query_scalar("SELECT source_validated AND checkpoint_hash IS NOT NULL AND seed_manifest IS NOT NULL FROM shadow_v2.control").fetch_one(&mut *conn).await?;
         anyhow::ensure!(validated, "direct sync requires admitted source state");
         let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire($1)")
@@ -56,9 +59,14 @@ impl PgPersister {
         );
         let mut evidence = serde_json::to_value(body)?;
         evidence["_direct_sync"] = Value::Bool(true);
-        let plan: i64 = sqlx::query_scalar(
-            "SELECT shadow_v2.begin_plan($1,$2,$2,$3,ARRAY['ingestor','projection'],$4)",
-        )
+        // Each format retains its own completion protocol. Admission, evidence
+        // and decode effects remain one rollback boundary in either format.
+        let admission = if format == 2 {
+            "SELECT shadow_v2.begin_canonical($1,$2,$2,$3,$4)"
+        } else {
+            "SELECT shadow_v2.begin_plan($1,$2,$2,$3,ARRAY['ingestor','projection'],$4)"
+        };
+        let plan: i64 = sqlx::query_scalar(admission)
         .bind(epoch)
         .bind(hash)
         .bind(score)

@@ -10,6 +10,7 @@ pub async fn run(
     confirmations: u64,
     ceiling: usize,
     once: bool,
+    sync_rest_url: Option<String>,
 ) -> Result<()> {
     let owner = format!(
         "split-{}-{}",
@@ -18,12 +19,44 @@ pub async fn run(
     );
     let writer =
         PgPersister::for_wrpc(pool.clone(), network.to_owned())?.with_bounded_writer_lock_wait();
+    let rest = sync_rest_url
+        .map(tn12_indexer_crawl::RestClient::new)
+        .transpose()?;
+    if rest.is_some() {
+        let installed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='shadow_v2' AND table_name='control' AND column_name='direct_verified_at')").fetch_one(pool).await?;
+        ensure!(
+            installed,
+            "run migrate-split-direct-sync before enabling direct sync"
+        );
+    }
+    let direct_enabled = rest.is_some();
+    let mut direct = rest.map(|rest| {
+        super::direct_sync::PreparedDirect::spawn(
+            pool.clone(),
+            rest,
+            network.into(),
+            endpoint.into(),
+            confirmations,
+        )
+    });
+    let mut direct_turn = true;
     let mut source: Option<PreparedWindows> = None;
     let mut backoff = 100;
     let mut sync_poll = std::time::Instant::now();
     loop {
         let outcome = tokio::select! {
-            result = cycle(pool, &writer, &owner, network, endpoint, confirmations, ceiling, &mut source) => result,
+            result = async {
+                if super::direct_sync::tick(url, pool, &owner, network, endpoint, confirmations, direct.as_mut(), direct_turn).await? {
+                    // A direct rewind changes the observation epoch. Rebuild any
+                    // prefetched windows before admitting more canonical work.
+                    source = None;
+                    direct_turn = false;
+                    return Ok(true);
+                }
+                let result = cycle(pool, &writer, &owner, network, endpoint, confirmations, ceiling, &mut source, direct_enabled).await;
+                direct_turn = true;
+                result
+            } => result,
             _ = tokio::signal::ctrl_c() => break,
         };
         match outcome {
@@ -66,13 +99,14 @@ async fn cycle(
     confirmations: u64,
     ceiling: usize,
     source: &mut Option<PreparedWindows>,
+    direct_enabled: bool,
 ) -> Result<bool> {
     let (active, hash, score): (Option<i64>, Vec<u8>, i64) = sqlx::query_as(
         "SELECT active_plan,checkpoint_hash,checkpoint_score FROM shadow_v2.control",
     )
     .fetch_one(pool)
     .await?;
-    let prepared = if active.is_none() {
+    let mut prepared = if active.is_none() {
         let worker = source.get_or_insert_with(|| {
             PreparedWindows::spawn(
                 endpoint.into(),
@@ -97,7 +131,16 @@ async fn cycle(
                         super::split_repair::admit(pool, writer, owner).await?
                     {
                         *source = None;
-                        apply(pool, writer, network, endpoint, epoch, plan).await?;
+                        apply_with_mode(
+                            pool,
+                            writer,
+                            network,
+                            endpoint,
+                            epoch,
+                            plan,
+                            Some(direct_enabled),
+                        )
+                        .await?;
                         return Ok(true);
                     }
                 }
@@ -108,6 +151,12 @@ async fn cycle(
         *source = None;
         None
     };
+    let mut reconciled = false;
+    if let Some(window) = prepared.as_mut() {
+        let before = window.plan.steps.as_array().map(Vec::len);
+        super::direct_sync::reconcile_prepared(pool, &mut window.plan).await?;
+        reconciled = before != window.plan.steps.as_array().map(Vec::len);
+    }
     let mut tx = pool.begin().await?;
     let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire($1)")
         .bind(owner)
@@ -143,7 +192,11 @@ async fn cycle(
             .bind(hex::decode(&window.plan.target.block_hash)?)
             .bind(i64::try_from(window.plan.target.blue_score)?)
             .bind(&window.plan.steps)
-            .bind(window.source_epoch)
+            .bind(if reconciled {
+                None
+            } else {
+                Some(window.source_epoch)
+            })
             .fetch_one(&mut *tx)
             .await?
     };
@@ -155,7 +208,16 @@ async fn cycle(
     .await?;
     tx.commit().await?;
     let started = std::time::Instant::now();
-    apply(pool, writer, network, endpoint, epoch, plan).await?;
+    apply_with_mode(
+        pool,
+        writer,
+        network,
+        endpoint,
+        epoch,
+        plan,
+        Some(direct_enabled),
+    )
+    .await?;
     tracing::info!(
         epoch,
         plan,
@@ -173,6 +235,18 @@ pub async fn apply(
     endpoint: &str,
     epoch: i64,
     plan: i64,
+) -> Result<()> {
+    apply_with_mode(pool, writer, network, endpoint, epoch, plan, None).await
+}
+
+pub(super) async fn apply_with_mode(
+    pool: &PgPool,
+    writer: &PgPersister,
+    network: &str,
+    endpoint: &str,
+    epoch: i64,
+    plan: i64,
+    direct_enabled: Option<bool>,
 ) -> Result<()> {
     let (mut cursor, count): (i64, i64) =
         sqlx::query_as("SELECT cursor,step_count FROM shadow_v2.plans WHERE id=$1")
@@ -195,6 +269,20 @@ pub async fn apply(
         .execute(&mut *tx)
         .await?;
     super::verify_current_plan(&mut tx, network, plan, Some(endpoint)).await?;
+    super::direct_sync::verify_for_publication(&mut tx, network, Some(endpoint), plan).await?;
+    shadow::retire_direct_sync(&mut tx, plan).await?;
+    if let Some(enabled) = direct_enabled {
+        let installed: bool =
+            sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL")
+                .fetch_one(&mut *tx)
+                .await?;
+        if installed {
+            sqlx::query("UPDATE shadow_v2.control SET direct_sync_enabled=$1")
+                .bind(enabled)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
     let invalid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM covenant_utxos u JOIN blocks b ON b.hash=u.created_block WHERE u.status='active' AND (u.spent_block IS NOT NULL OR u.spent_by_txid IS NOT NULL OR NOT b.is_chain_block))")
         .fetch_one(&mut *tx).await?;
     ensure!(!invalid, "active UTXO invariants failed");

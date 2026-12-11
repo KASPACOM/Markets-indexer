@@ -38,10 +38,14 @@ enum Command {
     ProjectServing,
     /// Install direct-sync coordination on an idle format-1 database.
     MigrateDirectSync,
+    /// Add bounded direct coordination to an idle format-2 canonical database.
+    MigrateSplitDirectSync,
     /// Explicit offline format migration. Requires an idle, verified dataset.
     MigrateSplit,
     /// Format-2 canonical ingestion; serving is advanced by a separate worker.
     RunSplit {
+        #[arg(long, env = "SHADOW_SYNC_REST_URL")]
+        sync_rest_url: Option<String>,
         #[arg(long, env = "SHADOW_WRPC_URL")]
         wrpc_url: String,
         #[arg(long, default_value_t = 10)]
@@ -175,7 +179,7 @@ async fn main() -> Result<()> {
         let format: i32 = sqlx::query_scalar("SELECT format_version FROM shadow_v2.identity").fetch_one(&pool).await?;
         ensure!(matches!(format,1|2), "status requires canonical format 1 or 2");
         shadow::verify_format(&pool,&cli.network,&cli.instance_id,format).await?;
-    } else if matches!(cli.command, Command::RunSplit { .. } | Command::PrepareRepairs { .. }) {
+    } else if matches!(cli.command, Command::RunSplit { .. } | Command::PrepareRepairs { .. } | Command::MigrateSplitDirectSync) {
         shadow::verify_format(&pool, &cli.network, &cli.instance_id, 2).await?;
     } else {
         shadow::verify(&pool, &cli.network, &cli.instance_id).await?;
@@ -195,6 +199,15 @@ async fn main() -> Result<()> {
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/004_direct_sync.sql")).execute(&mut *tx).await?;
             tx.commit().await?;
         }
+        Command::MigrateSplitDirectSync => {
+            let mut tx = pool.begin().await?;
+            let idle: bool = sqlx::query_scalar("SELECT active_plan IS NULL AND owner_id IS NULL FROM shadow_v2.control FOR UPDATE").fetch_one(&mut *tx).await?;
+            ensure!(idle, "split direct migration requires an idle writer");
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/003_tx_sync.sql")).execute(&mut *tx).await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/004_direct_sync.sql")).execute(&mut *tx).await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/008_split_direct.sql")).execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
         Command::PrepareRepairs { once } => split_repair::prepare(&pool,&cli.network,once).await?,
         Command::MigrateSplit => {
             let mut tx = pool.begin().await?;
@@ -210,9 +223,9 @@ async fn main() -> Result<()> {
                 .execute(&mut *tx).await?;
             tx.commit().await?;
         }
-        Command::RunSplit { wrpc_url, confirmations, batch_blocks, once } => {
+        Command::RunSplit { sync_rest_url, wrpc_url, confirmations, batch_blocks, once } => {
             ensure!((1..=16).contains(&batch_blocks), "batch-blocks must be 1..16");
-            split_runtime::run(&cli.database_url,&pool,&cli.network,&wrpc_url,confirmations,batch_blocks,once).await?;
+            split_runtime::run(&cli.database_url,&pool,&cli.network,&wrpc_url,confirmations,batch_blocks,once,sync_rest_url).await?;
         }
         Command::Status => {
             let value:Value=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('pending_steps',COALESCE(p.step_count-p.cursor,0),'plan_status',p.status) FROM shadow_v2.control c LEFT JOIN shadow_v2.plans p ON p.id=c.active_plan")
