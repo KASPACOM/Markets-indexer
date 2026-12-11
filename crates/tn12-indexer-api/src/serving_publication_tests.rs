@@ -123,10 +123,9 @@ async fn head_uses_the_same_publication_fence(pool: PgPool) {
 async fn timeout_never_invokes_handler_and_releases_pins(pool: PgPool) {
     fixture(&pool).await;
     let calls = Arc::new(AtomicUsize::new(0));
-    for checkpoint in ["checkpoint_ms-6000", "checkpoint_ms+60000"] {
-        sqlx::query(&format!(
-            "UPDATE shadow_v2.serving SET ready=true,checkpoint_ms={checkpoint}"
-        ))
+    for offset_ms in [-6000_i64, 60000_i64] {
+        sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint+$1")
+        .bind(offset_ms)
         .execute(&pool)
         .await
         .unwrap();
