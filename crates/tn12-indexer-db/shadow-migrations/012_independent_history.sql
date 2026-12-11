@@ -176,7 +176,7 @@ BEGIN
  SELECT * INTO j FROM shadow_v2.history_jobs WHERE id=p_id FOR UPDATE NOWAIT;
  IF NOT FOUND OR j.state<>'prepared' OR EXISTS(SELECT 1 FROM shadow_v2.history_receipts WHERE job_id=p_id) THEN RETURN; END IF;
  failures:=CASE WHEN j.error_kind=p_kind AND j.last_error=left(p_error,512) THEN j.consecutive_failures+1 ELSE 1 END;
- UPDATE shadow_v2.history_jobs SET state=CASE WHEN p_kind IN ('integrity','unsupported','oversized') OR failures>=3 THEN 'needs_review' ELSE 'retry' END,
+ UPDATE shadow_v2.history_jobs SET state=CASE WHEN p_kind IN ('integrity','unsupported','oversized') OR (failures>=3 AND p_kind<>'source_unavailable') THEN 'needs_review' ELSE 'retry' END,
   consecutive_failures=failures,attempts=attempts+1,error_kind=p_kind,last_error=left(p_error,512),
   evidence=NULL,affected=NULL,evidence_digest=NULL,next_attempt_at=clock_timestamp()+interval '30 seconds',updated_at=clock_timestamp()
  WHERE id=p_id;
