@@ -75,7 +75,11 @@ impl SplitSync {
         body["txidHex"] = json!(txid);
         body["pending"] = json!(!decoded);
         body["queued"] = json!(!decoded);
-        body["syncMode"] = json!("canonical-feed-priority");
+        body["syncMode"] = json!(if body["verificationScope"] == "accepted-transaction" {
+            "canonical-direct-transaction"
+        } else {
+            "canonical-feed-priority"
+        });
         body["retryAfterMs"] = json!(1000);
         body["decodingStatus"] = json!(if decoded { "decoded" } else { "pending" });
         let generation = body["generation"].as_i64();
@@ -121,7 +125,42 @@ impl SplitSync {
         }
     }
 
+    /// Immutable action publication is a transaction-scoped serving view. Its
+    /// bounded snapshots commit with decoder effects and become visible only
+    /// after exact canonical completion. Full banks keep independent progress.
+    async fn observe_direct(
+        &self,
+        txid: &str,
+        id: &[u8],
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let installed: bool =
+            sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_publications') IS NOT NULL")
+                .fetch_one(&self.canonical)
+                .await?;
+        if !installed {
+            return Ok(None);
+        }
+        let mut tx = self.canonical.begin().await?;
+        let pinned: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared(73421001)")
+            .fetch_one(&mut *tx)
+            .await?;
+        if !pinned {
+            return Ok(None);
+        }
+        let proof: Option<(serde_json::Value,i64,i64)> = sqlx::query_as("SELECT p.actions,k.sequence,s.reorg_epoch FROM shadow_v2.direct_publications p JOIN shadow_v2.completions k ON k.plan_id=p.plan_id JOIN blocks b ON b.hash=p.block_hash CROSS JOIN shadow_v2.control c CROSS JOIN shadow_v2.serving s WHERE p.txid=$1 AND b.is_chain_block AND c.direct_sync_verified AND NOT s.invalidation_pending AND c.direct_verified_epoch=s.reorg_epoch AND extract(epoch FROM clock_timestamp()-c.direct_verified_at) BETWEEN 0 AND 60 AND EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e WHERE e.plan_id=p.plan_id AND e.txid=p.txid AND e.block_hash=p.block_hash AND e.kind='accepted' AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events r WHERE r.block_hash=e.block_hash AND r.kind='removed' AND (r.plan_id,r.cursor)>(e.plan_id,e.cursor))) AND NOT EXISTS(SELECT 1 FROM indexer_deferred_decodes d WHERE d.txid=p.txid AND d.status='pending')")
+            .bind(id).fetch_optional(&mut *tx).await?;
+        let Some((actions, sequence, epoch)) = proof else {
+            return Ok(None);
+        };
+        let valid: bool = sqlx::query_scalar("SELECT c.direct_sync_verified AND NOT s.invalidation_pending AND s.reorg_epoch=$1 AND c.direct_verified_epoch=s.reorg_epoch AND extract(epoch FROM clock_timestamp()-c.direct_verified_at) BETWEEN 0 AND 60 FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s").bind(epoch).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(valid.then(||json!({"txidHex":txid,"indexed":true,"ingested":true,"actions":actions,"actionCount":actions.as_array().map_or(0,Vec::len),"generation":sequence,"canonicalCompletion":sequence,"verificationScope":"accepted-transaction","historicalCheckpointFresh":false,"currentStateVerified":false})))
+    }
+
     async fn observe(&self, txid: &str, id: &[u8]) -> anyhow::Result<Option<serde_json::Value>> {
+        if let Some(proof) = self.observe_direct(txid, id).await? {
+            return Ok(Some(proof));
+        }
         let mut tx = self.canonical.begin().await?;
         // Sync is advisory: never wait behind recovery or bank reuse.
         let pin: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared(73421001)")
@@ -131,12 +170,9 @@ impl SplitSync {
             tx.rollback().await?;
             return Ok(None);
         }
-        // Old history cannot certify balances or UTXOs. It can certify this
-        // immutable accepted transaction after its exact direct completion has
-        // reached a fully projected bank, while current node proof still holds.
-        let selected:Option<(String,i64,i64,bool)>=sqlx::query_as("SELECT s.bank,s.generation,s.checkpoint_ms,(s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) AS history_fresh FROM shadow_v2.serving s CROSS JOIN shadow_v2.control c WHERE s.ready AND NOT s.invalidation_pending AND ((s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) OR (c.direct_sync_verified AND COALESCE(extract(epoch FROM clock_timestamp()-(to_jsonb(c)->>'direct_verified_at')::timestamptz) BETWEEN 0 AND 60,false) AND EXISTS(SELECT 1 FROM shadow_v2.direct_sync d JOIN shadow_v2.completions k ON k.plan_id=d.plan_id WHERE d.txid=$1 AND k.sequence<=s.sequence AND k.reorg_epoch=s.reorg_epoch)))")
-            .bind(id).fetch_optional(&mut *tx).await?;
-        let Some((bank, generation, checkpoint, history_fresh)) = selected else {
+        let selected:Option<(String,i64,i64)>=sqlx::query_as("SELECT bank,generation,checkpoint_ms FROM shadow_v2.serving WHERE ready AND NOT invalidation_pending AND checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
+            .fetch_optional(&mut *tx).await?;
+        let Some((bank, generation, checkpoint)) = selected else {
             tx.rollback().await?;
             return Ok(None);
         };
@@ -168,11 +204,14 @@ impl SplitSync {
         };
         let decoded = accepted && actions.is_some();
         let actions = actions.unwrap_or_default();
-        // The reorg/bank pins remain held through the last proof-age check.
-        let fresh: bool = sqlx::query_scalar("SELECT ($1::boolean AND $2::bigint >= (extract(epoch FROM clock_timestamp())*1000)::bigint-5000) OR (NOT $1::boolean AND direct_sync_verified AND COALESCE(extract(epoch FROM clock_timestamp()-(to_jsonb(c)->>'direct_verified_at')::timestamptz) BETWEEN 0 AND 60,false)) FROM shadow_v2.control c")
-            .bind(history_fresh).bind(checkpoint).fetch_one(&mut *tx).await?;
+        let fresh: bool = sqlx::query_scalar(
+            "SELECT $1::bigint >= (extract(epoch FROM clock_timestamp())*1000)::bigint-5000",
+        )
+        .bind(checkpoint)
+        .fetch_one(&mut *tx)
+        .await?;
         tx.commit().await?;
-        Ok(fresh.then(||json!({"indexed":decoded,"ingested":accepted,"actions":actions,"actionCount":actions.len(),"generation":generation,"verificationScope":if history_fresh {"historical-checkpoint"} else {"accepted-transaction"},"historicalCheckpointFresh":history_fresh,"currentStateVerified":history_fresh})))
+        Ok(fresh.then(||json!({"indexed":decoded,"ingested":accepted,"actions":actions,"actionCount":actions.len(),"generation":generation,"verificationScope":"historical-checkpoint","historicalCheckpointFresh":true})))
     }
 }
 

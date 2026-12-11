@@ -87,6 +87,26 @@ class WorkerSplit(unittest.TestCase):
                 self.c.execute('DELETE FROM shadow_v2.direct_sync')
         self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.direct_sync'),1)
 
+    def test_split_action_publication_survives_absorption_and_requires_owned_plan(self):
+        self.install_direct()
+        epoch=self.scalar("SELECT shadow_v2.acquire('direct')")
+        plan=self.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,'[]')",(epoch,H0,H0))
+        with self.c.transaction():
+            self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            self.c.execute("INSERT INTO shadow_v2.direct_sync(txid,block_hash,score,identity,decoder,plan_id) VALUES(%s,%s,100,'{}','fixture',%s)",(H1,H1,plan))
+            self.c.execute("INSERT INTO shadow_v2.direct_publications(txid,block_hash,plan_id,actions) VALUES(%s,%s,%s,'[]')",(H1,H1,plan))
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.completions'),0)
+        self.finish(epoch,plan)
+        with self.assertRaises(psycopg.Error):
+            self.c.execute('DELETE FROM shadow_v2.direct_publications')
+        epoch=self.scalar("SELECT shadow_v2.acquire('history')")
+        plan=self.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,'[]')",(epoch,H0,H0))
+        with self.c.transaction():
+            self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            self.c.execute('DELETE FROM shadow_v2.direct_sync')
+        self.finish(epoch,plan)
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.direct_publications'),1)
+
     def test_completion_never_publishes_api_readiness(self):
         epoch, plan = self.begin()
         self.finish(epoch, plan)

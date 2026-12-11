@@ -281,7 +281,16 @@ pub async fn verify_for_publication(
         .bind(valid).execute(&mut **tx).await?;
     let split: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='shadow_v2' AND table_name='control' AND column_name='direct_verified_at')").fetch_one(&mut **tx).await?;
     if split {
-        sqlx::query("UPDATE shadow_v2.control SET direct_verified_at=CASE WHEN $1 THEN clock_timestamp() ELSE NULL END").bind(valid).execute(&mut **tx).await?;
+        if !valid {
+            // An unverified completion must never escape through the historical
+            // freshness branch. Revoke before completing, and retain the old
+            // plan epoch so completion cannot clear this invalidation.
+            sqlx::query("SELECT pg_advisory_xact_lock(73421001)")
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query("UPDATE shadow_v2.serving SET ready=false,invalidation_pending=true,reorg_epoch=reorg_epoch+1").execute(&mut **tx).await?;
+        }
+        sqlx::query("UPDATE shadow_v2.control SET direct_verified_at=CASE WHEN $1 THEN clock_timestamp() ELSE NULL END,direct_verified_epoch=CASE WHEN $1 THEN (SELECT reorg_epoch FROM shadow_v2.serving) ELSE NULL END").bind(valid).execute(&mut **tx).await?;
     }
     if !valid {
         tracing::warn!(
@@ -616,5 +625,60 @@ mod tests {
             !result,
             "history can proceed while direct source lookup is pending"
         );
+    }
+    #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+    async fn split_failed_final_proof_fences_even_a_fresh_historical_checkpoint(pool: PgPool) {
+        ledger(&pool).await;
+        sqlx::query("UPDATE shadow_v2.control SET seed_manifest=jsonb_build_object('decoder_revision','fixture')").execute(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        // The CLI's normal format transition still refuses outstanding ahead
+        // work. This fixture explicitly exercises an already-active split lane.
+        sqlx::raw_sql("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001')").execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../tn12-indexer-db/shadow-migrations/003_worker_split.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../tn12-indexer-db/shadow-migrations/008_split_direct.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        sqlx::query("UPDATE shadow_v2.serving SET ready=true,bank='a',checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint").execute(&pool).await.unwrap();
+        let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('verify-split')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,checkpoint_hash,checkpoint_hash,checkpoint_score,'[]') FROM shadow_v2.control").bind(epoch).fetch_one(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT shadow_v2.fence($1,$2)")
+            .bind(epoch)
+            .bind(plan)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        verify_for_publication(&mut tx, "testnet-10", Some("invalid-endpoint"), plan)
+            .await
+            .unwrap();
+        sqlx::query("SELECT shadow_v2.consumer_done($1,$2,'ingestor')")
+            .bind(epoch)
+            .bind(plan)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))",
+        )
+        .bind(epoch)
+        .bind(plan)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let state: (bool,bool,bool,bool) = sqlx::query_as("SELECT s.ready,s.invalidation_pending,c.direct_sync_verified,c.direct_verified_at IS NULL FROM shadow_v2.serving s CROSS JOIN shadow_v2.control c").fetch_one(&pool).await.unwrap();
+        assert_eq!(state, (false, true, false, true));
     }
 }
