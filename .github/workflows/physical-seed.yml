@@ -62,6 +62,7 @@ jobs:
           python scripts/shadow-v2/test_serving_replay_role.py -v 2>&1 | tee evidence/serving-replay-role.txt
           python scripts/shadow-v2/test_serving_foreign_keys.py -v 2>&1 | tee evidence/serving-foreign-keys.txt
           python scripts/shadow-v2/test_serving_portfolio_undo.py -v 2>&1 | tee evidence/serving-portfolio-undo.txt
+          python scripts/shadow-v2/test_serving_undo_batches.py -v 2>&1 | tee evidence/serving-undo-batches.txt
           python scripts/shadow-v2/test_clone_provenance.py -v 2>&1 | tee evidence/provenance.txt
           python scripts/dev/test_clone_attestor.py -v 2>&1 | tee evidence/attestor.txt
           python scripts/dev/test_checkpoint_supplement.py -v 2>&1 | tee evidence/checkpoint.txt
