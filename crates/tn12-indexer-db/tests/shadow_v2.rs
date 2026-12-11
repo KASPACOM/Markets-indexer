@@ -930,9 +930,11 @@ async fn parent_retired_before_admission_does_not_create_active_repair(pool: PgP
 async fn independent_history_fixture(pool: &PgPool) -> (PgPersister,i64) {
     let (body, _) = pending_plain_funding(pool).await;
     let mut tx=pool.begin().await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET seed_manifest='{\"decoder_revision\":\"fixture\"}'").execute(&mut *tx).await.unwrap();
     sqlx::raw_sql(include_str!("../shadow-migrations/003_worker_split.sql")).execute(&mut *tx).await.unwrap();
+    sqlx::raw_sql(include_str!("../shadow-migrations/008_split_direct.sql")).execute(&mut *tx).await.unwrap();
     sqlx::raw_sql(include_str!("../shadow-migrations/012_independent_history.sql")).execute(&mut *tx).await.unwrap();
-    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=2000").execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=2000,direct_sync_verified=true,direct_verified_epoch=0,direct_verified_at=clock_timestamp(),source_checked_at=clock_timestamp()").execute(&mut *tx).await.unwrap();
     sqlx::query("UPDATE shadow_v2.history_control SET mode='apply',decoder_revision=$1,healthy_since=clock_timestamp()-interval '61 seconds',last_sample_at=clock_timestamp()")
         .bind(tn12_indexer_decoder::revision()).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
@@ -991,4 +993,24 @@ async fn independent_history_reorg_rejects_without_global_plan(pool: PgPool) {
     assert!(error.to_string().contains("reorg epoch"));
     tx.rollback().await.unwrap();
     assert!(sqlx::query_scalar::<_,bool>("SELECT owner_id IS NULL AND active_plan IS NULL FROM shadow_v2.control").fetch_one(&pool).await.unwrap());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn independent_history_new_retained_descendant_blocks_resurrection(pool: PgPool) {
+    let (writer,job)=independent_history_fixture(&pool).await;
+    // Preparation has already observed an absent child output. A later source
+    // window now retains its spender, without creating any covenant UTXO row.
+    let descendant=identity_body(3,Some(2));
+    let epoch:i64=sqlx::query_scalar("SELECT shadow_v2.acquire('source')").fetch_one(&pool).await.unwrap();
+    let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,checkpoint_hash,checkpoint_hash,checkpoint_score,$2) FROM shadow_v2.control")
+        .bind(epoch).bind(json!([{"kind":"apply","evidence":descendant}])).fetch_one(&pool).await.unwrap();
+    writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    sqlx::query("SELECT shadow_v2.consumer_done($1,$2,'ingestor')").bind(epoch).bind(plan).execute(&pool).await.unwrap();
+    sqlx::query("SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))").bind(epoch).bind(plan).execute(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let error=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap_err();
+    assert!(error.to_string().contains("retained descendant"),"{error:#}");
+    tx.rollback().await.unwrap();
+    assert!(!writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+    assert!(sqlx::query_scalar::<_,bool>("SELECT active_plan IS NULL AND owner_id IS NULL FROM shadow_v2.control").fetch_one(&pool).await.unwrap());
 }

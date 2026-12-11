@@ -122,6 +122,21 @@ class History(WorkerSplit):
         self.assertEqual(self.scalar('SELECT state FROM shadow_v2.history_jobs'),'pending')
         self.assertIsNone(self.scalar('SELECT evidence FROM shadow_v2.history_jobs'))
 
+    def test_status_role_can_observe_but_cannot_prepare_or_write(self):
+        self.c.execute('SET ROLE markets_history_observer')
+        try:
+            self.assertEqual(self.scalar("SELECT shadow_v2.history_status()->>'coverageStatus'"),'incomplete')
+            for query in ["SELECT shadow_v2.history_discover('fixture',1)","SELECT * FROM shadow_v2.history_jobs","UPDATE shadow_v2.history_control SET mode='apply'"]:
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):self.c.execute(query)
+        finally:self.c.execute('RESET ROLE')
+
+    def test_locked_worker_does_not_block_canonical_pressure_sampling(self):
+        import psycopg.conninfo
+        conninfo=psycopg.conninfo.make_conninfo(self.dsn,dbname=self.name)
+        with psycopg.connect(conninfo) as blocker:
+            blocker.execute('SELECT 1 FROM shadow_v2.history_control FOR UPDATE')
+            with self.assertRaises(psycopg.errors.LockNotAvailable):self.scalar('SELECT shadow_v2.history_sample()')
+
     def test_disabled_worker_claims_nothing(self):
         self.enqueue();self.c.execute("UPDATE shadow_v2.history_control SET mode='disabled'")
         self.assertEqual(self.claim(),[])
