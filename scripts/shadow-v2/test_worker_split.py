@@ -51,6 +51,42 @@ class WorkerSplit(unittest.TestCase):
         rev = self.scalar('SELECT revision FROM shadow_v2.control')
         self.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,%s)', (epoch, plan, rev))
 
+    def install_direct(self):
+        for file in ('003_tx_sync.sql','004_direct_sync.sql','008_split_direct.sql'):
+            with self.c.transaction():
+                self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations'/file).read_text())
+
+    def test_split_direct_migration_is_additive_repeatable_and_keeps_history(self):
+        self.install_direct()
+        self.install_direct()
+        self.assertEqual(self.scalar('SELECT format_version FROM shadow_v2.identity'),2)
+        self.assertEqual(self.scalar('SELECT checkpoint_score FROM shadow_v2.control'),10)
+        self.assertIsNone(self.scalar('SELECT direct_verified_at FROM shadow_v2.control'))
+        self.assertFalse(self.scalar('SELECT ready FROM shadow_v2.serving'))
+
+    def test_split_direct_migration_refuses_an_active_writer(self):
+        self.install_direct()
+        self.begin()
+        with self.assertRaisesRegex(psycopg.Error,'idle format-2'):
+            self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/008_split_direct.sql').read_text())
+
+    def test_split_direct_ledger_uses_fence_and_completion_without_moving_history(self):
+        self.install_direct()
+        epoch=self.scalar("SELECT shadow_v2.acquire('direct')")
+        plan=self.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,'[]')",(epoch,H0,H0))
+        with self.c.transaction():
+            self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            self.c.execute("INSERT INTO shadow_v2.direct_sync(txid,block_hash,score,identity,decoder,plan_id) VALUES(%s,%s,100,'{}','fixture',%s)",(H1,H1,plan))
+        self.finish(epoch,plan)
+        self.assertEqual(self.scalar('SELECT checkpoint_score FROM shadow_v2.control'),10)
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.completions'),1)
+        self.assertFalse(self.scalar('SELECT ready FROM shadow_v2.serving'))
+        with self.assertRaises(psycopg.Error):
+            with self.c.transaction():
+                self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+                self.c.execute('DELETE FROM shadow_v2.direct_sync')
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.direct_sync'),1)
+
     def test_completion_never_publishes_api_readiness(self):
         epoch, plan = self.begin()
         self.finish(epoch, plan)

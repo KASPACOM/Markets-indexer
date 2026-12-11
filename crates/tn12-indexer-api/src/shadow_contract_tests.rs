@@ -1466,7 +1466,7 @@ async fn fresh_dev_sync_split_queues_on_canonical_and_pins_read_only_receipts(po
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::raw_sql("CREATE TABLE shadow_v2.serving(bank text, generation bigint, checkpoint_ms bigint, ready boolean, invalidation_pending boolean); INSERT INTO shadow_v2.serving VALUES('a',7,0,false,false)")
+    sqlx::raw_sql("ALTER TABLE shadow_v2.control ADD COLUMN direct_verified_at timestamptz; CREATE TABLE shadow_v2.completions(plan_id bigint,sequence bigint,reorg_epoch bigint); CREATE TABLE shadow_v2.serving(bank text, generation bigint, checkpoint_ms bigint, ready boolean, invalidation_pending boolean,sequence bigint,reorg_epoch bigint); INSERT INTO shadow_v2.serving VALUES('a',7,0,false,false,7,0)")
         .execute(&pool).await.unwrap();
     let plan: i64 = sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],2,0) RETURNING id")
         .bind(vec![1u8;32]).fetch_one(&pool).await.unwrap();
@@ -1601,7 +1601,7 @@ async fn fresh_dev_sync_split_queues_on_canonical_and_pins_read_only_receipts(po
         .await
         .unwrap();
     assert_eq!(
-        app.oneshot(request(1, true)).await.unwrap().status(),
+        app.clone().oneshot(request(1, true)).await.unwrap().status(),
         StatusCode::ACCEPTED
     );
     assert_eq!(
@@ -1618,5 +1618,36 @@ async fn fresh_dev_sync_split_queues_on_canonical_and_pins_read_only_receipts(po
             .unwrap(),
         0
     );
+    // A canonical commit is insufficient until its completion reaches the bank.
+    sqlx::query("UPDATE shadow_v2.control SET active_plan=$1,owner_id='fixture',epoch=1,direct_sync_verified=true,direct_verified_at=clock_timestamp()").bind(plan).execute(&pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT shadow_v2.fence(1,$1)").bind(plan).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO shadow_v2.direct_sync(txid,block_hash,score,identity,decoder,plan_id) VALUES($1,$1,100,'{}','fixture',$2)").bind(vec![1u8;32]).bind(plan).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET active_plan=NULL,owner_id=NULL").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO shadow_v2.completions VALUES($1,8,0)").bind(plan).execute(&pool).await.unwrap();
+    assert_eq!(app.clone().oneshot(request(1,true)).await.unwrap().status(), StatusCode::ACCEPTED);
+    sqlx::query("UPDATE shadow_v2.serving SET sequence=8,generation=8").execute(&pool).await.unwrap();
+    let response = app.clone().oneshot(request(1,true)).await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(),1024*1024).await.unwrap()).unwrap();
+    assert_eq!(body["verificationScope"], "accepted-transaction");
+    assert_eq!(body["historicalCheckpointFresh"],false);
+    assert_eq!(body["currentStateVerified"],false);
+    // The real backend follows POST with GET /tx/{id}; it receives the same
+    // accepted-action array without widening access to token/balance endpoints.
+    let response = app.clone().oneshot(Request::builder().uri(format!("/tx/{}",hex::encode([1u8;32]))).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    assert_eq!(response.headers()["x-indexer-verification-scope"],"accepted-transaction");
+    assert_eq!(app.clone().oneshot(Request::builder().uri("/balances").body(Body::empty()).unwrap()).await.unwrap().status(),StatusCode::SERVICE_UNAVAILABLE);
+    for query in [
+        "UPDATE shadow_v2.control SET direct_verified_at=clock_timestamp()-interval '61 seconds'",
+        "UPDATE shadow_v2.control SET direct_verified_at=clock_timestamp(),direct_sync_verified=false",
+        "UPDATE shadow_v2.control SET direct_sync_verified=true; UPDATE shadow_v2.serving SET reorg_epoch=1",
+        "UPDATE shadow_v2.serving SET reorg_epoch=0,invalidation_pending=true",
+    ] {
+        sqlx::raw_sql(query).execute(&pool).await.unwrap();
+        assert_eq!(app.clone().oneshot(request(1,true)).await.unwrap().status(),StatusCode::ACCEPTED);
+    }
     bank.close().await;
 }

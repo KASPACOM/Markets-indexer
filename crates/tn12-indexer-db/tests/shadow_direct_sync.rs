@@ -38,24 +38,40 @@ async fn finish(pool: &PgPool, epoch: i64, plan: i64) {
         .unwrap();
     shadow::retire_direct_sync(&mut tx, plan).await.unwrap();
     tx.commit().await.unwrap();
-    for consumer in ["ingestor", "projection"] {
+    let format: i32 = sqlx::query_scalar("SELECT format_version FROM shadow_v2.identity")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let consumers: &[&str] = if format == 2 {
+        &["ingestor"]
+    } else {
+        &["ingestor", "projection"]
+    };
+    for consumer in consumers {
         sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
             .bind(epoch)
             .bind(plan)
-            .bind(consumer)
+            .bind(*consumer)
             .execute(pool)
             .await
             .unwrap();
     }
-    sqlx::query("SELECT shadow_v2.publish($1,$2,(SELECT revision FROM shadow_v2.control))")
+    let complete = if format == 2 {
+        "SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))"
+    } else {
+        "SELECT shadow_v2.publish($1,$2,(SELECT revision FROM shadow_v2.control))"
+    };
+    sqlx::query(complete)
         .bind(epoch)
         .bind(plan)
         .execute(pool)
         .await
         .unwrap();
-    shadow::release_repaired_plan(pool, epoch, plan)
-        .await
-        .unwrap();
+    if format == 1 {
+        shadow::release_repaired_plan(pool, epoch, plan)
+            .await
+            .unwrap();
+    }
 }
 #[sqlx::test(migrations = "./migrations")]
 async fn direct_sync_applies_before_history_and_replay_is_exact_noop(pool: PgPool) {
@@ -377,4 +393,217 @@ async fn sync_mode_belongs_to_the_writer_releasing_the_generation(pool: PgPool) 
         .unwrap();
         assert_eq!(after, (enabled, generation, None));
     }
+}
+
+async fn setup_split(pool: &PgPool) -> RestTransaction {
+    let body = setup(pool).await;
+    sqlx::query("UPDATE shadow_v2.control SET seed_manifest=jsonb_build_object('decoder_revision','fixture')").execute(pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql(include_str!("../shadow-migrations/003_worker_split.sql"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../shadow-migrations/008_split_direct.sql"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    body
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn split_direct_sync_applies_before_history_and_replay_is_exact_noop(pool: PgPool) {
+    let body = setup_split(&pool).await;
+    let writer = PgPersister::for_wrpc(pool.clone(), "testnet-10").unwrap();
+    let (epoch, plan) = writer
+        .admit_shadow_direct("test", &body, &anchor(&body))
+        .await
+        .unwrap();
+    finish(&pool, epoch, plan).await;
+    let checkpoint: i64 = sqlx::query_scalar("SELECT checkpoint_score FROM shadow_v2.control")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        checkpoint, 0,
+        "direct sync must not skip historical transactions"
+    );
+    let before: Value = sqlx::query_scalar(
+        "SELECT jsonb_agg(to_jsonb(u) ORDER BY txid,vout) FROM covenant_utxos u",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        before.as_array().unwrap().len() > 0,
+        "requested transaction was persisted without scanner progress"
+    );
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('history')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$3,$4,$5)")
+        .bind(epoch)
+        .bind(vec![0u8; 32])
+        .bind(hex::decode(body.accepting_block_hash.as_ref().unwrap()).unwrap())
+        .bind(body.accepting_block_blue_score.unwrap() as i64)
+        .bind(json!([{"kind":"apply","evidence":body}]))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    let changes: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.undo WHERE plan_id=$1")
+        .bind(plan)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        changes, 0,
+        "canonical duplicate must not rerun decoder side effects"
+    );
+    finish(&pool, epoch, plan).await;
+    let after: Value = sqlx::query_scalar(
+        "SELECT jsonb_agg(to_jsonb(u) ORDER BY txid,vout) FROM covenant_utxos u",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(before, after);
+    let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.direct_sync")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(retained, 0, "retire only after historical publication");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn split_direct_deploy_spend_and_historical_replay_preserve_spent_outputs(pool: PgPool) {
+    setup_split(&pool).await;
+    let writer = PgPersister::for_wrpc(pool.clone(), "testnet-10").unwrap();
+    let bodies = lineage();
+    // Missing semantic parents never become fictitious deploys.
+    assert!(writer
+        .admit_shadow_direct("early-child", &bodies[2], &anchor(&bodies[2]))
+        .await
+        .is_err());
+    for body in &bodies {
+        let (epoch, plan) = writer
+            .admit_shadow_direct("direct", body, &anchor(body))
+            .await
+            .unwrap();
+        finish(&pool, epoch, plan).await;
+    }
+    let spent: i64 = sqlx::query_scalar("SELECT count(*) FROM covenant_utxos WHERE status='spent'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(spent >= 2);
+    let before = domain_state(&pool).await;
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('history')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let steps: Vec<_> = bodies
+        .iter()
+        .map(|b| json!({"kind":"apply","evidence":b}))
+        .collect();
+    let last = bodies.last().unwrap();
+    let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$3,$4,$5)")
+        .bind(epoch)
+        .bind(vec![0u8; 32])
+        .bind(hex::decode(last.accepting_block_hash.as_ref().unwrap()).unwrap())
+        .bind(last.accepting_block_blue_score.unwrap() as i64)
+        .bind(json!(steps))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for cursor in 0..3 {
+        writer.apply_shadow_step(epoch, plan, cursor).await.unwrap();
+    }
+    finish(&pool, epoch, plan).await;
+    assert_eq!(before, domain_state(&pool).await);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn split_ahead_reorg_reverses_descendants_and_direct_reacceptance_restores_anchors(
+    pool: PgPool,
+) {
+    setup_split(&pool).await;
+    let writer = PgPersister::for_wrpc(pool.clone(), "testnet-10").unwrap();
+    let bodies = lineage();
+    for body in &bodies {
+        let (epoch, plan) = writer
+            .admit_shadow_direct("direct", body, &anchor(body))
+            .await
+            .unwrap();
+        finish(&pool, epoch, plan).await;
+    }
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('rewind')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let steps:Vec<_>=bodies.iter().rev().map(|b|json!({"kind":"remove","evidence":{"hash":b.accepting_block_hash,"direct_sync_rewind":true}})).collect();
+    let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$2,0,$3)")
+        .bind(epoch)
+        .bind(vec![0u8; 32])
+        .bind(json!(steps))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for cursor in 0..3 {
+        writer.apply_shadow_step(epoch, plan, cursor).await.unwrap();
+    }
+    finish(&pool, epoch, plan).await;
+    let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM covenant_utxos),(SELECT count(*) FROM covenants),(SELECT count(*) FROM shadow_v2.direct_sync)").fetch_one(&pool).await.unwrap();
+    assert_eq!(counts, (0, 0, 0));
+    // Reapplication also covers the still-canonical blocks conservatively
+    // removed with a dependent suffix. Every anchor must be restored.
+    for body in &bodies {
+        let (epoch, plan) = writer
+            .admit_shadow_direct("retry", body, &anchor(body))
+            .await
+            .unwrap();
+        finish(&pool, epoch, plan).await;
+    }
+    let invalid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM covenant_utxos u JOIN blocks b ON b.hash=u.created_block WHERE u.status='active' AND NOT b.is_chain_block)").fetch_one(&pool).await.unwrap();
+    assert!(!invalid);
+    let score: i64 = sqlx::query_scalar("SELECT checkpoint_score FROM shadow_v2.control")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(score, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn split_direct_effect_commit_resumes_after_owner_loss_without_duplicate_effects(
+    pool: PgPool,
+) {
+    let body = setup_split(&pool).await;
+    let writer = PgPersister::for_wrpc(pool.clone(), "testnet-10").unwrap();
+    let (old_epoch, plan) = writer
+        .admit_shadow_direct("old", &body, &anchor(&body))
+        .await
+        .unwrap();
+    let ready: bool = sqlx::query_scalar("SELECT ready FROM shadow_v2.control")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!ready, "effect commit is not publication");
+    sqlx::query("UPDATE shadow_v2.control SET heartbeat_at=clock_timestamp()-interval '1 hour'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('new')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(epoch > old_epoch);
+    assert!(writer.apply_shadow_step(old_epoch, plan, 1).await.is_err());
+    assert!(!writer.apply_shadow_step(epoch, plan, 1).await.unwrap());
+    finish(&pool, epoch, plan).await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.direct_sync")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
 }
