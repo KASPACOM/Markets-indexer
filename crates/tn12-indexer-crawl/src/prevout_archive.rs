@@ -15,7 +15,40 @@ const VERIFIER: &str = "consensus-v1-zero-candidate/1";
 struct Manifest {
     schema: String,
     network: String,
+    #[serde(deserialize_with = "bounded_parents")]
     transactions: Vec<RestTransaction>,
+}
+
+fn bounded_parents<'de, D>(deserializer: D) -> std::result::Result<Vec<RestTransaction>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Parents;
+    impl<'de> serde::de::Visitor<'de> for Parents {
+        type Value = Vec<RestTransaction>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("at most 32 parent transactions")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut parents = Vec::with_capacity(MAX_PARENTS);
+            while parents.len() < MAX_PARENTS {
+                match seq.next_element()? {
+                    Some(parent) => parents.push(parent),
+                    None => return Ok(parents),
+                }
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom("archive transaction count limit"));
+            }
+            Ok(parents)
+        }
+    }
+    deserializer.deserialize_seq(Parents)
 }
 
 pub(crate) struct ParentArchive {
