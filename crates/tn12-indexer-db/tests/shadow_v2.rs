@@ -930,6 +930,7 @@ async fn parent_retired_before_admission_does_not_create_active_repair(pool: PgP
 async fn independent_history_fixture(pool: &PgPool) -> (PgPersister,i64) {
     let (body, _) = pending_plain_funding(pool).await;
     let mut tx=pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001')").execute(&mut *tx).await.unwrap();
     sqlx::query("UPDATE shadow_v2.control SET seed_manifest='{\"decoder_revision\":\"fixture\"}'").execute(&mut *tx).await.unwrap();
     sqlx::raw_sql(include_str!("../shadow-migrations/003_worker_split.sql")).execute(&mut *tx).await.unwrap();
     sqlx::raw_sql(include_str!("../shadow-migrations/008_split_direct.sql")).execute(&mut *tx).await.unwrap();
@@ -951,6 +952,7 @@ async fn independent_history_fixture(pool: &PgPool) -> (PgPersister,i64) {
 #[sqlx::test(migrations = "./migrations")]
 async fn independent_history_atomic_commit_and_lost_response_are_idempotent(pool: PgPool) {
     let (writer,job)=independent_history_fixture(&pool).await;
+    let proof_before:Value=sqlx::query_scalar("SELECT jsonb_build_array(source_checked_at,direct_verified_at,direct_verified_epoch,direct_sync_verified) FROM shadow_v2.control").fetch_one(&pool).await.unwrap();
     let before:(Vec<u8>,i64)=sqlx::query_as("SELECT checkpoint_hash,checkpoint_score FROM shadow_v2.control").fetch_one(&pool).await.unwrap();
     // Unrelated same-checkpoint progress must not invalidate scoped preparation.
     sqlx::query("UPDATE shadow_v2.control SET revision=revision+1").execute(&pool).await.unwrap();
@@ -964,6 +966,8 @@ async fn independent_history_atomic_commit_and_lost_response_are_idempotent(pool
     retry.rollback().await.unwrap();
     let after:(Vec<u8>,i64)=sqlx::query_as("SELECT checkpoint_hash,checkpoint_score FROM shadow_v2.control").fetch_one(&pool).await.unwrap();
     assert_eq!(before,after);
+    let proof_after:Value=sqlx::query_scalar("SELECT jsonb_build_array(source_checked_at,direct_verified_at,direct_verified_epoch,direct_sync_verified) FROM shadow_v2.control").fetch_one(&pool).await.unwrap();
+    assert_eq!(proof_before,proof_after);
     let facts:(String,i64,bool)=sqlx::query_as("SELECT j.state,(SELECT count(*) FROM shadow_v2.history_receipts),c.active_plan IS NULL AND c.owner_id IS NULL FROM shadow_v2.history_jobs j CROSS JOIN shadow_v2.control c WHERE j.id=$1").bind(job).fetch_one(&pool).await.unwrap();
     assert_eq!(facts,("complete".into(),1,true));
     sqlx::query("SELECT shadow_v2.history_admission_failed($1,'unexpected','lost commit reply')").bind(job).execute(&pool).await.unwrap();
@@ -1013,4 +1017,16 @@ async fn independent_history_new_retained_descendant_blocks_resurrection(pool: P
     tx.rollback().await.unwrap();
     assert!(!writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
     assert!(sqlx::query_scalar::<_,bool>("SELECT active_plan IS NULL AND owner_id IS NULL FROM shadow_v2.control").fetch_one(&pool).await.unwrap());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn independent_history_expired_publication_proof_keeps_job_unapplied(pool: PgPool) {
+    let (writer,job)=independent_history_fixture(&pool).await;
+    sqlx::query("UPDATE shadow_v2.control SET direct_verified_at=clock_timestamp()-interval '6 seconds'").execute(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let error=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap_err();
+    assert!(error.to_string().contains("source publication proof"));
+    tx.rollback().await.unwrap();
+    assert!(sqlx::query_scalar::<_,bool>("SELECT active_plan IS NULL AND owner_id IS NULL FROM shadow_v2.control").fetch_one(&pool).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts").fetch_one(&pool).await.unwrap(),0);
 }

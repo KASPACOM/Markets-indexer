@@ -84,3 +84,37 @@ fn match_history_outputs(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (RestTransaction,RpcUtxosByAddressesEntry) {
+        let script=hex::decode(format!("aa20{}87","71".repeat(32))).unwrap();
+        let body=RestTransaction{transaction_id:hex::encode([1u8;32]),outputs:vec![tn12_indexer_core::RestTxOutput{index:0,amount:7,script_public_key:hex::encode(&script),..Default::default()}],..Default::default()};
+        let entry=RpcUtxosByAddressesEntry{address:Some(RpcAddress::new(Prefix::Testnet,kaspa_addresses::Version::ScriptHash,&[0x71;32])),outpoint:RpcTransactionOutpoint{transaction_id:body.transaction_id.parse().unwrap(),index:0},utxo_entry:RpcUtxoEntry::new(7,kaspa_consensus_core::tx::ScriptPublicKey::from_vec(0,script),0,false,None)};
+        (body,entry)
+    }
+    #[test]
+    fn history_source_rejects_spent_missing_and_duplicate_outputs() {
+        let (body,entry)=fixture();let wanted=vec![&body.outputs[0]];
+        match_history_outputs(&body,&wanted,std::slice::from_ref(&entry)).unwrap();
+        assert!(match_history_outputs(&body,&wanted,&[]).is_err());
+        assert!(match_history_outputs(&body,&wanted,&[entry.clone(),entry]).is_err());
+    }
+    #[test]
+    fn history_source_checks_inferred_script_amount_and_native_identity() {
+        let (mut body,mut entry)=fixture();
+        entry.utxo_entry.amount=8;
+        assert!(match_history_outputs(&body,&[&body.outputs[0]],std::slice::from_ref(&entry)).is_err());
+        entry.utxo_entry.amount=7;
+        entry.utxo_entry.covenant_id=Some(hex::encode([2u8;32]).parse().unwrap());
+        assert!(match_history_outputs(&body,&[&body.outputs[0]],std::slice::from_ref(&entry)).is_err());
+        body.outputs[0].covenant_id=Some(hex::encode([2u8;32]));
+        match_history_outputs(&body,&[&body.outputs[0]],std::slice::from_ref(&entry)).unwrap();
+        body.outputs[0].covenant_id=Some(hex::encode([3u8;32]));
+        assert!(match_history_outputs(&body,&[&body.outputs[0]],std::slice::from_ref(&entry)).is_err());
+        body.outputs[0].covenant_id=Some(hex::encode([2u8;32]));
+        entry.utxo_entry.script_public_key=kaspa_consensus_core::tx::ScriptPublicKey::from_vec(0,vec![0x51]);
+        assert!(match_history_outputs(&body,&[&body.outputs[0]],&[entry]).is_err());
+    }
+}
