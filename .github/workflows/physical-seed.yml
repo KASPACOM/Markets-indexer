@@ -59,6 +59,7 @@ jobs:
           mkdir -p evidence
           python scripts/shadow-v2/test_serving_retry.py -v 2>&1 | tee evidence/serving-retry.txt
           python scripts/shadow-v2/test_serving_reuse.py -v 2>&1 | tee evidence/serving-reuse.txt
+          python scripts/shadow-v2/test_serving_replay_role.py -v 2>&1 | tee evidence/serving-replay-role.txt
           python scripts/shadow-v2/test_clone_provenance.py -v 2>&1 | tee evidence/provenance.txt
           python scripts/dev/test_clone_attestor.py -v 2>&1 | tee evidence/attestor.txt
           python scripts/dev/test_checkpoint_supplement.py -v 2>&1 | tee evidence/checkpoint.txt

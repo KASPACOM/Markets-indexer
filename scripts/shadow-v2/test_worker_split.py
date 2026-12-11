@@ -398,6 +398,7 @@ class ServingBank(unittest.TestCase):
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/005_serving_pages.sql').read_text())
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/006_serving_metadata.sql').read_text())
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/007_serving_indexed_keys.sql').read_text())
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/008_serving_replay_role.sql').read_text())
         self.c.execute('SELECT serving_v2.prepare_metadata()')
         self.c.execute("INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash) VALUES('a',%s,'testnet-10','fixture',%s)",(uuid.uuid4(),H0))
         self.c.execute("SET serving_v2.epoch='0'")
