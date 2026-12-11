@@ -769,5 +769,9 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "serving_reorg_tests.rs"]
+mod recovery_tests;
+
+#[cfg(test)]
 #[path = "serving_publication_tests.rs"]
 mod publication_tests;

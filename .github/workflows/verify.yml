@@ -135,7 +135,7 @@ jobs:
       env:
         SHADOW_TEST_ADMIN_DSN: postgresql://shadow_test:shadow_test@127.0.0.1:5432/postgres
         SHADOW_SPLIT_TEST_BINARY: target/debug/tn10-shadow-indexer
-      run: python3 scripts/shadow-v2/test_worker_split.py WorkerSplit.test_full_schema_seed_project_publish_and_second_cycle
+      run: python3 scripts/shadow-v2/test_worker_split.py WorkerSplit.test_full_schema_seed_project_publish_and_second_cycle WorkerSplit.test_reorg_during_projection_rejects_stale_publication
     - run: git rev-parse HEAD
     - name: Record tested revision
       if: always()
@@ -296,6 +296,7 @@ jobs:
     - feat/worker-split
     - docs/source-serving-catchup
     - feat/source-serving-catchup
+    - docs/split-reorg-recovery
     - docs/split-direct-sync
     - feat/split-direct-sync
     - docs/direct-prevout-archive-20261211
