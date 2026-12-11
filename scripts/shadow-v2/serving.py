@@ -26,6 +26,10 @@ BANK_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/004_serving_bank.sql
 PAGE_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/005_serving_pages.sql'
 RECEIPT_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/006_serving_receipts.sql'
 METADATA_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/006_serving_metadata.sql'
+KEY_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/007_serving_indexed_keys.sql'
+# Decode the candidate, never the indexed column. Invalid or uppercase evidence
+# did not match encode(bytea, 'hex') before and must not acquire new matches.
+GENESIS_MATCH = "c.genesis_txid=CASE WHEN s.evidence->>'transaction_id' ~ '^([0-9a-f][0-9a-f])*$' THEN decode(s.evidence->>'transaction_id','hex') END"
 REORG_LOCK, BUILDER_LOCK = 73421001, 73421002
 BANK_LOCKS = {'a': 73421003, 'b': 73421004}
 MAX_PAGE = 128
@@ -58,6 +62,7 @@ def migrate(source_env, bank_envs):
                 bank.execute(PAGE_SQL.read_text())
                 bank.execute(RECEIPT_SQL.read_text())
                 bank.execute(METADATA_SQL.read_text())
+                bank.execute(KEY_SQL.read_text())
 
 
 def require(value, message):
@@ -143,6 +148,7 @@ def seed(source_env, bank_envs):
                         bank.execute(BANK_SQL.read_text())
                         bank.execute(PAGE_SQL.read_text())
                         bank.execute(METADATA_SQL.read_text())
+                        bank.execute(KEY_SQL.read_text())
                         bank.execute('INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash,revision) VALUES(%s,%s,%s,%s,%s,%s)',
                             (label,ident['instance_id'],ident['network'],control['metadata']['seed_manifest']['decoder_revision'],control['checkpoint_hash'],control['revision']))
                         bank.execute('INSERT INTO shadow_v2.identity(network,instance_id,format_version) VALUES(%s,%s,3)', (ident['network'],ident['instance_id']))
@@ -150,7 +156,7 @@ def seed(source_env, bank_envs):
                                    env=pg_environment(env), check=True, timeout=3600)
                     with bank.transaction():
                         copy_query(source,bank,'SELECT * FROM shadow_v2.acceptance_events','shadow_v2.acceptance_events')
-                        copy_query(source,bank,"SELECT s.* FROM shadow_v2.steps s WHERE s.kind='apply' AND EXISTS(SELECT 1 FROM public.covenants c WHERE encode(c.genesis_txid,'hex')=s.evidence->>'transaction_id')",'shadow_v2.steps')
+                        copy_query(source,bank,f"SELECT s.* FROM shadow_v2.steps s WHERE s.kind='apply' AND EXISTS(SELECT 1 FROM public.covenants c WHERE {GENESIS_MATCH})",'shadow_v2.steps')
                         metadata(bank,control['metadata'],0)
                         for name in tables:
                             require(table_digest(bank,name) == expected[name], 'seed row digest differs: '+name)
@@ -195,10 +201,10 @@ def transfer_proofs(source, bank, plan_id):
             cursor = rows[-1]['cursor']
         ordinal = -1
         while True:
-            rows = source.execute("SELECT * FROM (SELECT p.*,sum(octet_length(evidence::text)+256) OVER(ORDER BY ordinal) AS bytes FROM (SELECT s.plan_id,s.ordinal,s.kind,s.evidence FROM shadow_v2.steps s WHERE s.plan_id=%s AND s.ordinal>%s AND s.kind='apply' AND EXISTS(SELECT 1 FROM public.covenants c WHERE encode(c.genesis_txid,'hex')=s.evidence->>'transaction_id') ORDER BY s.ordinal LIMIT %s) p) bounded WHERE bytes<=16777216 ORDER BY ordinal",
+            rows = source.execute(f"SELECT * FROM (SELECT p.*,sum(octet_length(evidence::text)+256) OVER(ORDER BY ordinal) AS bytes FROM (SELECT s.plan_id,s.ordinal,s.kind,s.evidence FROM shadow_v2.steps s WHERE s.plan_id=%s AND s.ordinal>%s AND s.kind='apply' AND EXISTS(SELECT 1 FROM public.covenants c WHERE {GENESIS_MATCH}) ORDER BY s.ordinal LIMIT %s) p) bounded WHERE bytes<=16777216 ORDER BY ordinal",
                                   (plan_id,ordinal,MAX_PAGE)).fetchall()
             if not rows:
-                require(not source.execute("SELECT 1 FROM shadow_v2.steps s WHERE s.plan_id=%s AND s.ordinal>%s AND s.kind='apply' AND EXISTS(SELECT 1 FROM public.covenants c WHERE encode(c.genesis_txid,'hex')=s.evidence->>'transaction_id') LIMIT 1",
+                require(not source.execute(f"SELECT 1 FROM shadow_v2.steps s WHERE s.plan_id=%s AND s.ordinal>%s AND s.kind='apply' AND EXISTS(SELECT 1 FROM public.covenants c WHERE {GENESIS_MATCH}) LIMIT 1",
                                            (plan_id,ordinal)).fetchone(), 'genesis proof exceeds page byte budget')
                 break
             writer.executemany('INSERT INTO shadow_v2.steps VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING',
