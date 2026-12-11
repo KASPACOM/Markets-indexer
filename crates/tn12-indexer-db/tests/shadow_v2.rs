@@ -1030,3 +1030,26 @@ async fn independent_history_expired_publication_proof_keeps_job_unapplied(pool:
     assert!(sqlx::query_scalar::<_,bool>("SELECT active_plan IS NULL AND owner_id IS NULL FROM shadow_v2.control").fetch_one(&pool).await.unwrap());
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts").fetch_one(&pool).await.unwrap(),0);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn independent_history_restricted_worker_passes_real_startup_and_preparation(pool: PgPool) {
+    let (_, job) = independent_history_fixture(&pool).await;
+    sqlx::query("UPDATE shadow_v2.control SET seed_manifest=$1")
+        .bind(json!({"decoder_revision":"fixture","source_identity":{"decoder_revision":"fixture","genesis_hash":"f896a3034873be1739fc4359236899fd3d65d2bc94f9780df0d0da3eb1cc4370"}}))
+        .execute(&pool).await.unwrap();
+    let restricted = sqlx::postgres::PgPoolOptions::new().max_connections(2)
+        .after_connect(|conn, _| Box::pin(async move {
+            sqlx::query("SET ROLE markets_history_worker").execute(conn).await?;
+            Ok(())
+        }))
+        .connect_with(pool.connect_options().as_ref().clone()).await.unwrap();
+    shadow::verify_format(&restricted,"testnet-10","00000000-0000-0000-0000-000000000001",2).await.unwrap();
+    shadow::verify_decoder(&restricted,"fixture").await.unwrap();
+    let sequence:i64=sqlx::query_scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE id=$1")
+        .bind(job).fetch_one(&restricted).await.unwrap();
+    let worker=PgPersister::for_wrpc(restricted.clone(),"testnet-10".into()).unwrap();
+    assert!(worker.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().is_some());
+    assert!(sqlx::query("DELETE FROM shadow_v2.guarded_tables").execute(&restricted).await.is_err());
+    assert!(sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=9999").execute(&restricted).await.is_err());
+    restricted.close().await;
+}

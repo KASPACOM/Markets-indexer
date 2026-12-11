@@ -186,6 +186,16 @@ class History(WorkerSplit):
                 self.c.execute(sql.SQL('DROP OWNED BY {}').format(sql.Identifier(role)))
                 self.c.execute(sql.SQL('DROP ROLE {}').format(sql.Identifier(role)))
 
+    def test_worker_can_inspect_startup_guard_inventory_but_cannot_change_it(self):
+        self.c.execute('SET ROLE markets_history_worker')
+        try:
+            self.assertGreater(self.scalar('SELECT count(*) FROM shadow_v2.guarded_tables'),0)
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                self.c.execute('DELETE FROM shadow_v2.guarded_tables')
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                self.scalar("SELECT shadow_v2.acquire('worker')")
+        finally:self.c.execute('RESET ROLE')
+
     def test_disabled_worker_claims_nothing(self):
         self.enqueue();self.c.execute("UPDATE shadow_v2.history_control SET mode='disabled'")
         self.assertEqual(self.claim(),[])
