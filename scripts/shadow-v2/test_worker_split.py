@@ -273,6 +273,8 @@ class WorkerSplit(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('SHADOW_SPLIT_TEST_BINARY'), 'requires the built Rust projector')
     def test_full_schema_seed_project_publish_and_second_cycle(self):
         import test_database_safety
+        import serving
+        from unittest.mock import patch
         fixture=test_database_safety.DatabaseSafety('runTest')
         banks=[]
         keys=['SPLIT_FULL_SOURCE','SPLIT_FULL_A','SPLIT_FULL_B']
@@ -302,22 +304,46 @@ class WorkerSplit(unittest.TestCase):
                 os.environ[key]='postgresql://'+credentials+'@localhost/'+quote(name,safe='')+'?'+urlencode(parameters)
             seed(keys[0],keys[1:])
             with psycopg.connect(os.environ[keys[0]],autocommit=True,row_factory=dict_row) as source:
-                for cycle in (1,2):
+                projected=None
+                for cycle in (1,2,3,4):
                     epoch=fixture.scalar("SELECT shadow_v2.acquire('full-schema')")
                     plan=fixture.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,%s)",
                         (epoch,H0,H0,Jsonb([{'kind':'anchor','evidence':{'hash':H0.hex()}}])))
                     with fixture.c.transaction():
                         fixture.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
-                        fixture.c.execute('UPDATE covenant_utxos SET amount_sompi=%s WHERE txid=%s',(5+cycle,H1))
+                        if cycle == 1:
+                            fixture.c.execute("INSERT INTO covenants(covenant_id,address,script_version,script_hash,template_name,genesis_txid,genesis_vout,genesis_block,created_at_ms) VALUES(%s,'kaspatest:projection-fixture',0,%s,'KCC20',%s,0,%s,1000)",
+                                              (bytes([49])*32,bytes([81])*32,H1,H0))
+                            fixture.c.execute("INSERT INTO kcc20_holders(covenant_id,owner_identifier,identifier_type,amount_total,utxo_count,is_minter,last_change_ms) VALUES(%s,%s,0,25,1,false,1000)",
+                                              (bytes([49])*32,bytes([17])*32))
+                        elif cycle < 4:
+                            fixture.c.execute('UPDATE kcc20_holders SET amount_total=%s',(24+min(cycle,3),))
+                        if cycle < 3:
+                            fixture.c.execute('UPDATE covenant_utxos SET amount_sompi=%s WHERE txid=%s',(5+cycle,H1))
+                        elif cycle == 3:
+                            fixture.c.execute('UPDATE blocks SET timestamp_ms=timestamp_ms+1 WHERE hash=%s',(H0,))
                         fixture.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(epoch,plan))
                     fixture.c.execute("SELECT shadow_v2.consumer_done(%s,%s,'ingestor')",(epoch,plan))
                     revision=fixture.scalar('SELECT revision FROM shadow_v2.control')
                     fixture.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,%s)',(epoch,plan,revision))
-                    self.assertTrue(build_once(source,keys[1:],os.environ['SHADOW_SPLIT_TEST_BINARY']))
+                    with patch.object(serving,'can_keep_projection',side_effect=serving.can_keep_projection if cycle<4 else lambda *args:False), patch.object(serving,'reverse_projection',wraps=serving.reverse_projection) as reverse:
+                        self.assertTrue(build_once(source,keys[1:],os.environ['SHADOW_SPLIT_TEST_BINARY']))
+                        if cycle == 3:
+                            reverse.assert_not_called()
+                        if cycle == 4:
+                            reverse.assert_called_once()
                     self.assertEqual(source.execute('SELECT bank,sequence,ready FROM shadow_v2.serving').fetchone(),
-                        {'bank':'a' if cycle==1 else 'b','sequence':cycle,'ready':True})
-                    with psycopg.connect(os.environ[keys[cycle]]) as bank:
-                        self.assertEqual(bank.execute('SELECT amount_sompi FROM covenant_utxos WHERE txid=%s',(H1,)).fetchone()[0],5+cycle)
+                        {'bank':'a' if cycle%2 else 'b','sequence':cycle,'ready':True})
+                    with psycopg.connect(os.environ[keys[1 if cycle%2 else 2]]) as bank:
+                        self.assertEqual(bank.execute('SELECT amount_sompi FROM covenant_utxos WHERE txid=%s',(H1,)).fetchone()[0],5+min(cycle,2))
+                        self.assertEqual(bank.execute('SELECT total_balance::text FROM kcc20_owner_portfolio_assets WHERE owner_identifier=%s AND canonical_token_id=%s',
+                                                      (bytes([17])*32,bytes([49])*32)).fetchone()[0],str(24+min(cycle,3)))
+                        derived=(bank.execute("SELECT to_jsonb(p)-'refreshed_at_ms' FROM kcc20_owner_portfolio_assets p ORDER BY owner_identifier,canonical_token_id").fetchall(),
+                                 bank.execute('SELECT name,last_dirty_id FROM kcc20_projection_state ORDER BY name').fetchall())
+                        if cycle == 3:
+                            projected=derived
+                        if cycle == 4:
+                            self.assertEqual(derived,projected,'retained projection differs from full rebuild')
         finally:
             for key,value in old.items():
                 if value is None: os.environ.pop(key,None)
