@@ -117,3 +117,15 @@ async fn archive_file_bound_and_missing_file_are_enforced() {
     assert!(ParentArchive::load(&path, "testnet-10").await.is_ok());
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn parent_count_is_bounded_before_deserializing_an_extra_transaction() {
+    let mut value = manifest(parent());
+    let mut parents = vec![parent(); MAX_PARENTS];
+    // This is not a transaction. The count guard must reject it before trying
+    // to deserialize a 33rd RestTransaction or allocating its nested fields.
+    parents.push(json!("extra item"));
+    value["transactions"] = json!(parents);
+    let error = parse(value).err().unwrap();
+    assert!(format!("{error:#}").contains("archive transaction count limit"));
+}
