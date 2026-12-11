@@ -2,7 +2,8 @@
 
 DEV observation on December 11 found 61 HTTP 503 responses in 90 half-second
 freshness probes: 37 reported `serving_generation_not_ready`, and 24 reported
-`serving_snapshot_stale`. Canonical checkpoint age stayed below 2.5 seconds.
+`serving_snapshot_stale`. The 87 available canonical checkpoint ages stayed below 2.5 seconds;
+three samples had no checkpoint block.
 Completed unavailable intervals lasted about 1–6 seconds during publication.
 The selector currently rejects those reads immediately.
 
