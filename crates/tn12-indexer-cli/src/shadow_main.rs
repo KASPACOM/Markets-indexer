@@ -24,6 +24,9 @@ struct Cli {
     instance_id: String,
     #[arg(long, default_value = "testnet-10")]
     network: String,
+    /// Optional bounded immutable plain-funding parent archive for direct sync.
+    #[arg(long, global = true, env = "SHADOW_DIRECT_PARENT_ARCHIVE")]
+    direct_parent_archive: Option<std::path::PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -225,7 +228,7 @@ async fn main() -> Result<()> {
         }
         Command::RunSplit { sync_rest_url, wrpc_url, confirmations, batch_blocks, once } => {
             ensure!((1..=16).contains(&batch_blocks), "batch-blocks must be 1..16");
-            split_runtime::run(&cli.database_url,&pool,&cli.network,&wrpc_url,confirmations,batch_blocks,once,sync_rest_url).await?;
+            split_runtime::run(&cli.database_url,&pool,&cli.network,&wrpc_url,confirmations,batch_blocks,once,sync_rest_url,cli.direct_parent_archive.clone()).await?;
         }
         Command::Status => {
             let value:Value=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('pending_steps',COALESCE(p.step_count-p.cursor,0),'plan_status',p.status) FROM shadow_v2.control c LEFT JOIN shadow_v2.plans p ON p.id=c.active_plan")
@@ -363,7 +366,7 @@ async fn main() -> Result<()> {
                 let installed:bool=sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL").fetch_one(&pool).await?;
                 ensure!(installed,"run migrate-direct-sync before enabling SHADOW_SYNC_REST_URL");
             }
-            let mut direct_preparer=sync_rest.map(|rest|direct_sync::PreparedDirect::spawn(pool.clone(),rest,cli.network.clone(),wrpc_url.clone(),confirmations));
+            let mut direct_preparer=sync_rest.map(|rest|direct_sync::PreparedDirect::spawn(pool.clone(),rest,cli.network.clone(),wrpc_url.clone(),confirmations,cli.direct_parent_archive.clone()));
             let mut direct_turn=true;
             let mut sync_listener = sqlx::postgres::PgListener::connect(&cli.database_url).await?;
             sync_listener.listen("shadow_v2_tx_sync").await?;

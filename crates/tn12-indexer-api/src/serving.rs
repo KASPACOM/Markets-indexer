@@ -37,6 +37,30 @@ impl Serving {
     }
 }
 
+// Only immutable transaction evidence may use a historical bank. The fresh
+// node check covers the current canonical prefix; exact acceptance, completion,
+// removal and epoch checks bind this transaction to that prefix and bank.
+const COMPLETED_ACCEPTANCE: &str = r#"
+SELECT s.bank,s.generation,s.reorg_epoch,e.block_hash
+FROM shadow_v2.acceptance_events e
+JOIN shadow_v2.completions k ON k.plan_id=e.plan_id
+JOIN blocks b ON b.hash=e.block_hash
+CROSS JOIN shadow_v2.control c CROSS JOIN shadow_v2.serving s
+WHERE e.txid=$1 AND e.kind='accepted' AND b.is_chain_block
+  AND b.blue_score<=c.checkpoint_score AND k.sequence<=s.sequence
+  AND s.ready AND NOT s.invalidation_pending AND c.direct_sync_verified
+  AND c.direct_verified_epoch=s.reorg_epoch
+  AND extract(epoch FROM clock_timestamp()-c.direct_verified_at) BETWEEN 0 AND 60
+  AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events r
+                 WHERE r.kind='removed' AND r.block_hash=e.block_hash
+                 AND (r.plan_id,r.cursor)>(e.plan_id,e.cursor))
+  AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events n
+                 WHERE n.txid=e.txid AND n.kind='accepted' AND n.block_hash<>e.block_hash
+                 AND (n.plan_id,n.cursor)>(e.plan_id,e.cursor))
+  AND NOT EXISTS(SELECT 1 FROM indexer_deferred_decodes d WHERE d.txid=e.txid AND d.status='pending')
+ORDER BY e.plan_id DESC,e.cursor DESC LIMIT 1
+"#;
+
 #[derive(Clone)]
 pub struct SplitSync {
     canonical: PgPool,
@@ -48,7 +72,7 @@ impl SplitSync {
     /// on canonical; receipts use one pinned, verified bank without waiting on
     /// publication while holding a read lock. Pending callers poll normally.
     pub async fn receipt(&self, txid: &str, force: bool) -> Response {
-        let id = match super::shadow::admit_sync(&self.canonical, txid, force).await {
+        let id = match super::shadow::validate_sync(&self.canonical, txid, force).await {
             Ok(id) => id,
             Err(response) => return response,
         };
@@ -62,6 +86,11 @@ impl SplitSync {
             || json!({"indexed":false,"ingested":false,"actions":[],"actionCount":0}),
         );
         let decoded = body["indexed"] == true;
+        if !decoded {
+            if let Err(response) = super::shadow::admit_sync(&self.canonical, txid, force).await {
+                return response;
+            }
+        }
         if decoded {
             // Best-effort acknowledgement; an expired hint never certifies data.
             let _ = tokio::time::timeout(
@@ -157,8 +186,94 @@ impl SplitSync {
         Ok(valid.then(||json!({"txidHex":txid,"indexed":true,"ingested":true,"actions":actions,"actionCount":actions.as_array().map_or(0,Vec::len),"generation":sequence,"canonicalCompletion":sequence,"verificationScope":"accepted-transaction","historicalCheckpointFresh":false,"currentStateVerified":false})))
     }
 
+    /// An already-replayed transaction need not be re-ingested ahead of the
+    /// checkpoint. Read its immutable actions from a verified bank, but require
+    /// exact completed acceptance on canonical and a fresh node proof of that
+    /// prefix. This never certifies current UTXOs, balances or claim history.
+    async fn observe_completed(
+        &self,
+        txid: &str,
+        id: &[u8],
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let installed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='shadow_v2' AND table_name='control' AND column_name='direct_verified_at')")
+            .fetch_one(&self.canonical).await?;
+        if !installed {
+            return Ok(None);
+        }
+        let mut tx = self.canonical.begin().await?;
+        let pinned: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared(73421001)")
+            .fetch_one(&mut *tx)
+            .await?;
+        if !pinned {
+            return Ok(None);
+        }
+        let proof: Option<(String, i64, i64, Vec<u8>)> = sqlx::query_as(COMPLETED_ACCEPTANCE)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some((bank, generation, epoch, block)) = proof else {
+            return Ok(None);
+        };
+        let index = match bank.as_str() {
+            "a" => 0,
+            "b" => 1,
+            _ => anyhow::bail!("invalid serving bank"),
+        };
+        let pinned: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
+            .bind(73421003_i64 + index as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !pinned {
+            return Ok(None);
+        }
+        // Selector publication may race the bank pin, so recheck before reads.
+        let same: bool =
+            sqlx::query_scalar("SELECT ready AND bank=$1 AND generation=$2 FROM shadow_v2.serving")
+                .bind(&bank)
+                .bind(generation)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !same {
+            return Ok(None);
+        }
+        let pool = &self.banks[index];
+        let decoded: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e JOIN blocks b ON b.hash=e.block_hash WHERE e.txid=$1 AND e.block_hash=$2 AND e.kind='accepted' AND b.is_chain_block AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events r WHERE r.block_hash=e.block_hash AND r.kind='removed' AND (r.plan_id,r.cursor)>(e.plan_id,e.cursor))) AND NOT EXISTS(SELECT 1 FROM indexer_deferred_decodes WHERE txid=$1 AND status='pending') AND (SELECT count(*) BETWEEN 1 AND 512 AND coalesce(sum(pg_column_size(a)),0)<=262144 AND bool_and(a.block_hash=$2) FROM covenant_actions a WHERE a.txid=$1)"
+        ).bind(id).bind(&block).fetch_one(pool).await?;
+        if !decoded {
+            return Ok(None);
+        }
+        let actions = tn12_indexer_db::repo::actions_by_txid(pool, txid).await?;
+        if actions.iter().any(|a| {
+            a.block_hash_hex != hex::encode(&block) || !a.txid_hex.eq_ignore_ascii_case(txid)
+        }) {
+            return Ok(None);
+        }
+        let actions = serde_json::to_value(actions)?;
+        if serde_json::to_vec(&actions)?.len() > 262144 {
+            return Ok(None);
+        }
+        // Node proof can expire while a slow read runs. Re-evaluate acceptance
+        // as well, under the same reorg lock, before returning any receipt.
+        let after: Option<(String, i64, i64, Vec<u8>)> = sqlx::query_as(COMPLETED_ACCEPTANCE)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if after.as_ref().map(|(_, _, e, b)| (*e, b)) != Some((epoch, &block)) {
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(Some(json!({"txidHex":txid,"indexed":true,"ingested":true,
+            "actionCount":actions.as_array().map_or(0,Vec::len),"actions":actions,
+            "generation":generation,"verificationScope":"accepted-transaction",
+            "historicalCheckpointFresh":false,"currentStateVerified":false})))
+    }
+
     async fn observe(&self, txid: &str, id: &[u8]) -> anyhow::Result<Option<serde_json::Value>> {
         if let Some(proof) = self.observe_direct(txid, id).await? {
+            return Ok(Some(proof));
+        }
+        if let Some(proof) = self.observe_completed(txid, id).await? {
             return Ok(Some(proof));
         }
         let mut tx = self.canonical.begin().await?;
@@ -238,7 +353,15 @@ pub async fn dispatch(State(state): State<Serving>, request: Request) -> Respons
     }
 }
 
-async fn pinned(state: Serving, mut request: Request) -> anyhow::Result<Response> {
+async fn pinned(state: Serving, request: Request) -> anyhow::Result<Response> {
+    pinned_with_selection_budget(state, request, Duration::from_secs(8)).await
+}
+
+async fn pinned_with_selection_budget(
+    state: Serving,
+    mut request: Request,
+    selection_budget: Duration,
+) -> anyhow::Result<Response> {
     let parts: Vec<_> = request.uri().path().trim_matches('/').split('/').collect();
     if request.method() == axum::http::Method::POST && matches!(parts.as_slice(), ["tx", _, "sync"])
     {
@@ -268,54 +391,84 @@ async fn pinned(state: Serving, mut request: Request) -> anyhow::Result<Response
     }
     // READ COMMITTED deliberately rechecks the selector after acquiring a bank
     // lock. A stale snapshot must never pin a bank that has since been reused.
-    let (mut tx, row, bank, index, generation, sequence) = loop {
-        let mut tx = state.canonical.begin().await?;
-        sqlx::query("SET LOCAL lock_timeout='2s'")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(73421001)")
-            .execute(&mut *tx)
-            .await?;
-        let row = sqlx::query("SELECT bank,generation,sequence,reorg_epoch,ready,checkpoint_ms FROM shadow_v2.serving")
+    let wait_for_publication = matches!(
+        request.method(),
+        &axum::http::Method::GET | &axum::http::Method::HEAD
+    );
+    // One deadline includes pool acquisition, lock acquisition, queries and waits.
+    let selection_deadline = tokio::time::Instant::now() + selection_budget;
+    let selection = async {
+        loop {
+            let mut tx = state.canonical.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout='2s'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(73421001)")
+                .execute(&mut *tx)
+                .await?;
+            let row = sqlx::query("SELECT bank,generation,sequence,reorg_epoch,ready,checkpoint_ms FROM shadow_v2.serving")
             .fetch_one(&mut *tx).await?;
-        if !row.get::<bool, _>("ready") {
-            return Ok(unavailable("serving_generation_not_ready"));
-        }
-        let bank = row
-            .get::<Option<String>, _>("bank")
-            .ok_or_else(|| anyhow::anyhow!("no active bank"))?;
-        let index = match bank.as_str() {
-            "a" => 0,
-            "b" => 1,
-            _ => anyhow::bail!("invalid bank"),
-        };
-        let generation: i64 = row.get("generation");
-        let sequence: i64 = row.get("sequence");
-        // Never wait on a builder while holding the reorg read pin: a queued
-        // exclusive reorg lock would otherwise form a three-party deadlock.
-        let pinned: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
-            .bind(73421003_i64 + index as i64)
+            if !row.get::<bool, _>("ready") {
+                tx.rollback().await?;
+                if wait_for_publication {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                return Ok::<_, anyhow::Error>(Err("serving_generation_not_ready"));
+            }
+            let bank = row
+                .get::<Option<String>, _>("bank")
+                .ok_or_else(|| anyhow::anyhow!("no active bank"))?;
+            let index = match bank.as_str() {
+                "a" => 0,
+                "b" => 1,
+                _ => anyhow::bail!("invalid bank"),
+            };
+            let generation: i64 = row.get("generation");
+            let sequence: i64 = row.get("sequence");
+            // Never wait on a builder while holding the reorg read pin: a queued
+            // exclusive reorg lock would otherwise form a three-party deadlock.
+            let pinned: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
+                .bind(73421003_i64 + index as i64)
+                .fetch_one(&mut *tx)
+                .await?;
+            let unchanged: bool = sqlx::query_scalar(
+                "SELECT ready AND bank=$1 AND generation=$2 AND sequence=$3 FROM shadow_v2.serving",
+            )
+            .bind(&bank)
+            .bind(generation)
+            .bind(sequence)
             .fetch_one(&mut *tx)
             .await?;
-        let unchanged: bool = sqlx::query_scalar(
-            "SELECT ready AND bank=$1 AND generation=$2 AND sequence=$3 FROM shadow_v2.serving",
-        )
-        .bind(&bank)
-        .bind(generation)
-        .bind(sequence)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !pinned || !unchanged {
-            tx.rollback().await?;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            continue;
-        }
-        let fresh: bool = sqlx::query_scalar("SELECT $1::bigint BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
+            if !pinned || !unchanged {
+                tx.rollback().await?;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            let fresh: bool = sqlx::query_scalar("SELECT $1::bigint BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
             .bind(row.get::<Option<i64>,_>("checkpoint_ms")).fetch_one(&mut *tx).await?;
-        if !fresh {
-            return Ok(unavailable("serving_snapshot_stale"));
+            if !fresh {
+                tx.rollback().await?;
+                if wait_for_publication {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                return Ok(Err("serving_snapshot_stale"));
+            }
+            return Ok(Ok((tx, row, bank, index, generation, sequence)));
         }
-        break (tx, row, bank, index, generation, sequence);
+    };
+    let selected = if wait_for_publication {
+        match tokio::time::timeout_at(selection_deadline, selection).await {
+            Ok(result) => result?,
+            Err(_) => return Ok(unavailable("serving_publication_timeout")),
+        }
+    } else {
+        selection.await?
+    };
+    let (mut tx, row, bank, index, generation, sequence) = match selected {
+        Ok(selected) => selected,
+        Err(reason) => return Ok(unavailable(reason)),
     };
     let mut response = state.banks[index].clone().oneshot(request).await?;
     let fresh: bool = sqlx::query_scalar(
@@ -455,4 +608,166 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
+
+    #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+    async fn completed_transaction_receipt_survives_stale_bank_without_reingestion(pool: PgPool) {
+        let id = vec![0xabu8; 32];
+        let block = vec![0x71u8; 32];
+        let covenant = vec![0x72u8; 32];
+        let txid = hex::encode(&id);
+        let score = 10i64;
+        sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,10,10,'{}',1000,true,1000)")
+            .bind(&block).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO covenants(covenant_id,address,script_version,script_hash,template_name,genesis_txid,genesis_vout,genesis_block,created_at_ms,classification_kind,classification_status) VALUES($1,'kaspatest:fixture',0,$1,'fixture',$2,0,$3,1000,'covenant','matched')")
+            .bind(&covenant).bind(&id).bind(&block).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO covenant_actions(covenant_id,txid,block_hash,block_time_ms,action,outputs) VALUES($1,$2,$3,1000,'deploy','{}')")
+            .bind(&covenant).bind(&id).bind(&block).execute(&pool).await.unwrap();
+        let expected = tn12_indexer_db::repo::actions_by_txid(&pool, &txid)
+            .await
+            .unwrap();
+        assert_eq!(expected.len(), 1);
+        sqlx::raw_sql(r#"
+            CREATE SCHEMA shadow_v2;
+            CREATE TABLE shadow_v2.control(checkpoint_score bigint,seed_manifest jsonb,direct_sync_enabled boolean,direct_sync_verified boolean,direct_verified_at timestamptz,direct_verified_epoch bigint);
+            INSERT INTO shadow_v2.control VALUES(0,'{}',true,true,clock_timestamp(),0);
+            CREATE TABLE shadow_v2.serving(bank text,generation bigint,sequence bigint,reorg_epoch bigint,ready boolean,invalidation_pending boolean,checkpoint_ms bigint);
+            INSERT INTO shadow_v2.serving VALUES('a',7,7,0,true,false,0);
+            CREATE TABLE shadow_v2.completions(plan_id bigint,sequence bigint,reorg_epoch bigint);
+            INSERT INTO shadow_v2.completions VALUES(1,1,0);
+            CREATE TABLE shadow_v2.acceptance_events(plan_id bigint,cursor bigint,kind text,txid bytea,block_hash bytea);
+            CREATE TABLE shadow_v2.tx_sync_requests(txid bytea);
+        "#).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=$1")
+            .bind(score + 1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO shadow_v2.acceptance_events VALUES(1,0,'accepted',$1,$2)")
+            .bind(&id)
+            .bind(&block)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // No direct publication and no queue-admission function: success must
+        // use the completed historical proof, never re-run ahead persistence.
+        let sync = SplitSync {
+            canonical: pool.clone(),
+            banks: [pool.clone(), pool.clone()],
+        };
+        let response = sync.receipt(&txid, false).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(receipt["actions"], serde_json::to_value(expected).unwrap());
+        assert_eq!(receipt["verificationScope"], "accepted-transaction");
+        assert_eq!(receipt["currentStateVerified"], false);
+        assert_eq!(receipt["historicalCheckpointFresh"], false);
+        assert_eq!(receipt["queued"], false);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shadow_v2.tx_sync_requests")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(sync.transaction(&txid).await.status(), StatusCode::OK);
+        assert_eq!(
+            sync.transaction(&txid.to_ascii_uppercase()).await.status(),
+            StatusCode::OK
+        );
+        // Existing scope checks apply even when a decoded receipt is available.
+        assert_eq!(
+            sync.receipt(&txid, true).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        sqlx::query("UPDATE shadow_v2.control SET direct_sync_enabled=false")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            sync.receipt(&txid, false).await.status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        sqlx::query("UPDATE shadow_v2.control SET direct_sync_enabled=true")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let state = Serving::new(pool.clone(), [Router::new(), Router::new()]);
+        assert_eq!(
+            pinned(state, request()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // Completed actions cannot escape any evidence or reorg boundary.
+        for (invalid,restore) in [
+            ("UPDATE shadow_v2.control SET direct_verified_at=clock_timestamp()-interval '61 seconds'", "UPDATE shadow_v2.control SET direct_verified_at=clock_timestamp()"),
+            ("UPDATE shadow_v2.control SET direct_sync_verified=false", "UPDATE shadow_v2.control SET direct_sync_verified=true"),
+            ("UPDATE shadow_v2.serving SET reorg_epoch=1", "UPDATE shadow_v2.serving SET reorg_epoch=0"),
+            ("UPDATE shadow_v2.serving SET invalidation_pending=true", "UPDATE shadow_v2.serving SET invalidation_pending=false"),
+            ("UPDATE shadow_v2.serving SET sequence=0", "UPDATE shadow_v2.serving SET sequence=7"),
+            ("UPDATE shadow_v2.control SET checkpoint_score=0", "UPDATE shadow_v2.control SET checkpoint_score=9223372036854775807"),
+            ("UPDATE shadow_v2.acceptance_events SET kind='removed'", "UPDATE shadow_v2.acceptance_events SET kind='accepted'"),
+            ("UPDATE blocks SET is_chain_block=false", "UPDATE blocks SET is_chain_block=true"),
+        ] {
+            sqlx::raw_sql(invalid).execute(&pool).await.unwrap();
+            assert!(sync.observe_completed(&txid,&id).await.unwrap().is_none(),"{invalid}");
+            sqlx::raw_sql(restore).execute(&pool).await.unwrap();
+            assert!(sync.observe_completed(&txid,&id).await.unwrap().is_some(),"{restore}");
+        }
+        sqlx::query("INSERT INTO shadow_v2.acceptance_events VALUES(2,0,'removed',NULL,$1)")
+            .bind(&block)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(sync.observe_completed(&txid, &id).await.unwrap().is_none());
+        sqlx::query("DELETE FROM shadow_v2.acceptance_events WHERE plan_id=2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO shadow_v2.acceptance_events VALUES(2,0,'accepted',$1,$2)")
+            .bind(&id)
+            .bind(vec![3u8; 32])
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(sync.observe_completed(&txid, &id).await.unwrap().is_none());
+        sqlx::query("DELETE FROM shadow_v2.acceptance_events WHERE plan_id=2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO indexer_deferred_decodes(txid,block_hash,blue_score,covenant_ids,raw_transaction,reason,status) VALUES($1,$2,10,'{}','{}','fixture','pending')")
+            .bind(&id).bind(&block).execute(&pool).await.unwrap();
+        assert!(sync.observe_completed(&txid, &id).await.unwrap().is_none());
+        sqlx::query("DELETE FROM indexer_deferred_decodes WHERE txid=$1")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE covenant_actions SET decoded_args=jsonb_build_object('oversize',repeat('x',262145)) WHERE txid=$1")
+            .bind(&id).execute(&pool).await.unwrap();
+        assert!(sync.observe_completed(&txid, &id).await.unwrap().is_none());
+        sqlx::query("UPDATE covenant_actions SET decoded_args=NULL WHERE txid=$1")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut bank_lock = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(73421003)")
+            .execute(&mut *bank_lock)
+            .await
+            .unwrap();
+        assert!(sync.observe_completed(&txid, &id).await.unwrap().is_none());
+        bank_lock.rollback().await.unwrap();
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(73421001)")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        assert!(sync.observe_completed(&txid, &id).await.unwrap().is_none());
+        lock.rollback().await.unwrap();
+    }
 }
+
+#[cfg(test)]
+#[path = "serving_publication_tests.rs"]
+mod publication_tests;
