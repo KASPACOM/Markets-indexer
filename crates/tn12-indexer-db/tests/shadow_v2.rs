@@ -1054,3 +1054,42 @@ async fn independent_history_restricted_worker_passes_real_startup_and_preparati
     assert!(sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=9999").execute(&restricted).await.is_err());
     restricted.close().await;
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn independent_history_preparation_waits_for_exact_maturity_boundary(pool: PgPool) {
+    let (writer,job)=independent_history_fixture(&pool).await;
+    let sequence:i64=sqlx::query_scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE id=$1")
+        .bind(job).fetch_one(&pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=1001").execute(&pool).await.unwrap();
+    for _ in 0..3 {
+        assert!(writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().is_none());
+    }
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM indexer_deferred_decodes WHERE sequence=$1")
+        .bind(sequence).fetch_one(&pool).await.unwrap(),"pending");
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=1002").execute(&pool).await.unwrap();
+    assert!(writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().is_some());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn independent_history_defers_for_direct_request_arriving_after_preparation(pool: PgPool) {
+    let (writer,job)=independent_history_fixture(&pool).await;
+    // The hint was absent during preparation and arrives before final admission.
+    sqlx::query("INSERT INTO shadow_v2.tx_sync_requests(txid) VALUES($1)")
+        .bind(vec![9u8;32]).execute(&pool).await.unwrap();
+    let before:Value=sqlx::query_scalar("SELECT to_jsonb(c) FROM shadow_v2.control c").fetch_one(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    assert!(writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().is_none());
+    // Commit the deferral so a leaked acquisition cannot hide behind rollback.
+    tx.commit().await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,Value>("SELECT to_jsonb(c) FROM shadow_v2.control c").fetch_one(&pool).await.unwrap(),before);
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT state FROM shadow_v2.history_jobs WHERE id=$1")
+        .bind(job).fetch_one(&pool).await.unwrap(),"prepared");
+    assert!(!writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts").fetch_one(&pool).await.unwrap(),0);
+    sqlx::query("UPDATE shadow_v2.tx_sync_requests SET expires_at=clock_timestamp()-interval '1 second'").execute(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let (epoch,plan)=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().unwrap();
+    writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+}
