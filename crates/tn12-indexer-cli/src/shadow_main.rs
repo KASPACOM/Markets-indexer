@@ -2,6 +2,7 @@
 mod split_runtime;
 mod direct_sync;
 mod split_repair;
+mod independent_history;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -32,6 +33,12 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Add independent history coordination. Leaves admission disabled.
+    MigrateHistory,
+    /// Inspect historical jobs without changing coverage or canonical state.
+    HistoryStatus,
+    /// Retry a reviewed historical job through normal evidence validation.
+    HistoryRetry { #[arg(long)] job: i64 },
     /// Prepare retained-evidence repairs independently of canonical ingestion.
     PrepareRepairs {
         #[arg(long)]
@@ -158,7 +165,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let pool = PgPoolOptions::new()
-        .max_connections(4)
+        .max_connections(if matches!(cli.command, Command::PrepareRepairs { .. }) { 2 } else { 4 })
         .acquire_timeout(Duration::from_secs(5))
         .connect(&cli.database_url)
         .await?;
@@ -178,21 +185,36 @@ async fn main() -> Result<()> {
         projector.close().await;
         return Ok(());
     }
-    if matches!(cli.command, Command::Status) {
+    if matches!(cli.command, Command::Status | Command::HistoryStatus) {
         let format: i32 = sqlx::query_scalar("SELECT format_version FROM shadow_v2.identity").fetch_one(&pool).await?;
         ensure!(matches!(format,1|2), "status requires canonical format 1 or 2");
         shadow::verify_format(&pool,&cli.network,&cli.instance_id,format).await?;
-    } else if matches!(cli.command, Command::RunSplit { .. } | Command::PrepareRepairs { .. } | Command::MigrateSplitDirectSync) {
+    } else if matches!(cli.command, Command::RunSplit { .. } | Command::PrepareRepairs { .. } | Command::MigrateSplitDirectSync | Command::MigrateHistory | Command::HistoryRetry { .. }) {
         shadow::verify_format(&pool, &cli.network, &cli.instance_id, 2).await?;
     } else {
         shadow::verify(&pool, &cli.network, &cli.instance_id).await?;
     }
-    if !matches!(cli.command, Command::Status) {
+    if !matches!(cli.command, Command::Status | Command::HistoryStatus) {
         let revision = option_env!("SHADOW_DECODER_REVISION")
             .context("live/replay requires a binary built with SHADOW_DECODER_REVISION")?;
         shadow::verify_decoder(&pool, revision).await?;
     }
     match cli.command {
+        Command::MigrateHistory => {
+            let mut tx=pool.begin().await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/012_independent_history.sql")).execute(&mut *tx).await?;
+            sqlx::query("UPDATE shadow_v2.history_control SET decoder_revision=$1,scan_cursor=0,mode='disabled' WHERE decoder_revision<>$1")
+                .bind(shadow::repair_decoder_revision()).execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
+        Command::HistoryStatus => {
+            let value: Value=sqlx::query_scalar("SELECT shadow_v2.history_status()").fetch_one(&pool).await?;
+            println!("{}",serde_json::to_string_pretty(&value)?);
+        }
+        Command::HistoryRetry { job } => {
+            let changed: bool=sqlx::query_scalar("SELECT shadow_v2.history_retry($1)").bind(job).fetch_one(&pool).await?;
+            ensure!(changed,"job is not reviewable/retryable or already has a commit receipt");
+        }
         Command::MigrateDirectSync => {
             shadow::verify(&pool,&cli.network,&cli.instance_id).await?;
             let mut tx=pool.begin().await?;
@@ -211,7 +233,11 @@ async fn main() -> Result<()> {
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/008_split_direct.sql")).execute(&mut *tx).await?;
             tx.commit().await?;
         }
-        Command::PrepareRepairs { once } => split_repair::prepare(&pool,&cli.network,once).await?,
+        Command::PrepareRepairs { once } => {
+            if independent_history::installed(&pool).await? {
+                independent_history::prepare(&pool,&cli.network,once).await?;
+            } else { split_repair::prepare(&pool,&cli.network,once).await?; }
+        },
         Command::MigrateSplit => {
             let mut tx = pool.begin().await?;
             sqlx::query("SELECT 1 FROM shadow_v2.control FOR UPDATE").execute(&mut *tx).await?;

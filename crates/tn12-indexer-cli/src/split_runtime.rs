@@ -41,6 +41,9 @@ pub async fn run(
             direct_parent_archive,
         )
     });
+    let independent_history = super::independent_history::installed(pool).await?;
+    let mut history_windows = 0usize;
+    let mut history_admission = super::independent_history::Admission::default();
     let mut direct_turn = true;
     let mut source: Option<PreparedWindows> = None;
     let mut backoff = 100;
@@ -57,11 +60,25 @@ pub async fn run(
                     direct_turn = false;
                     return Ok(true);
                 }
-                let result = cycle(pool, &writer, &owner, network, endpoint, confirmations, ceiling, &mut source, direct_enabled).await;
+                if independent_history {
+                    if let Err(error) = super::independent_history::pressure(pool).await {
+                        tracing::warn!(error=%error,"history pressure observation failed; admission remains fail-closed");
+                    }
+                }
+                let result = cycle(pool, &writer, &owner, network, endpoint, confirmations, ceiling, &mut source, direct_enabled, independent_history).await;
                 // A 100ms preparation timeout is not a historical turn. Preserve
                 // both its reserved window and its turn until completion/idle.
                 if matches!(result, Ok(true)) {
                     direct_turn = true;
+                    history_windows = history_windows.saturating_add(1);
+                    let idle = source.as_ref().is_some_and(|s|s.is_idle());
+                    if independent_history && (history_windows>=10 || idle) {
+                        match super::independent_history::apply_one(pool,&writer,&owner,network,endpoint,&mut history_admission).await {
+                            Ok(true) => { source=None; history_windows=0; },
+                            Ok(false) => {},
+                            Err(error) => tracing::warn!(error=%error,"history job failed; live source preparation retained"),
+                        }
+                    }
                 }
                 result
             } => result,
@@ -108,6 +125,7 @@ async fn cycle(
     ceiling: usize,
     source: &mut Option<PreparedWindows>,
     direct_enabled: bool,
+    independent_history: bool,
 ) -> Result<bool> {
     let (active, hash, score, revision): (Option<i64>, Vec<u8>, i64, i64) = sqlx::query_as(
         "SELECT active_plan,checkpoint_hash,checkpoint_score,revision FROM shadow_v2.control",
@@ -134,7 +152,7 @@ async fn cycle(
                 let caught_up: bool = sqlx::query_scalar("SELECT b.timestamp_ms >= (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 FROM shadow_v2.control c JOIN blocks b ON b.hash=c.checkpoint_hash")
                     .fetch_one(pool).await?;
                 let idle = worker.is_idle();
-                if caught_up && idle {
+                if caught_up && idle && !independent_history {
                     if let Some((epoch, plan)) =
                         super::split_repair::admit(pool, writer, owner).await?
                     {

@@ -292,6 +292,8 @@ jobs:
     branches:
     - develop
     - main
+    - docs/independent-history
+    - feat/independent-history
     - docs/worker-split
     - feat/worker-split
     - docs/source-serving-catchup

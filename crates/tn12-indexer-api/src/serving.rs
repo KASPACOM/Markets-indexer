@@ -380,14 +380,31 @@ async fn pinned_with_selection_budget(
     if request.uri().path() == "/livez" {
         return Ok(Json(json!({"live":true})).into_response());
     }
+    if request.uri().path() == "/health/history" {
+        let installed: bool = sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL").fetch_one(&state.canonical).await?;
+        let value: Value = if installed {
+            sqlx::query_scalar("SELECT shadow_v2.history_status()").fetch_one(&state.canonical).await?
+        } else { json!({"mode":"not_installed","coverageStatus":"incomplete"}) };
+        return Ok(Json(value).into_response());
+    }
     if request.uri().path() == "/metrics" {
         let row = sqlx::query("SELECT c.checkpoint_score,c.revision,c.epoch,extract(epoch FROM clock_timestamp()-c.source_checked_at)::float8 AS source_age,s.sequence,s.checkpoint_score AS serving_score,(s.ready AND s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) AS ready,s.generation FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s")
             .fetch_one(&state.canonical).await?;
+        let installed: bool = sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL").fetch_one(&state.canonical).await?;
+        let history: String = if installed {
+            let status: Value = sqlx::query_scalar("SELECT shadow_v2.history_status()").fetch_one(&state.canonical).await?;
+            let mut metrics = format!("shadow_history_retained_bytes {}\nshadow_history_committed_total {}\nshadow_history_oldest_eligible_seconds {}\n",
+                status["retainedBytes"].as_i64().unwrap_or(0),status["committed"].as_i64().unwrap_or(0),status["oldestEligibleAgeSeconds"].as_f64().unwrap_or(0.0));
+            for name in ["pending","preparing","prepared","retry","needs_review","complete","superseded"] {
+                metrics.push_str(&format!("shadow_history_jobs{{state=\"{}\"}} {}\n",name,status["states"][name].as_i64().unwrap_or(0)));
+            }
+            metrics
+        } else { "shadow_history_installed 0\n".into() };
         return Ok(([("content-type","text/plain; version=0.0.4")],format!(
             "shadow_ready {}\nshadow_checkpoint_blue_score {}\nshadow_source_age_seconds {}\nshadow_generation {}\nshadow_epoch {}\nshadow_revision {}\nshadow_serving_checkpoint_blue_score {}\nshadow_projection_sequence {}\n",
             u8::from(row.get::<bool,_>("ready")),row.get::<Option<i64>,_>("checkpoint_score").unwrap_or(0),
             row.get::<Option<f64>,_>("source_age").unwrap_or(-1.0),row.get::<i64,_>("generation"),row.get::<i64,_>("epoch"),
-            row.get::<i64,_>("revision"),row.get::<Option<i64>,_>("serving_score").unwrap_or(0),row.get::<i64,_>("sequence"))).into_response());
+            row.get::<i64,_>("revision"),row.get::<Option<i64>,_>("serving_score").unwrap_or(0),row.get::<i64,_>("sequence"))+&history).into_response());
     }
     // READ COMMITTED deliberately rechecks the selector after acquiring a bank
     // lock. A stale snapshot must never pin a bank that has since been reused.

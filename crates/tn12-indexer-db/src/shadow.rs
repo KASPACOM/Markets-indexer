@@ -238,3 +238,6 @@ pub async fn retire_direct_sync(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>, pl
     }
     Ok(())
 }
+
+/// Semantic decoder identity for independent historical job deduplication.
+pub fn repair_decoder_revision() -> &'static str { tn12_indexer_decoder::revision() }
