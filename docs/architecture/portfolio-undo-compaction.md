@@ -1,0 +1,13 @@
+# Bound repeated portfolio projection undo
+
+The serving projector refreshes all owner portfolio rows on each pass. Every refresh deletes and reinserts those rows, including freshness fields. Retaining verified projection overlays therefore retains hundreds of additional undo records per pass even when balances stay unchanged. A reorg or failed publication reverses the whole retained history before another bank can be published.
+
+A disposable PostgreSQL 16 reproduction with 268 assets and 20 refreshes produced 10,452 undo records (7,786,740 bytes). Reversal took 1.86 seconds. Live projector logs also showed portfolio rewrites between small canonical updates and a 5.38-second full projection reversal. These observations identify avoidable work; they do not prove this is the only cause of unavailable current-state reads.
+
+Compact only `public.kcc20_owner_portfolio_assets` undo when its exact two-column BYTEA primary key is unchanged, and it has no additional unique/exclusion indexes or incoming/outgoing foreign keys. Keep the earliest before-image and latest after-image for each key. Replace an earlier compacted record with a newly numbered record so cursor-based observation sees the net change. Cancel a net-zero record only for this FK-free eligible table. Keep other table history unchanged.
+
+Existing undo records remain untouched and untagged. Key changes create a compaction barrier for both keys. Unsupported schema changes clear existing tags and append ordinary events. A tagged after-image must match the next event's before-image. The bank lock serializes lookup, removal, insertion and byte accounting within the projection transaction. Existing row/page/total-byte limits, build epoch fencing, exact replay preimages and publication checks remain required. If a combined record exceeds the row bound, preserve ordinary history instead.
+
+Migration reapplication clears tags without changing row images, ordering or accounting. This prevents merging across writes made by an older capture function during rollback. The previous replay implementation can consume compacted net records. No canonical database migration, API coverage change, retained-data deletion or relaxation of freshness checks is included.
+
+Validation must cover repeated refreshes, initial and existing rows, disappearing/reappearing assets, key changes, schema barriers, mixed old/new records, cursor visibility, byte bounds, mid-transaction failure and exact reversal. Run full-schema parity with the deployed projector binary, PostgreSQL 15/16 CI and a bounded live before/after query observation. Roll out only to the isolated DEV serving banks after validation; retain the old capture definition for rollback.
