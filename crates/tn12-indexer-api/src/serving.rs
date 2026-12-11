@@ -767,3 +767,7 @@ mod tests {
         lock.rollback().await.unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "serving_publication_tests.rs"]
+mod publication_tests;
