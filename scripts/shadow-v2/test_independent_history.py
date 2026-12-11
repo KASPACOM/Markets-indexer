@@ -19,8 +19,8 @@ class History(WorkerSplit):
         self.c.execute("INSERT INTO indexer_deferred_decodes(sequence,txid,block_hash,blue_score,status,reason,raw_transaction,attempts) VALUES(%s,%s,%s,1,'pending','identity_dependency:parent','{}',2)",(n,n.to_bytes(32,'big'),H0))
         return self.scalar("SELECT shadow_v2.history_discover('fixture',16)")
 
-    def claim(self):
-        return self.c.execute("SELECT id,lease_epoch FROM shadow_v2.history_claim('worker',2)").fetchall()
+    def claim(self,owner='worker'):
+        return self.c.execute("SELECT id,lease_epoch FROM shadow_v2.history_claim(%s,2)",(owner,)).fetchall()
 
     def test_discovery_idempotent_and_keeps_old_attempts(self):
         self.enqueue()
@@ -104,7 +104,8 @@ class History(WorkerSplit):
     def test_global_lease_cap_and_metadata_cap(self):
         for n in range(1,5):self.enqueue(n)
         self.assertEqual(len(self.claim()),2)
-        self.assertEqual(self.claim(),[])
+        self.assertEqual(self.claim('another-worker'),[])
+        self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_jobs WHERE state='preparing'"),2)
         self.c.execute('UPDATE shadow_v2.history_control SET job_limit=4')
         self.enqueue(5)
         self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_jobs'),4)
