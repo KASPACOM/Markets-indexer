@@ -949,6 +949,27 @@ async fn independent_history_fixture(pool: &PgPool) -> (PgPersister,i64) {
     (writer,job)
 }
 
+// Compare complete rows, including existing covenant metadata and coordination
+// records. Sequence values are intentionally excluded: PostgreSQL sequences are
+// not transactional and may advance after a rolled-back attempt.
+async fn independent_history_state(pool: &PgPool) -> Value {
+    let queries: Vec<String> = sqlx::query_scalar(
+        "SELECT format('SELECT %L::text AS name, COALESCE(jsonb_agg(to_jsonb(r) ORDER BY to_jsonb(r)::text), ''[]''::jsonb) AS rows FROM %I.%I r', schemaname||'.'||tablename, schemaname, tablename) FROM pg_tables WHERE schemaname IN ('public','shadow_v2') AND tablename <> '_sqlx_migrations' ORDER BY schemaname,tablename",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    // Every identifier and label is quoted by PostgreSQL format(%I/%L) above;
+    // no application or fixture value is interpolated into this statement.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT jsonb_object_agg(name,rows) FROM ({}) snapshots",
+        queries.join(" UNION ALL ")
+    )))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn independent_history_atomic_commit_and_lost_response_are_idempotent(pool: PgPool) {
     let (writer,job)=independent_history_fixture(&pool).await;
@@ -960,10 +981,27 @@ async fn independent_history_atomic_commit_and_lost_response_are_idempotent(pool
     let (epoch,plan)=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().unwrap();
     writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();
     tx.commit().await.unwrap();
+    let repaired: (i64, Vec<u8>, String) = sqlx::query_as(
+        "SELECT amount_sompi,script_pubkey,status FROM covenant_utxos WHERE txid=$1 AND vout=0",
+    )
+    .bind(vec![2u8;32]).fetch_one(&pool).await.unwrap();
+    assert_eq!(repaired, (1, hex::decode(format!("aa20{}87", "71".repeat(32))).unwrap(), "active".into()));
+    assert!(sqlx::query_scalar::<_,bool>(
+        "SELECT d.status='resolved' AND d.decoded_at_ms IS NOT NULL FROM indexer_deferred_decodes d JOIN shadow_v2.history_jobs j ON j.obligation_sequence=d.sequence WHERE j.id=$1",
+    ).bind(job).fetch_one(&pool).await.unwrap());
+    assert!(sqlx::query_scalar::<_,bool>(
+        "SELECT EXISTS(SELECT 1 FROM shadow_v2.undo undo JOIN covenant_utxos u ON undo.after_row=to_jsonb(u) WHERE undo.plan_id=$1 AND undo.table_name='covenant_utxos' AND undo.operation='INSERT' AND undo.before_row IS NULL AND u.txid=$2 AND u.vout=0)",
+    ).bind(plan).bind(vec![2u8;32]).fetch_one(&pool).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>(
+        "SELECT count(*) FROM shadow_v2.completions completion JOIN shadow_v2.plans p ON p.id=completion.plan_id JOIN shadow_v2.history_receipts receipt ON receipt.plan_id=p.id CROSS JOIN shadow_v2.control c WHERE p.id=$1 AND receipt.job_id=$2 AND p.status='completed' AND p.cursor=p.step_count AND c.completed_plan=p.id AND completion.undo_end=(SELECT max(id) FROM shadow_v2.undo WHERE plan_id=p.id)",
+    ).bind(plan).bind(job).fetch_one(&pool).await.unwrap(),1);
+    let committed = independent_history_state(&pool).await;
     // Simulate losing the response: retry consults receipt and performs no work.
     let mut retry=pool.begin().await.unwrap();
     assert!(writer.apply_history_job_in(&mut retry,job,"writer").await.unwrap().is_none());
-    retry.rollback().await.unwrap();
+    retry.commit().await.unwrap();
+    assert_eq!(independent_history_state(&pool).await, committed,
+        "committing an uncertain-response retry must not change rows, plans, undo or completions");
     let after:(Vec<u8>,i64)=sqlx::query_as("SELECT checkpoint_hash,checkpoint_score FROM shadow_v2.control").fetch_one(&pool).await.unwrap();
     assert_eq!(before,after);
     let proof_after:Value=sqlx::query_scalar("SELECT jsonb_build_array(source_checked_at,direct_verified_at,direct_verified_epoch,direct_sync_verified) FROM shadow_v2.control").fetch_one(&pool).await.unwrap();
@@ -977,12 +1015,17 @@ async fn independent_history_atomic_commit_and_lost_response_are_idempotent(pool
 #[sqlx::test(migrations = "./migrations")]
 async fn independent_history_crash_rolls_back_effects_plan_and_receipt(pool: PgPool) {
     let (writer,job)=independent_history_fixture(&pool).await;
-    let before:i64=sqlx::query_scalar("SELECT count(*) FROM covenant_utxos").fetch_one(&pool).await.unwrap();
+    let before = independent_history_state(&pool).await;
     let mut tx=pool.begin().await.unwrap();
     let (epoch,plan)=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().unwrap();
     writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();
     tx.rollback().await.unwrap();
-    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM covenant_utxos").fetch_one(&pool).await.unwrap(),before);
+    assert_eq!(independent_history_state(&pool).await, before,
+        "rollback must restore canonical rows, obligations and all coordination metadata");
+    let remnants: (i64,i64,i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM shadow_v2.plans WHERE id=$1),(SELECT count(*) FROM shadow_v2.undo WHERE plan_id=$1),(SELECT count(*) FROM shadow_v2.completions WHERE plan_id=$1)",
+    ).bind(plan).fetch_one(&pool).await.unwrap();
+    assert_eq!(remnants,(0,0,0));
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts").fetch_one(&pool).await.unwrap(),0);
     assert!(sqlx::query_scalar::<_,bool>("SELECT owner_id IS NULL AND active_plan IS NULL FROM shadow_v2.control").fetch_one(&pool).await.unwrap());
     assert_eq!(sqlx::query_scalar::<_,String>("SELECT state FROM shadow_v2.history_jobs WHERE id=$1").bind(job).fetch_one(&pool).await.unwrap(),"prepared");
