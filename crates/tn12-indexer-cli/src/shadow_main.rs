@@ -201,6 +201,9 @@ async fn main() -> Result<()> {
     }
     match cli.command {
         Command::MigrateHistory => {
+            sqlx::query("CREATE INDEX CONCURRENTLY IF NOT EXISTS history_pending_inputs ON public.indexer_deferred_decodes USING gin ((lower((raw_transaction->'inputs')::text)::jsonb) jsonb_path_ops) WHERE status='pending'").execute(&pool).await?;
+            let valid: bool=sqlx::query_scalar("SELECT indisvalid FROM pg_index WHERE indexrelid='public.history_pending_inputs'::regclass").fetch_one(&pool).await?;
+            ensure!(valid,"history dependency index is invalid; inspect failed concurrent build before rollout");
             let mut tx=pool.begin().await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/012_independent_history.sql")).execute(&mut *tx).await?;
             sqlx::query("UPDATE shadow_v2.history_control SET decoder_revision=$1,scan_cursor=0,mode='disabled' WHERE decoder_revision<>$1")
