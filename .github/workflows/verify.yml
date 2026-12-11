@@ -48,6 +48,7 @@ jobs:
     - run: python3 -m unittest discover -s scripts/tests -p test_dev_parity.py -v
     - run: python scripts/ci/verify_serving_inventory.py
     - run: python scripts/shadow-v2/test_worker_split.py
+    - run: python scripts/shadow-v2/test_completed_sync.py
     - run: python scripts/shadow-v2/test_coordination.py
     - run: python scripts/shadow-v2/test_database_safety.py
     - run: python scripts/shadow-v2/test_direct_sync.py
