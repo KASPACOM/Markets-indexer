@@ -38,9 +38,22 @@ impl ShadowSource {
         txid: &str,
         confirmations: u64,
     ) -> Result<(RestTransaction, Value)> {
+        self.direct_transaction_with_archive(rest, txid, confirmations, None)
+            .await
+    }
+
+    pub async fn direct_transaction_with_archive(
+        &mut self,
+        rest: &RestClient,
+        txid: &str,
+        confirmations: u64,
+        archive_path: Option<&std::path::Path>,
+    ) -> Result<(RestTransaction, Value)> {
         let (mut body, mut anchor) = self.direct_body(rest, txid, confirmations).await?;
         ensure!(body.inputs.len() <= 32, "direct sync input budget exceeded");
         let mut parents = Vec::new();
+        let mut archive = None;
+        let mut archive_proofs = Vec::new();
         let mut evidence_bytes = serde_json::to_vec(&body)?.len();
         // Hydrate only authentication fields. Never apply historical parent
         // outputs: a parent body is not proof that its siblings remain unspent.
@@ -49,32 +62,66 @@ impl ShadowSource {
             {
                 continue;
             }
-            let (parent, _) = self
-                .direct_body(rest, &input.previous_outpoint_hash, confirmations)
-                .await?;
             let index: u64 = input.previous_outpoint_index.parse()?;
-            let output = parent
-                .outputs
-                .iter()
-                .find(|o| o.index == index)
-                .context("direct sync parent output missing")?;
+            let parent_result = self
+                .direct_body(rest, &input.previous_outpoint_hash, confirmations)
+                .await;
+            let (output, parent) = match parent_result {
+                Ok((parent, _)) => {
+                    let output = parent
+                        .outputs
+                        .iter()
+                        .find(|o| o.index == index)
+                        .context("direct sync parent output missing")?
+                        .clone();
+                    (output, Some(parent))
+                }
+                Err(error) => {
+                    let missing = error
+                        .downcast_ref::<crate::rpc::rest::MissingTransaction>()
+                        .is_some_and(|missing| missing.txid == input.previous_outpoint_hash);
+                    let Some(path) = archive_path.filter(|_| missing) else {
+                        return Err(error);
+                    };
+                    if archive.is_none() {
+                        archive = Some(
+                            crate::prevout_archive::ParentArchive::load(path, &self.network)
+                                .await?,
+                        );
+                    }
+                    let (output, proof) = archive
+                        .as_ref()
+                        .unwrap()
+                        .plain_output(&input.previous_outpoint_hash, index)?;
+                    evidence_bytes = evidence_bytes
+                        .checked_add(serde_json::to_vec(&proof)?.len())
+                        .context("direct archive evidence overflow")?;
+                    archive_proofs.push(proof);
+                    (output, None)
+                }
+            };
             input.previous_outpoint_script = Some(output.script_public_key.clone());
             input.previous_outpoint_amount = Some(output.amount);
             input.previous_outpoint_address = output.script_public_key_address.clone();
-            evidence_bytes = evidence_bytes
-                .checked_add(serde_json::to_vec(&parent)?.len())
-                .context("direct evidence overflow")?;
+            if let Some(parent) = parent {
+                evidence_bytes = evidence_bytes
+                    .checked_add(serde_json::to_vec(&parent)?.len())
+                    .context("direct evidence overflow")?;
+                parents.push(parent);
+            }
             ensure!(
                 evidence_bytes <= 4 * 1024 * 1024,
                 "direct parent evidence byte budget exceeded"
             );
-            parents.push(parent);
         }
         ensure!(
             serde_json::to_vec(&body)?.len() <= 1024 * 1024,
             "direct transaction byte budget exceeded"
         );
         anchor["direct_parent_evidence"] = serde_json::to_value(parents)?;
+        if !archive_proofs.is_empty() {
+            anchor["direct_prevout_archives"] = serde_json::to_value(archive_proofs)?;
+        }
         Ok((body, anchor))
     }
 
