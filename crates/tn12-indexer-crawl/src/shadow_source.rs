@@ -2,6 +2,8 @@
 //! cursor, so disconnects never require buffering an unbounded notification tail.
 #[path = "shadow_direct.rs"]
 mod direct;
+#[path = "shadow_history.rs"]
+mod history;
 use crate::{
     durable_inbox::ChainAnchor,
     durable_join::{DurableJoin, JOIN_CACHE_BYTES},

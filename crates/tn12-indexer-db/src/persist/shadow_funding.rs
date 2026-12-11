@@ -127,24 +127,36 @@ impl PgPersister {
     pub async fn preview_shadow_identity_repair(&self, txid: &str) -> Result<Option<Value>> {
         let mut tx = self.pool.begin().await?;
         Self::set_persist_query_limits(&mut tx).await?;
+        let result = self
+            .preview_shadow_identity_repair_in(&mut tx, txid)
+            .await?;
+        tx.rollback().await?;
+        Ok(result)
+    }
+
+    pub(super) async fn preview_shadow_identity_repair_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        txid: &str,
+    ) -> Result<Option<Value>> {
         let candidate: Option<(Value, i64)> = sqlx::query_as("SELECT d.raw_transaction,d.sequence FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block WHERE d.txid=$1 AND d.status='pending' AND d.reason LIKE 'identity_dependency:%'")
-            .bind(hex::decode(txid)?).fetch_optional(&mut *tx).await?;
+            .bind(hex::decode(txid)?).fetch_optional(&mut **tx).await?;
         let Some((raw, sequence)) = candidate else {
             return Ok(None);
         };
         let mut body: RestTransaction = serde_json::from_value(raw.clone())?;
-        let proofs = hydrate(&mut tx, &mut body, None).await?;
+        let proofs = hydrate(&mut **tx, &mut body, None).await?;
         // A descendant can become replayable after its covenant parent is
         // repaired without needing any additional ordinary funding proof.
-        if shadow_identity::missing_parent(&mut tx, &body)
+        if shadow_identity::missing_parent(&mut **tx, &body)
             .await?
             .is_some()
         {
             return Ok(None);
         }
-        let families = deferred_decode::families(&mut tx, std::slice::from_ref(&body)).await?;
+        let families = deferred_decode::families(&mut **tx, std::slice::from_ref(&body)).await?;
         if deferred_decode::pending_dependency(
-            &mut tx,
+            &mut **tx,
             std::slice::from_ref(&body),
             &families,
             Some(sequence),
@@ -154,7 +166,6 @@ impl PgPersister {
         {
             return Ok(None);
         }
-        tx.rollback().await?;
         Ok(Some(
             serde_json::json!({"kind":"funding_repair","evidence":{"body":raw,"parents":proofs}}),
         ))

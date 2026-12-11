@@ -10,6 +10,7 @@ mod shadow_plain;
 pub mod current_import;
 mod shadow_identity;
 mod shadow_funding;
+mod shadow_history;
 pub mod genesis;
 pub mod identity;
 
