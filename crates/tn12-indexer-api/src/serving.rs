@@ -75,7 +75,11 @@ impl SplitSync {
         body["txidHex"] = json!(txid);
         body["pending"] = json!(!decoded);
         body["queued"] = json!(!decoded);
-        body["syncMode"] = json!("canonical-feed-priority");
+        body["syncMode"] = json!(if body["verificationScope"] == "accepted-transaction" {
+            "canonical-direct-transaction"
+        } else {
+            "canonical-feed-priority"
+        });
         body["retryAfterMs"] = json!(1000);
         body["decodingStatus"] = json!(if decoded { "decoded" } else { "pending" });
         let generation = body["generation"].as_i64();
@@ -97,7 +101,66 @@ impl SplitSync {
         }
         response
     }
+    /// The backend follows sync with this existing immutable-action lookup.
+    /// Reuse exactly the receipt proof; never authorize unrelated bank reads.
+    pub async fn transaction(&self, txid: &str) -> Response {
+        let id = match hex::decode(txid) {
+            Ok(id) if id.len() == 32 => id,
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        match tokio::time::timeout(Duration::from_secs(2), self.observe(txid, &id)).await {
+            Ok(Ok(Some(body))) if body["indexed"] == true => {
+                let mut response = (
+                    [("cache-control", "no-store")],
+                    Json(body["actions"].clone()),
+                )
+                    .into_response();
+                response.headers_mut().insert(
+                    "x-indexer-verification-scope",
+                    HeaderValue::from_static("accepted-transaction"),
+                );
+                response
+            }
+            _ => unavailable("transaction_proof_pending"),
+        }
+    }
+
+    /// Immutable action publication is a transaction-scoped serving view. Its
+    /// bounded snapshots commit with decoder effects and become visible only
+    /// after exact canonical completion. Full banks keep independent progress.
+    async fn observe_direct(
+        &self,
+        txid: &str,
+        id: &[u8],
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let installed: bool =
+            sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_publications') IS NOT NULL")
+                .fetch_one(&self.canonical)
+                .await?;
+        if !installed {
+            return Ok(None);
+        }
+        let mut tx = self.canonical.begin().await?;
+        let pinned: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared(73421001)")
+            .fetch_one(&mut *tx)
+            .await?;
+        if !pinned {
+            return Ok(None);
+        }
+        let proof: Option<(serde_json::Value,i64,i64)> = sqlx::query_as("SELECT p.actions,k.sequence,s.reorg_epoch FROM shadow_v2.direct_publications p JOIN shadow_v2.completions k ON k.plan_id=p.plan_id JOIN blocks b ON b.hash=p.block_hash CROSS JOIN shadow_v2.control c CROSS JOIN shadow_v2.serving s WHERE p.txid=$1 AND b.is_chain_block AND c.direct_sync_verified AND NOT s.invalidation_pending AND c.direct_verified_epoch=s.reorg_epoch AND extract(epoch FROM clock_timestamp()-c.direct_verified_at) BETWEEN 0 AND 60 AND EXISTS(SELECT 1 FROM shadow_v2.acceptance_events e WHERE e.plan_id=p.plan_id AND e.txid=p.txid AND e.block_hash=p.block_hash AND e.kind='accepted' AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events r WHERE r.block_hash=e.block_hash AND r.kind='removed' AND (r.plan_id,r.cursor)>(e.plan_id,e.cursor))) AND NOT EXISTS(SELECT 1 FROM indexer_deferred_decodes d WHERE d.txid=p.txid AND d.status='pending')")
+            .bind(id).fetch_optional(&mut *tx).await?;
+        let Some((actions, sequence, epoch)) = proof else {
+            return Ok(None);
+        };
+        let valid: bool = sqlx::query_scalar("SELECT c.direct_sync_verified AND NOT s.invalidation_pending AND s.reorg_epoch=$1 AND c.direct_verified_epoch=s.reorg_epoch AND extract(epoch FROM clock_timestamp()-c.direct_verified_at) BETWEEN 0 AND 60 FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s").bind(epoch).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(valid.then(||json!({"txidHex":txid,"indexed":true,"ingested":true,"actions":actions,"actionCount":actions.as_array().map_or(0,Vec::len),"generation":sequence,"canonicalCompletion":sequence,"verificationScope":"accepted-transaction","historicalCheckpointFresh":false,"currentStateVerified":false})))
+    }
+
     async fn observe(&self, txid: &str, id: &[u8]) -> anyhow::Result<Option<serde_json::Value>> {
+        if let Some(proof) = self.observe_direct(txid, id).await? {
+            return Ok(Some(proof));
+        }
         let mut tx = self.canonical.begin().await?;
         // Sync is advisory: never wait behind recovery or bank reuse.
         let pin: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared(73421001)")
@@ -148,7 +211,7 @@ impl SplitSync {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(fresh.then(||json!({"indexed":decoded,"ingested":accepted,"actions":actions,"actionCount":actions.len(),"generation":generation})))
+        Ok(fresh.then(||json!({"indexed":decoded,"ingested":accepted,"actions":actions,"actionCount":actions.len(),"generation":generation,"verificationScope":"historical-checkpoint","historicalCheckpointFresh":true})))
     }
 }
 
@@ -185,6 +248,11 @@ async fn pinned(state: Serving, mut request: Request) -> anyhow::Result<Response
             .ok_or_else(|| anyhow::anyhow!("sync metadata is not configured"))?;
         request.extensions_mut().insert(sync);
         return Ok(state.banks[0].clone().oneshot(request).await?);
+    }
+    if request.method() == axum::http::Method::GET && matches!(parts.as_slice(), ["tx", _]) {
+        if let Some(sync) = state.sync.as_ref() {
+            return Ok(sync.transaction(parts[1]).await);
+        }
     }
     if request.uri().path() == "/livez" {
         return Ok(Json(json!({"live":true})).into_response());

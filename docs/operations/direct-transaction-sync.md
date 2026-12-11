@@ -77,3 +77,39 @@ Qualification must include direct deploy/spend during backlog, subsequent replay
 reacceptance, competing spends, source outages and restart before publication.
 Hosted tests and synthetic source fixtures are separate from a funded DEV token
 journey. No funded journey or deployment is claimed by this document.
+
+## Split canonical workers
+
+Format 2 uses the same bounded node-evidence preparer and decoder, but admits
+with `begin_canonical` and completes with `complete_canonical`. Direct admission
+keeps the historical checkpoint unchanged and alternates with actual historical
+completion or source idle. A preparation timeout does not consume history's turn.
+
+Drain the writer and run `migrate-split-direct-sync` before setting
+`SHADOW_SYNC_REST_URL` for `run-split`. The migration is additive and repeatable;
+it does not transition formats, reset banks, or remove ahead obligations. Keep
+the existing refusal to transition a format-1 database with outstanding ahead
+transactions. Give the canonical API role SELECT on
+`shadow_v2.direct_publications` and `shadow_v2.completions` as well as its existing
+acceptance, block, deferred-decode, control and serving reads.
+
+The split writer stores a bounded immutable action snapshot with the direct
+transaction's atomic decode effects. POST `/tx/{txid}/sync` and GET `/tx/{txid}`
+can read that transaction-scoped serving view only after its exact canonical
+completion, with a recent node-membership proof in the current reorg epoch and
+unrevoked acceptance evidence. The response identifies `accepted-transaction`
+verification and does not certify balances, current UTXOs, market readiness or
+historical completeness. Full bank replay remains independently ordered and
+verified. Transaction reads do not wait for unrelated bank backlog.
+
+Publications survive historical absorption, separately from the 128-transaction
+ahead ledger. They are capped at 1,024 receipts, 256 KiB each and 64 MiB total.
+Capacity pressure evicts absorbed snapshots before admitting another receipt.
+Reorg invalidation revokes reads before removal, and source verification failure
+keeps publication fenced even when a historical checkpoint is recent.
+
+For rollback, disable the direct REST configuration and restore the previous
+writer/API image together. Keep the additive schema and all outstanding ahead
+obligations. A writer that cannot reconcile outstanding ahead work must remain
+stopped until a compatible writer resumes it; never drop the ledger or claim
+that an older split binary can safely process those transactions.

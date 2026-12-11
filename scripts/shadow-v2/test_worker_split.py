@@ -51,6 +51,96 @@ class WorkerSplit(unittest.TestCase):
         rev = self.scalar('SELECT revision FROM shadow_v2.control')
         self.c.execute('SELECT shadow_v2.complete_canonical(%s,%s,%s)', (epoch, plan, rev))
 
+    def install_direct(self):
+        for file in ('003_tx_sync.sql','004_direct_sync.sql','008_split_direct.sql'):
+            with self.c.transaction():
+                self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations'/file).read_text())
+
+    def test_split_direct_migration_is_additive_repeatable_and_keeps_history(self):
+        self.install_direct()
+        self.install_direct()
+        self.assertEqual(self.scalar('SELECT format_version FROM shadow_v2.identity'),2)
+        self.assertEqual(self.scalar('SELECT checkpoint_score FROM shadow_v2.control'),10)
+        self.assertIsNone(self.scalar('SELECT direct_verified_at FROM shadow_v2.control'))
+        self.assertFalse(self.scalar('SELECT ready FROM shadow_v2.serving'))
+
+    def test_split_direct_migration_refuses_an_active_writer(self):
+        self.install_direct()
+        self.begin()
+        with self.assertRaisesRegex(psycopg.Error,'idle format-2'):
+            self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/008_split_direct.sql').read_text())
+
+    def test_split_direct_ledger_uses_fence_and_completion_without_moving_history(self):
+        self.install_direct()
+        epoch=self.scalar("SELECT shadow_v2.acquire('direct')")
+        plan=self.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,'[]')",(epoch,H0,H0))
+        with self.c.transaction():
+            self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            self.c.execute("INSERT INTO shadow_v2.direct_sync(txid,block_hash,score,identity,decoder,plan_id) VALUES(%s,%s,100,'{}','fixture',%s)",(H1,H1,plan))
+        self.finish(epoch,plan)
+        self.assertEqual(self.scalar('SELECT checkpoint_score FROM shadow_v2.control'),10)
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.completions'),1)
+        self.assertFalse(self.scalar('SELECT ready FROM shadow_v2.serving'))
+        with self.assertRaises(psycopg.Error):
+            with self.c.transaction():
+                self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+                self.c.execute('DELETE FROM shadow_v2.direct_sync')
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.direct_sync'),1)
+
+    def test_split_action_publication_survives_absorption_and_requires_owned_plan(self):
+        self.install_direct()
+        epoch=self.scalar("SELECT shadow_v2.acquire('direct')")
+        plan=self.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,'[]')",(epoch,H0,H0))
+        with self.c.transaction():
+            self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            self.c.execute("INSERT INTO shadow_v2.direct_sync(txid,block_hash,score,identity,decoder,plan_id) VALUES(%s,%s,100,'{}','fixture',%s)",(H1,H1,plan))
+            self.c.execute("INSERT INTO shadow_v2.direct_publications(txid,block_hash,plan_id,actions) VALUES(%s,%s,%s,'[]')",(H1,H1,plan))
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.completions'),0)
+        self.finish(epoch,plan)
+        with self.assertRaises(psycopg.Error):
+            self.c.execute('DELETE FROM shadow_v2.direct_publications')
+        epoch=self.scalar("SELECT shadow_v2.acquire('history')")
+        plan=self.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,'[]')",(epoch,H0,H0))
+        with self.c.transaction():
+            self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            self.c.execute('DELETE FROM shadow_v2.direct_sync')
+        self.finish(epoch,plan)
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.direct_publications'),1)
+
+    def test_publication_capacity_evicts_only_oldest_absorbed_snapshot(self):
+        self.install_direct()
+        epoch=self.scalar("SELECT shadow_v2.acquire('direct')")
+        plan=self.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,'[]')",(epoch,H0,H0))
+        with self.c.transaction():
+            self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            for n in range(1025):
+                txid=n.to_bytes(32,'big')
+                self.c.execute("INSERT INTO shadow_v2.direct_sync(txid,block_hash,score,identity,decoder,plan_id) VALUES(%s,%s,100,'{}','fixture',%s)",(txid,H1,plan))
+                self.c.execute("SELECT shadow_v2.publish_direct_actions(%s,%s,%s,'[]')",(txid,H1,plan))
+                if n != 1: # Keep one old ahead proof pinned through eviction.
+                    self.c.execute('DELETE FROM shadow_v2.direct_sync WHERE txid=%s',(txid,))
+            # Replacing the pinned existing proof at full capacity neither
+            # inserts another row nor evicts an unrelated absorbed receipt.
+            self.c.execute("SELECT shadow_v2.publish_direct_actions(%s,%s,%s,%s)",((1).to_bytes(32,'big'),H1,plan,Jsonb([{'updated':True}])))
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.direct_publications'),1024)
+        self.assertFalse(self.scalar('SELECT EXISTS(SELECT 1 FROM shadow_v2.direct_publications WHERE txid=%s)',(bytes(32),)))
+        self.assertTrue(self.scalar('SELECT EXISTS(SELECT 1 FROM shadow_v2.direct_publications WHERE txid=%s)',((1).to_bytes(32,'big'),)))
+        self.assertTrue(self.scalar('SELECT EXISTS(SELECT 1 FROM shadow_v2.direct_publications WHERE txid=%s)',((2).to_bytes(32,'big'),)))
+
+    def test_publication_budget_measures_postgres_jsonb_bytes(self):
+        self.install_direct()
+        epoch=self.scalar("SELECT shadow_v2.acquire('direct')")
+        plan=self.scalar("SELECT shadow_v2.begin_canonical(%s,%s,%s,10,'[]')",(epoch,H0,H0))
+        actions=[{'x':'x'*262134}]
+        import json
+        self.assertEqual(len(json.dumps(actions,separators=(',',':')).encode()),262144)
+        self.assertGreater(self.scalar('SELECT octet_length(%s::jsonb::text)',(Jsonb(actions),)),262144)
+        with self.assertRaisesRegex(psycopg.Error,'byte budget exceeded'):
+            with self.c.transaction():
+                self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+                self.c.execute("SELECT shadow_v2.publish_direct_actions(%s,%s,%s,%s)",(H1,H1,plan,Jsonb(actions)))
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.direct_publications'),0)
+
     def test_completion_never_publishes_api_readiness(self):
         epoch, plan = self.begin()
         self.finish(epoch, plan)

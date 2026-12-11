@@ -3830,7 +3830,7 @@ pub async fn actions_by_txid_if_decoded(pool: &PgPool, txid_hex: &str) -> Result
     Ok(actions)
 }
 
-async fn actions_by_txid_on(conn: &mut sqlx::PgConnection, txid_hex: &str) -> Result<Vec<CovenantActionRow>> {
+pub async fn actions_by_txid_on(conn: &mut sqlx::PgConnection, txid_hex: &str) -> Result<Vec<CovenantActionRow>> {
     let raw = hex::decode(txid_hex)?;
     let rows = sqlx::query(
         r#"

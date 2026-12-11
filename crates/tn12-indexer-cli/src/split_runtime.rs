@@ -10,6 +10,7 @@ pub async fn run(
     confirmations: u64,
     ceiling: usize,
     once: bool,
+    sync_rest_url: Option<String>,
 ) -> Result<()> {
     let owner = format!(
         "split-{}-{}",
@@ -18,12 +19,50 @@ pub async fn run(
     );
     let writer =
         PgPersister::for_wrpc(pool.clone(), network.to_owned())?.with_bounded_writer_lock_wait();
+    let rest = sync_rest_url
+        .map(tn12_indexer_crawl::RestClient::new)
+        .transpose()?;
+    if rest.is_some() {
+        let installed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='shadow_v2' AND table_name='control' AND column_name='direct_verified_at')").fetch_one(pool).await?;
+        ensure!(
+            installed,
+            "run migrate-split-direct-sync before enabling direct sync"
+        );
+    }
+    let direct_enabled = rest.is_some();
+    let mut direct = rest.map(|rest| {
+        super::direct_sync::PreparedDirect::spawn(
+            pool.clone(),
+            rest,
+            network.into(),
+            endpoint.into(),
+            confirmations,
+        )
+    });
+    let mut direct_turn = true;
     let mut source: Option<PreparedWindows> = None;
     let mut backoff = 100;
     let mut sync_poll = std::time::Instant::now();
     loop {
         let outcome = tokio::select! {
-            result = cycle(pool, &writer, &owner, network, endpoint, confirmations, ceiling, &mut source) => result,
+            result = async {
+                let observed_epoch: i64 = sqlx::query_scalar("SELECT reorg_epoch FROM shadow_v2.serving").fetch_one(pool).await?;
+                if super::direct_sync::tick(url, pool, &owner, network, endpoint, confirmations, direct.as_mut(), direct_turn).await? {
+                    let current_epoch: i64 = sqlx::query_scalar("SELECT reorg_epoch FROM shadow_v2.serving").fetch_one(pool).await?;
+                    if current_epoch != observed_epoch {
+                        source = None;
+                    }
+                    direct_turn = false;
+                    return Ok(true);
+                }
+                let result = cycle(pool, &writer, &owner, network, endpoint, confirmations, ceiling, &mut source, direct_enabled).await;
+                // A 100ms preparation timeout is not a historical turn. Preserve
+                // both its reserved window and its turn until completion/idle.
+                if matches!(result, Ok(true)) {
+                    direct_turn = true;
+                }
+                result
+            } => result,
             _ = tokio::signal::ctrl_c() => break,
         };
         match outcome {
@@ -66,13 +105,14 @@ async fn cycle(
     confirmations: u64,
     ceiling: usize,
     source: &mut Option<PreparedWindows>,
+    direct_enabled: bool,
 ) -> Result<bool> {
-    let (active, hash, score): (Option<i64>, Vec<u8>, i64) = sqlx::query_as(
-        "SELECT active_plan,checkpoint_hash,checkpoint_score FROM shadow_v2.control",
+    let (active, hash, score, revision): (Option<i64>, Vec<u8>, i64, i64) = sqlx::query_as(
+        "SELECT active_plan,checkpoint_hash,checkpoint_score,revision FROM shadow_v2.control",
     )
     .fetch_one(pool)
     .await?;
-    let prepared = if active.is_none() {
+    let mut prepared = if active.is_none() {
         let worker = source.get_or_insert_with(|| {
             PreparedWindows::spawn(
                 endpoint.into(),
@@ -97,7 +137,16 @@ async fn cycle(
                         super::split_repair::admit(pool, writer, owner).await?
                     {
                         *source = None;
-                        apply(pool, writer, network, endpoint, epoch, plan).await?;
+                        apply_with_mode(
+                            pool,
+                            writer,
+                            network,
+                            endpoint,
+                            epoch,
+                            plan,
+                            Some(direct_enabled),
+                        )
+                        .await?;
                         return Ok(true);
                     }
                 }
@@ -108,22 +157,13 @@ async fn cycle(
         *source = None;
         None
     };
-    let mut tx = pool.begin().await?;
-    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire($1)")
-        .bind(owner)
-        .fetch_one(&mut *tx)
-        .await?;
-    let unchanged: bool = sqlx::query_scalar(
-        "SELECT active_plan IS NOT DISTINCT FROM $1 AND checkpoint_hash=$2 FROM shadow_v2.control",
-    )
-    .bind(active)
-    .bind(&hash)
-    .fetch_one(&mut *tx)
-    .await?;
-    ensure!(
-        unchanged,
-        "checkpoint or active plan changed before ownership acquisition"
-    );
+    let mut reconciled = false;
+    if let Some(window) = prepared.as_mut() {
+        let before = window.plan.steps.as_array().map(Vec::len);
+        super::direct_sync::reconcile_prepared(pool, &mut window.plan).await?;
+        reconciled = before != window.plan.steps.as_array().map(Vec::len);
+    }
+    let (mut tx, epoch) = acquire_observed(pool, owner, active, &hash, revision).await?;
     let plan = if let Some(plan) = active {
         plan
     } else {
@@ -143,7 +183,11 @@ async fn cycle(
             .bind(hex::decode(&window.plan.target.block_hash)?)
             .bind(i64::try_from(window.plan.target.blue_score)?)
             .bind(&window.plan.steps)
-            .bind(window.source_epoch)
+            .bind(if reconciled {
+                None
+            } else {
+                Some(window.source_epoch)
+            })
             .fetch_one(&mut *tx)
             .await?
     };
@@ -155,7 +199,16 @@ async fn cycle(
     .await?;
     tx.commit().await?;
     let started = std::time::Instant::now();
-    apply(pool, writer, network, endpoint, epoch, plan).await?;
+    apply_with_mode(
+        pool,
+        writer,
+        network,
+        endpoint,
+        epoch,
+        plan,
+        Some(direct_enabled),
+    )
+    .await?;
     tracing::info!(
         epoch,
         plan,
@@ -166,6 +219,35 @@ async fn cycle(
     Ok(true)
 }
 
+/// Compare the observed revision too: direct completions intentionally retain
+/// the same historical checkpoint and cannot be detected by hash alone.
+async fn acquire_observed<'a>(
+    pool: &'a PgPool,
+    owner: &str,
+    active: Option<i64>,
+    hash: &[u8],
+    revision: i64,
+) -> Result<(sqlx::Transaction<'a, sqlx::Postgres>, i64)> {
+    let mut tx = pool.begin().await?;
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire($1)")
+        .bind(owner)
+        .fetch_one(&mut *tx)
+        .await?;
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT active_plan IS NOT DISTINCT FROM $1 AND checkpoint_hash=$2 AND revision=$3 FROM shadow_v2.control",
+    )
+    .bind(active)
+    .bind(hash)
+    .bind(revision)
+    .fetch_one(&mut *tx)
+    .await?;
+    ensure!(
+        unchanged,
+        "checkpoint or active plan changed before ownership acquisition"
+    );
+    Ok((tx, epoch))
+}
+
 pub async fn apply(
     pool: &PgPool,
     writer: &PgPersister,
@@ -173,6 +255,18 @@ pub async fn apply(
     endpoint: &str,
     epoch: i64,
     plan: i64,
+) -> Result<()> {
+    apply_with_mode(pool, writer, network, endpoint, epoch, plan, None).await
+}
+
+pub(super) async fn apply_with_mode(
+    pool: &PgPool,
+    writer: &PgPersister,
+    network: &str,
+    endpoint: &str,
+    epoch: i64,
+    plan: i64,
+    direct_enabled: Option<bool>,
 ) -> Result<()> {
     let (mut cursor, count): (i64, i64) =
         sqlx::query_as("SELECT cursor,step_count FROM shadow_v2.plans WHERE id=$1")
@@ -195,6 +289,20 @@ pub async fn apply(
         .execute(&mut *tx)
         .await?;
     super::verify_current_plan(&mut tx, network, plan, Some(endpoint)).await?;
+    super::direct_sync::verify_for_publication(&mut tx, network, Some(endpoint), plan).await?;
+    shadow::retire_direct_sync(&mut tx, plan).await?;
+    if let Some(enabled) = direct_enabled {
+        let installed: bool =
+            sqlx::query_scalar("SELECT to_regclass('shadow_v2.direct_sync') IS NOT NULL")
+                .fetch_one(&mut *tx)
+                .await?;
+        if installed {
+            sqlx::query("UPDATE shadow_v2.control SET direct_sync_enabled=$1")
+                .bind(enabled)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
     let invalid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM covenant_utxos u JOIN blocks b ON b.hash=u.created_block WHERE u.status='active' AND (u.spent_block IS NOT NULL OR u.spent_by_txid IS NOT NULL OR NOT b.is_chain_block))")
         .fetch_one(&mut *tx).await?;
     ensure!(!invalid, "active UTXO invariants failed");
@@ -214,4 +322,89 @@ pub async fn apply(
         .await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[sqlx::test(migrations = false)]
+    async fn concurrent_same_checkpoint_completion_rejects_stale_prepared_admission(pool: PgPool) {
+        sqlx::raw_sql(shadow::MIGRATION)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001'); UPDATE shadow_v2.control SET checkpoint_hash=decode(repeat('00',32),'hex'),checkpoint_score=10,source_validated=true,seed_manifest='{\"decoder_revision\":\"fixture\"}'; CREATE TABLE fixture(id int PRIMARY KEY)").execute(&pool).await.unwrap();
+        sqlx::query("SELECT shadow_v2.install_guards()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../tn12-indexer-db/shadow-migrations/003_worker_split.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let observed: (Option<i64>, Vec<u8>, i64) =
+            sqlx::query_as("SELECT active_plan,checkpoint_hash,revision FROM shadow_v2.control")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('direct')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$2,10,'[{\"kind\":\"anchor\",\"evidence\":{}}]')").bind(epoch).bind(&observed.1).fetch_one(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT shadow_v2.fence($1,$2)")
+            .bind(epoch)
+            .bind(plan)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO fixture VALUES(1)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT shadow_v2.finish_step($1,$2,0)")
+            .bind(epoch)
+            .bind(plan)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        sqlx::query("SELECT shadow_v2.consumer_done($1,$2,'ingestor')")
+            .bind(epoch)
+            .bind(plan)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))",
+        )
+        .bind(epoch)
+        .bind(plan)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            acquire_observed(&pool, "history", observed.0, &observed.1, observed.2)
+                .await
+                .is_err(),
+            "same-checkpoint direct effects must invalidate the older prepared plan"
+        );
+        let revision: i64 = sqlx::query_scalar("SELECT revision FROM shadow_v2.control")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(revision > observed.2);
+        assert!(
+            acquire_observed(&pool, "history", None, &observed.1, revision)
+                .await
+                .is_ok(),
+            "fresh preparation can still acquire history ownership"
+        );
+    }
 }

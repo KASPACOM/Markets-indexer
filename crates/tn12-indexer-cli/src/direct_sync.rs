@@ -1,4 +1,4 @@
-//! Priority direct TX lane for the format-1 publisher. Protocol effects still
+//! Priority direct TX lane for both canonical formats. Protocol effects still
 //! have one writer; a queued TX never jumps an unfinished plan.
 use super::*;
 use tn12_indexer_crawl::RestClient;
@@ -17,7 +17,7 @@ impl Drop for PreparedDirect {
     }
 }
 impl PreparedDirect {
-    fn take(&mut self) -> Option<(tn12_indexer_core::RestTransaction, Value)> {
+    pub(super) fn take(&mut self) -> Option<(tn12_indexer_core::RestTransaction, Value)> {
         let (body, anchor, prepared_at) = self.ready.try_recv().ok()?;
         // Immutable evidence can wait behind a long historical plan. Publication
         // rechecks node membership while fenced, so age alone must not starve it.
@@ -83,6 +83,10 @@ pub async fn tick(
     allow_request: bool,
 ) -> Result<bool> {
     let direct_sync_enabled = prepared.is_some();
+    let format: i32 =
+        sqlx::query_scalar("SELECT COALESCE((SELECT format_version FROM shadow_v2.identity),1)")
+            .fetch_one(pool)
+            .await?;
     let (active,installed):(Option<i64>,bool)=sqlx::query_as("SELECT active_plan,to_regclass('shadow_v2.direct_sync') IS NOT NULL FROM shadow_v2.control").fetch_one(pool).await?;
     if active.is_some() || !installed {
         return Ok(false);
@@ -98,7 +102,7 @@ pub async fn tick(
                 .await?
             {
                 // Revoke reads before any later RPC can fail or time out.
-                sqlx::query("UPDATE shadow_v2.control SET ready=false,direct_sync_verified=false,source_checked_at=NULL").execute(pool).await?;
+                revoke(pool, format).await?;
                 invalid.push(hex::encode(hash));
             }
         }
@@ -117,10 +121,19 @@ pub async fn tick(
                 "ahead ledger changed during reorg verification"
             );
             let steps:Vec<_>=hashes.iter().map(|hash|serde_json::json!({"kind":"remove","evidence":{"hash":hash,"direct_sync_rewind":true,"source_removed":invalid}})).collect();
-            let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,checkpoint_hash,checkpoint_score,ARRAY['ingestor','projection'],$2) FROM shadow_v2.control")
-                .bind(epoch).bind(serde_json::json!(steps)).fetch_one(&mut *tx).await?;
+            let admission = if format == 2 {
+                "SELECT shadow_v2.begin_canonical($1,checkpoint_hash,checkpoint_hash,checkpoint_score,$2) FROM shadow_v2.control"
+            } else {
+                "SELECT shadow_v2.begin_plan($1,checkpoint_hash,checkpoint_hash,checkpoint_score,ARRAY['ingestor','projection'],$2) FROM shadow_v2.control"
+            };
+            let plan: i64 = sqlx::query_scalar(admission)
+                .bind(epoch)
+                .bind(serde_json::json!(steps))
+                .fetch_one(&mut *tx)
+                .await?;
             tx.commit().await?;
-            apply_plan_with_sync_mode(
+            complete(
+                format,
                 url,
                 pool,
                 network,
@@ -158,7 +171,8 @@ pub async fn tick(
     };
     // Effects are durable, but no receipt or query can see them as verified
     // until the normal projector, publication and release complete.
-    apply_plan_with_sync_mode(
+    complete(
+        format,
         url,
         pool,
         network,
@@ -169,6 +183,49 @@ pub async fn tick(
     )
     .await?;
     Ok(true)
+}
+
+/// Revoke split receipts under the same read pin as reorg publication. Ordinary
+/// history freshness remains independent of this transaction proof state.
+async fn revoke(pool: &PgPool, format: i32) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    if format == 2 {
+        sqlx::query("SELECT pg_advisory_xact_lock(73421001)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE shadow_v2.serving SET ready=false,invalidation_pending=true,reorg_epoch=reorg_epoch+1").execute(&mut *tx).await?;
+    }
+    sqlx::query("UPDATE shadow_v2.control SET ready=false,direct_sync_verified=false,source_checked_at=NULL").execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn complete(
+    format: i32,
+    url: &str,
+    pool: &PgPool,
+    network: &str,
+    epoch: i64,
+    plan: i64,
+    endpoint: Option<&str>,
+    enabled: Option<bool>,
+) -> Result<()> {
+    if format == 2 {
+        let writer = PgPersister::for_wrpc(pool.clone(), network.to_owned())?
+            .with_bounded_writer_lock_wait();
+        super::split_runtime::apply_with_mode(
+            pool,
+            &writer,
+            network,
+            endpoint.context("split direct requires node")?,
+            epoch,
+            plan,
+            enabled,
+        )
+        .await
+    } else {
+        apply_plan_with_sync_mode(url, pool, network, epoch, plan, endpoint, enabled).await
+    }
 }
 
 /// Bind readiness to current node membership, including blocks ahead of the
@@ -222,6 +279,19 @@ pub async fn verify_for_publication(
     );
     sqlx::query("UPDATE shadow_v2.control SET direct_sync_verified=$1,source_checked_at=CASE WHEN $1 THEN clock_timestamp() ELSE NULL END")
         .bind(valid).execute(&mut **tx).await?;
+    let split: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='shadow_v2' AND table_name='control' AND column_name='direct_verified_at')").fetch_one(&mut **tx).await?;
+    if split {
+        if !valid {
+            // An unverified completion must never escape through the historical
+            // freshness branch. Revoke before completing, and retain the old
+            // plan epoch so completion cannot clear this invalidation.
+            sqlx::query("SELECT pg_advisory_xact_lock(73421001)")
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query("UPDATE shadow_v2.serving SET ready=false,invalidation_pending=true,reorg_epoch=reorg_epoch+1").execute(&mut **tx).await?;
+        }
+        sqlx::query("UPDATE shadow_v2.control SET direct_verified_at=CASE WHEN $1 THEN clock_timestamp() ELSE NULL END,direct_verified_epoch=CASE WHEN $1 THEN (SELECT reorg_epoch FROM shadow_v2.serving) ELSE NULL END").bind(valid).execute(&mut **tx).await?;
+    }
     if !valid {
         tracing::warn!(
             plan,
@@ -555,5 +625,60 @@ mod tests {
             !result,
             "history can proceed while direct source lookup is pending"
         );
+    }
+    #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+    async fn split_failed_final_proof_fences_even_a_fresh_historical_checkpoint(pool: PgPool) {
+        ledger(&pool).await;
+        sqlx::query("UPDATE shadow_v2.control SET seed_manifest=jsonb_build_object('decoder_revision','fixture')").execute(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        // The CLI's normal format transition still refuses outstanding ahead
+        // work. This fixture explicitly exercises an already-active split lane.
+        sqlx::raw_sql("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001')").execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../tn12-indexer-db/shadow-migrations/003_worker_split.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../tn12-indexer-db/shadow-migrations/008_split_direct.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        sqlx::query("UPDATE shadow_v2.serving SET ready=true,bank='a',checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint").execute(&pool).await.unwrap();
+        let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('verify-split')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,checkpoint_hash,checkpoint_hash,checkpoint_score,'[]') FROM shadow_v2.control").bind(epoch).fetch_one(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT shadow_v2.fence($1,$2)")
+            .bind(epoch)
+            .bind(plan)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        verify_for_publication(&mut tx, "testnet-10", Some("invalid-endpoint"), plan)
+            .await
+            .unwrap();
+        sqlx::query("SELECT shadow_v2.consumer_done($1,$2,'ingestor')")
+            .bind(epoch)
+            .bind(plan)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))",
+        )
+        .bind(epoch)
+        .bind(plan)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let state: (bool,bool,bool,bool) = sqlx::query_as("SELECT s.ready,s.invalidation_pending,c.direct_sync_verified,c.direct_verified_at IS NULL FROM shadow_v2.serving s CROSS JOIN shadow_v2.control c").fetch_one(&pool).await.unwrap();
+        assert_eq!(state, (false, true, false, true));
     }
 }
