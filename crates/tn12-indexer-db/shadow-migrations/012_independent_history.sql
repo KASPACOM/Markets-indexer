@@ -1,5 +1,8 @@
 -- Additive, explicit migration. No canonical records or cursors are changed.
 DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_class WHERE oid='shadow_v2.control'::regclass AND pg_get_userbyid(relowner)=current_user) THEN
+  RAISE EXCEPTION 'history migration requires the canonical table owner';
+ END IF;
  IF NOT EXISTS(SELECT 1 FROM shadow_v2.identity WHERE format_version=2 AND network='testnet-10') THEN
   RAISE EXCEPTION 'independent history requires TN10 format 2';
  END IF;
@@ -63,6 +66,26 @@ END $$;
 DROP TRIGGER IF EXISTS history_bytes ON shadow_v2.history_jobs;
 CREATE TRIGGER history_bytes BEFORE INSERT OR UPDATE OF evidence,affected ON shadow_v2.history_jobs
 FOR EACH ROW EXECUTE FUNCTION shadow_v2.history_account();
+-- Decoder changes fence outstanding preparations and release obsolete proof
+-- bytes without altering committed receipts or canonical state.
+CREATE OR REPLACE FUNCTION shadow_v2.history_set_decoder(p_decoder text)
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE c shadow_v2.history_control;
+BEGIN
+ IF p_decoder IS NULL OR length(p_decoder) NOT BETWEEN 1 AND 128 THEN
+  RAISE EXCEPTION 'invalid history decoder';
+ END IF;
+ SELECT * INTO STRICT c FROM shadow_v2.history_control WHERE singleton FOR UPDATE;
+ IF c.decoder_revision=p_decoder THEN RETURN; END IF;
+ UPDATE shadow_v2.history_jobs j SET state='superseded',evidence=NULL,affected=NULL,
+  evidence_digest=NULL,source_epoch=NULL,prepared_at=NULL,lease_owner=NULL,lease_until=NULL,
+  lease_epoch=lease_epoch+1,updated_at=clock_timestamp()
+ WHERE j.decoder_revision<>p_decoder AND j.state<>'complete'
+  AND NOT EXISTS(SELECT 1 FROM shadow_v2.history_receipts r WHERE r.job_id=j.id);
+ UPDATE shadow_v2.history_control SET decoder_revision=p_decoder,scan_cursor=0,
+  mode='disabled',healthy_since=NULL,last_sample_at=NULL WHERE singleton;
+END $$;
+REVOKE ALL ON FUNCTION shadow_v2.history_set_decoder(text) FROM PUBLIC;
 CREATE OR REPLACE FUNCTION shadow_v2.history_discover(p_decoder text,p_limit integer)
 RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE c shadow_v2.history_control; item record; n integer:=0; last_seen bigint;
