@@ -3,7 +3,7 @@
   "Dockerfile.shadow-v2": "b99082d5cbc6e69354a8a318b6e96d0b9f6a6ec7e2a4dcddda55f5c11dffb350",
   "docs/architecture/tn10-shadow-v2.md": "fbab1653e81cf53e596cfefee3e632a47995108377bbc893d970d22f7a2106cb",
   "Cargo.lock": "97e24ff7cb26028aa1280f164a034eac417fafad67a68eb867fac9ce2c636866",
-  "crates/tn12-indexer-api/src/shadow.rs": "eeae858248c0e32c2d04ad8457cb46803d439830f349e397e12ec7bed2546db4",
+  "crates/tn12-indexer-api/src/shadow.rs": "d3c8a693339e0988b00cf610eae3c2a360a5ebab8ef1eab8762ef583feea4f97",
   "crates/tn12-indexer-api/src/shadow_contract_tests.rs": "2df6c81d6bb8f00366e1ca61558ccadb0db317610e3058c2e04d9bcb4637719a",
   "scripts/shadow-v2/archive.py": "1edca68cde358c35e4e3e581914054f29fa6793ed29a6881c48618c0a0201507",
   "scripts/shadow-v2/snapshot.py": "071b374bc016427b696c2e0a5099f8f1511d5d1e8ff625bb636242303e08f6a2",
