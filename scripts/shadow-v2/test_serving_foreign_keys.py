@@ -187,7 +187,7 @@ class ForeignKeyImpact(unittest.TestCase):
         proof=self.proof()
         with self.c.transaction():
             fk.lock_relations(self.c,proof.constraints)
-            with psycopg.connect(self.c.info.dsn,autocommit=True) as other:
+            with psycopg.connect(self.fixture.dsn,dbname=self.fixture.name,autocommit=True) as other:
                 other.execute("SET lock_timeout='100ms'")
                 with self.assertRaises(psycopg.errors.LockNotAvailable):
                     other.execute('UPDATE child SET parent_id=NULL')
