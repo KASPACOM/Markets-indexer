@@ -78,6 +78,21 @@ impl PgPersister {
         let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM indexer_deferred_decodes WHERE txid=$1 AND status='pending')")
             .bind(hex::decode(&body.transaction_id)?).fetch_one(&mut *conn).await?;
         anyhow::ensure!(!pending, "direct sync decoding pending");
+        if format == 2 {
+            // Immutable action publication shares admission's effects/undo
+            // commit. Readers also require this exact plan's completion and a
+            // current reorg-fenced node proof. No mutable state is certified.
+            let actions = serde_json::to_value(
+                crate::repo::actions_by_txid_on(&mut conn, &body.transaction_id).await?,
+            )?;
+            sqlx::query("SELECT shadow_v2.publish_direct_actions($1,$2,$3,$4)")
+                .bind(hex::decode(&body.transaction_id)?)
+                .bind(hex::decode(body.accepting_block_hash.as_ref().unwrap())?)
+                .bind(plan)
+                .bind(actions)
+                .execute(&mut *conn)
+                .await?;
+        }
         conn.commit().await?;
         Ok((epoch, plan))
     }
