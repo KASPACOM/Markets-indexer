@@ -353,7 +353,15 @@ pub async fn dispatch(State(state): State<Serving>, request: Request) -> Respons
     }
 }
 
-async fn pinned(state: Serving, mut request: Request) -> anyhow::Result<Response> {
+async fn pinned(state: Serving, request: Request) -> anyhow::Result<Response> {
+    pinned_with_selection_budget(state, request, Duration::from_secs(8)).await
+}
+
+async fn pinned_with_selection_budget(
+    state: Serving,
+    mut request: Request,
+    selection_budget: Duration,
+) -> anyhow::Result<Response> {
     let parts: Vec<_> = request.uri().path().trim_matches('/').split('/').collect();
     if request.method() == axum::http::Method::POST && matches!(parts.as_slice(), ["tx", _, "sync"])
     {
@@ -383,54 +391,84 @@ async fn pinned(state: Serving, mut request: Request) -> anyhow::Result<Response
     }
     // READ COMMITTED deliberately rechecks the selector after acquiring a bank
     // lock. A stale snapshot must never pin a bank that has since been reused.
-    let (mut tx, row, bank, index, generation, sequence) = loop {
-        let mut tx = state.canonical.begin().await?;
-        sqlx::query("SET LOCAL lock_timeout='2s'")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(73421001)")
-            .execute(&mut *tx)
-            .await?;
-        let row = sqlx::query("SELECT bank,generation,sequence,reorg_epoch,ready,checkpoint_ms FROM shadow_v2.serving")
+    let wait_for_publication = matches!(
+        request.method(),
+        &axum::http::Method::GET | &axum::http::Method::HEAD
+    );
+    // One deadline includes pool acquisition, lock acquisition, queries and waits.
+    let selection_deadline = tokio::time::Instant::now() + selection_budget;
+    let selection = async {
+        loop {
+            let mut tx = state.canonical.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout='2s'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(73421001)")
+                .execute(&mut *tx)
+                .await?;
+            let row = sqlx::query("SELECT bank,generation,sequence,reorg_epoch,ready,checkpoint_ms FROM shadow_v2.serving")
             .fetch_one(&mut *tx).await?;
-        if !row.get::<bool, _>("ready") {
-            return Ok(unavailable("serving_generation_not_ready"));
-        }
-        let bank = row
-            .get::<Option<String>, _>("bank")
-            .ok_or_else(|| anyhow::anyhow!("no active bank"))?;
-        let index = match bank.as_str() {
-            "a" => 0,
-            "b" => 1,
-            _ => anyhow::bail!("invalid bank"),
-        };
-        let generation: i64 = row.get("generation");
-        let sequence: i64 = row.get("sequence");
-        // Never wait on a builder while holding the reorg read pin: a queued
-        // exclusive reorg lock would otherwise form a three-party deadlock.
-        let pinned: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
-            .bind(73421003_i64 + index as i64)
+            if !row.get::<bool, _>("ready") {
+                tx.rollback().await?;
+                if wait_for_publication {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                return Ok::<_, anyhow::Error>(Err("serving_generation_not_ready"));
+            }
+            let bank = row
+                .get::<Option<String>, _>("bank")
+                .ok_or_else(|| anyhow::anyhow!("no active bank"))?;
+            let index = match bank.as_str() {
+                "a" => 0,
+                "b" => 1,
+                _ => anyhow::bail!("invalid bank"),
+            };
+            let generation: i64 = row.get("generation");
+            let sequence: i64 = row.get("sequence");
+            // Never wait on a builder while holding the reorg read pin: a queued
+            // exclusive reorg lock would otherwise form a three-party deadlock.
+            let pinned: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
+                .bind(73421003_i64 + index as i64)
+                .fetch_one(&mut *tx)
+                .await?;
+            let unchanged: bool = sqlx::query_scalar(
+                "SELECT ready AND bank=$1 AND generation=$2 AND sequence=$3 FROM shadow_v2.serving",
+            )
+            .bind(&bank)
+            .bind(generation)
+            .bind(sequence)
             .fetch_one(&mut *tx)
             .await?;
-        let unchanged: bool = sqlx::query_scalar(
-            "SELECT ready AND bank=$1 AND generation=$2 AND sequence=$3 FROM shadow_v2.serving",
-        )
-        .bind(&bank)
-        .bind(generation)
-        .bind(sequence)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !pinned || !unchanged {
-            tx.rollback().await?;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            continue;
-        }
-        let fresh: bool = sqlx::query_scalar("SELECT $1::bigint BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
+            if !pinned || !unchanged {
+                tx.rollback().await?;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            let fresh: bool = sqlx::query_scalar("SELECT $1::bigint BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
             .bind(row.get::<Option<i64>,_>("checkpoint_ms")).fetch_one(&mut *tx).await?;
-        if !fresh {
-            return Ok(unavailable("serving_snapshot_stale"));
+            if !fresh {
+                tx.rollback().await?;
+                if wait_for_publication {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                return Ok(Err("serving_snapshot_stale"));
+            }
+            return Ok(Ok((tx, row, bank, index, generation, sequence)));
         }
-        break (tx, row, bank, index, generation, sequence);
+    };
+    let selected = if wait_for_publication {
+        match tokio::time::timeout_at(selection_deadline, selection).await {
+            Ok(result) => result?,
+            Err(_) => return Ok(unavailable("serving_publication_timeout")),
+        }
+    } else {
+        selection.await?
+    };
+    let (mut tx, row, bank, index, generation, sequence) = match selected {
+        Ok(selected) => selected,
+        Err(reason) => return Ok(unavailable(reason)),
     };
     let mut response = state.banks[index].clone().oneshot(request).await?;
     let fresh: bool = sqlx::query_scalar(
