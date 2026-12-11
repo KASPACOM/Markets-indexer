@@ -169,7 +169,7 @@ class History(WorkerSplit):
         worker='history_test_'+suffix
         api='history_api_'+suffix
         self.c.execute('CREATE TABLE covenant_utxos(txid bytea)')
-        self.c.execute(sql.SQL('CREATE ROLE {} NOLOGIN').format(sql.Identifier(api)))
+        self.c.execute(sql.SQL('CREATE ROLE {} NOLOGIN NOINHERIT').format(sql.Identifier(api)))
         try:
             instance=self.scalar('SELECT instance_id::text FROM shadow_v2.identity')
             provision(self.c,instance,worker,api,secrets.token_urlsafe(24))

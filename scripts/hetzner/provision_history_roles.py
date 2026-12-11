@@ -26,6 +26,10 @@ def provision(conn, instance, worker, api, password):
     conn.execute(sql.SQL('GRANT CONNECT ON DATABASE {} TO {}').format(sql.Identifier(database), sql.Identifier(worker)))
     conn.execute(sql.SQL('GRANT markets_history_worker TO {}').format(sql.Identifier(worker)))
     conn.execute(sql.SQL('GRANT markets_history_observer TO {}').format(sql.Identifier(api)))
+    # The deployed queue login is NOINHERIT. Grant this narrow read capability
+    # directly rather than changing inheritance for all its existing roles.
+    conn.execute(sql.SQL('GRANT USAGE ON SCHEMA shadow_v2 TO {}').format(sql.Identifier(api)))
+    conn.execute(sql.SQL('GRANT EXECUTE ON FUNCTION shadow_v2.history_status() TO {}').format(sql.Identifier(api)))
 
 
 def main():
