@@ -201,6 +201,55 @@ class History(WorkerSplit):
         self.enqueue();self.c.execute("UPDATE shadow_v2.history_control SET mode='disabled'")
         self.assertEqual(self.claim(),[])
 
+    def test_migration_rejects_an_administrator_who_is_not_canonical_owner(self):
+        import uuid
+        from psycopg import sql
+        role='history_admin_'+uuid.uuid4().hex
+        self.c.execute(sql.SQL('CREATE ROLE {} NOLOGIN SUPERUSER').format(sql.Identifier(role)))
+        try:
+            self.c.execute(sql.SQL('SET ROLE {}').format(sql.Identifier(role)))
+            with self.assertRaisesRegex(psycopg.Error,'canonical table owner'):
+                self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/012_independent_history.sql').read_text())
+        finally:
+            self.c.execute('RESET ROLE')
+            self.c.execute(sql.SQL('DROP ROLE {}').format(sql.Identifier(role)))
+        self.assertEqual(self.scalar("SELECT pg_get_userbyid(relowner)=current_user FROM pg_class WHERE oid='shadow_v2.history_jobs'::regclass"),True)
+
+    def test_decoder_change_fences_old_proofs_and_keeps_committed_receipts(self):
+        for n in range(1,4):self.enqueue(n)
+        (prepared,prepared_epoch),(leased,lease_epoch)=self.claim()
+        self.assertTrue(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{\"proof\":1}','{\"state\":1}',0)",(prepared,prepared_epoch)))
+        completed,completed_epoch=self.claim()[0]
+        epoch,plan=self.begin()
+        self.finish(epoch,plan)
+        self.c.execute("INSERT INTO shadow_v2.history_receipts(job_id,plan_id,evidence_digest) VALUES(%s,%s,'committed')",(completed,plan))
+        self.c.execute("UPDATE shadow_v2.history_jobs SET state='complete' WHERE id=%s",(completed,))
+        receipt=self.scalar('SELECT to_jsonb(r) FROM shadow_v2.history_receipts r WHERE job_id=%s',(completed,))
+        complete_job=self.scalar('SELECT to_jsonb(j) FROM shadow_v2.history_jobs j WHERE id=%s',(completed,))
+        self.assertGreater(self.scalar('SELECT retained_bytes FROM shadow_v2.history_control'),0)
+        self.scalar("SELECT shadow_v2.history_set_decoder('next-decoder')")
+        self.assertEqual(self.scalar('SELECT retained_bytes FROM shadow_v2.history_control'),0)
+        self.assertEqual(self.scalar('SELECT mode FROM shadow_v2.history_control'),'disabled')
+        for job,old_epoch in [(prepared,prepared_epoch),(leased,lease_epoch)]:
+            self.assertTrue(self.scalar("SELECT state='superseded' AND evidence IS NULL AND affected IS NULL AND evidence_digest IS NULL AND lease_owner IS NULL AND lease_until IS NULL AND lease_epoch>%s FROM shadow_v2.history_jobs WHERE id=%s",(old_epoch,job)))
+            self.assertFalse(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",(job,old_epoch)))
+        self.assertEqual(self.scalar('SELECT to_jsonb(r) FROM shadow_v2.history_receipts r WHERE job_id=%s',(completed,)),receipt)
+        self.assertEqual(self.scalar('SELECT to_jsonb(j) FROM shadow_v2.history_jobs j WHERE id=%s',(completed,)),complete_job)
+        # A repeat migration with the same decoder must preserve active mode.
+        self.c.execute("UPDATE shadow_v2.history_control SET mode='prepare'")
+        self.scalar("SELECT shadow_v2.history_set_decoder('next-decoder')")
+        self.assertEqual(self.scalar('SELECT mode FROM shadow_v2.history_control'),'prepare')
+        self.scalar("SELECT shadow_v2.history_discover('next-decoder',16)")
+        self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_jobs WHERE decoder_revision='next-decoder'"),3)
+
+    def test_workers_and_observers_cannot_change_approved_decoder(self):
+        for role in ['markets_history_worker','markets_history_observer']:
+            self.c.execute('SET ROLE '+role)
+            try:
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    self.scalar("SELECT shadow_v2.history_set_decoder('unapproved')")
+            finally:self.c.execute('RESET ROLE')
+
 # Keep the fixture helpers, not its inherited tests.
 for name in dir(WorkerSplit):
     if name.startswith('test_') and name not in History.__dict__:

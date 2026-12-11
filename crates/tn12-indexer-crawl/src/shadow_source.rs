@@ -1009,6 +1009,36 @@ mod tests {
         );
         bytes
     }
+    #[tokio::test]
+    async fn handshake_distinguishes_unsynced_source_from_wrong_network() {
+        for (network,synced,expected) in [
+            ("testnet-10",false,"source_unavailable"),
+            ("mainnet",true,"network mismatch"),
+            ("mainnet",false,"network mismatch"),
+        ] {
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url=format!("ws://{}",listener.local_addr().unwrap());
+            let task=tokio::spawn(async move {
+                let (stream,_)=listener.accept().await.unwrap();
+                let mut socket=tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Message::Binary(bytes)=socket.next().await.unwrap().unwrap() else { panic!("expected RPC request") };
+                let mut wire=bytes.as_slice();
+                let header=BorshReqHeader::<RpcApiOps,u64>::deserialize(&mut wire).unwrap();
+                assert_eq!(header.op,RpcApiOps::GetServerInfo);
+                let mut status=info(network);
+                status.is_synced=synced;
+                socket.send(Message::Binary(response(header.id.unwrap(),header.op,Serializable(status)))).await.unwrap();
+            });
+            let error=match ShadowSource::connect(&url,"testnet-10").await {
+                Ok(_)=>panic!("invalid source was accepted"),
+                Err(error)=>format!("{error:#}"),
+            };
+            assert!(error.contains(expected),"{error}");
+            if network=="testnet-10" { assert!(!error.contains("mismatch")); }
+            task.await.unwrap();
+        }
+    }
+
     #[test]
     fn shadow_hydration_admission_is_bounded_before_fetch() {
         let mut queue = VecDeque::new();

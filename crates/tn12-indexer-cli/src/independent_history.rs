@@ -60,6 +60,19 @@ fn failure_kind(error: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
+mod failure_tests {
+    use super::failure_kind;
+
+    #[test]
+    fn availability_context_does_not_hide_network_or_output_integrity() {
+        assert_eq!(failure_kind("history source_unavailable: shadow source_unavailable: node is unsynced"), "source_unavailable");
+        assert_eq!(failure_kind("history source_unavailable: connection refused"), "source_unavailable");
+        assert_eq!(failure_kind("history source_unavailable: shadow source network mismatch"), "integrity");
+        assert_eq!(failure_kind("history source_unavailable: history integrity: current output differs"), "integrity");
+    }
+}
+
 async fn prepare_one(
     pool: &PgPool,
     writer: &PgPersister,
