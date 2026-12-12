@@ -478,3 +478,37 @@ async fn display_rollout_is_disabled_by_default(pool: PgPool) {
         .unwrap()
         .contains("display_reads_disabled"));
 }
+
+#[sqlx::test(migrations = false)]
+async fn display_crossing_thirty_seconds_in_handler_is_rejected(pool: PgPool) {
+    let mut state = display_fixture(&pool, 28_000).await;
+    state.banks[0] = Router::new().route(
+        "/covenants",
+        get(|| async {
+            tokio::time::sleep(Duration::from_millis(2200)).await;
+            "expired data must not escape"
+        }),
+    );
+    let response = pinned(state, display_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[sqlx::test(migrations = false)]
+async fn display_crossing_five_seconds_requires_fresh_source_proof(pool: PgPool) {
+    let mut state = display_fixture(&pool, 3_000).await;
+    sqlx::query(
+        "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '6 seconds'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    state.banks[0] = Router::new().route(
+        "/covenants",
+        get(|| async {
+            tokio::time::sleep(Duration::from_millis(2200)).await;
+            "unverified data must not escape"
+        }),
+    );
+    let response = pinned(state, display_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
