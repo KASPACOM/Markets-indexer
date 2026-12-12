@@ -1,4 +1,5 @@
 //! Pin a verified bank for the complete request, including every pooled query.
+use crate::read_policy::{ReadMetrics, ReadPolicy};
 use axum::{
     extract::{Request, State},
     http::{HeaderValue, StatusCode},
@@ -18,6 +19,8 @@ pub struct Serving {
     admission: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
     sync: Option<SplitSync>,
+    display_reads: bool,
+    freshness_metrics: Arc<ReadMetrics>,
 }
 
 impl Serving {
@@ -28,7 +31,13 @@ impl Serving {
             admission: Arc::new(Semaphore::new(4)),
             waiting: Arc::new(Semaphore::new(32)),
             sync: None,
+            display_reads: false,
+            freshness_metrics: Arc::new(ReadMetrics::default()),
         }
+    }
+    pub fn with_display_reads(mut self, enabled: bool) -> Self {
+        self.display_reads = enabled;
+        self
     }
     pub fn with_sync_banks(mut self, banks: [PgPool; 2]) -> Self {
         self.sync = Some(SplitSync {
@@ -341,7 +350,13 @@ fn unavailable(reason: &str) -> Response {
 }
 
 pub async fn dispatch(State(state): State<Serving>, request: Request) -> Response {
-    dispatch_with_budget(state, request, Duration::from_secs(10)).await
+    let policy = ReadPolicy::parse(request.method(), request.uri().path(), request.headers()).ok();
+    let metrics = state.freshness_metrics.clone();
+    let response = dispatch_with_budget(state, request, Duration::from_secs(10)).await;
+    if let Some(policy) = policy {
+        metrics.observe(policy, &response);
+    }
+    response
 }
 
 async fn dispatch_with_budget(state: Serving, request: Request, budget: Duration) -> Response {
@@ -388,6 +403,16 @@ async fn pinned_with_selection_budget(
     mut request: Request,
     selection_budget: Duration,
 ) -> anyhow::Result<Response> {
+    let policy = match ReadPolicy::parse(request.method(), request.uri().path(), request.headers())
+    {
+        Ok(policy) => policy,
+        Err(reason) => {
+            return Ok((StatusCode::BAD_REQUEST, Json(json!({"error":reason}))).into_response())
+        }
+    };
+    if policy == ReadPolicy::Display && !state.display_reads {
+        return Ok(unavailable("display_reads_disabled"));
+    }
     let parts: Vec<_> = request.uri().path().trim_matches('/').split('/').collect();
     if request.method() == axum::http::Method::POST && matches!(parts.as_slice(), ["tx", _, "sync"])
     {
@@ -407,30 +432,56 @@ async fn pinned_with_selection_budget(
         return Ok(Json(json!({"live":true})).into_response());
     }
     if request.uri().path() == "/health/history" {
-        let installed: bool = sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL").fetch_one(&state.canonical).await?;
+        let installed: bool =
+            sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL")
+                .fetch_one(&state.canonical)
+                .await?;
         let value: Value = if installed {
-            sqlx::query_scalar("SELECT shadow_v2.history_status()").fetch_one(&state.canonical).await?
-        } else { json!({"mode":"not_installed","coverageStatus":"incomplete"}) };
+            sqlx::query_scalar("SELECT shadow_v2.history_status()")
+                .fetch_one(&state.canonical)
+                .await?
+        } else {
+            json!({"mode":"not_installed","coverageStatus":"incomplete"})
+        };
         return Ok(Json(value).into_response());
     }
     if request.uri().path() == "/metrics" {
-        let row = sqlx::query("SELECT c.checkpoint_score,c.revision,c.epoch,extract(epoch FROM clock_timestamp()-c.source_checked_at)::float8 AS source_age,s.sequence,s.checkpoint_score AS serving_score,(s.ready AND s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) AS ready,s.generation FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s")
+        let row = sqlx::query("SELECT c.checkpoint_score,c.revision,c.epoch,extract(epoch FROM clock_timestamp()-c.source_checked_at)::float8 AS source_age,s.sequence,s.checkpoint_score AS serving_score,(s.ready AND NOT s.invalidation_pending AND s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-30000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) AS ready,s.generation FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s")
             .fetch_one(&state.canonical).await?;
-        let installed: bool = sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL").fetch_one(&state.canonical).await?;
+        let installed: bool =
+            sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL")
+                .fetch_one(&state.canonical)
+                .await?;
         let history: String = if installed {
-            let status: Value = sqlx::query_scalar("SELECT shadow_v2.history_status()").fetch_one(&state.canonical).await?;
+            let status: Value = sqlx::query_scalar("SELECT shadow_v2.history_status()")
+                .fetch_one(&state.canonical)
+                .await?;
             let mut metrics = format!("shadow_history_retained_bytes {}\nshadow_history_committed_total {}\nshadow_history_oldest_eligible_seconds {}\n",
                 status["retainedBytes"].as_i64().unwrap_or(0),status["committed"].as_i64().unwrap_or(0),status["oldestEligibleAgeSeconds"].as_f64().unwrap_or(0.0));
-            for name in ["pending","preparing","prepared","retry","needs_review","complete","superseded"] {
-                metrics.push_str(&format!("shadow_history_jobs{{state=\"{}\"}} {}\n",name,status["states"][name].as_i64().unwrap_or(0)));
+            for name in [
+                "pending",
+                "preparing",
+                "prepared",
+                "retry",
+                "needs_review",
+                "complete",
+                "superseded",
+            ] {
+                metrics.push_str(&format!(
+                    "shadow_history_jobs{{state=\"{}\"}} {}\n",
+                    name,
+                    status["states"][name].as_i64().unwrap_or(0)
+                ));
             }
             metrics
-        } else { "shadow_history_installed 0\n".into() };
+        } else {
+            "shadow_history_installed 0\n".into()
+        };
         return Ok(([("content-type","text/plain; version=0.0.4")],format!(
             "shadow_ready {}\nshadow_checkpoint_blue_score {}\nshadow_source_age_seconds {}\nshadow_generation {}\nshadow_epoch {}\nshadow_revision {}\nshadow_serving_checkpoint_blue_score {}\nshadow_projection_sequence {}\n",
             u8::from(row.get::<bool,_>("ready")),row.get::<Option<i64>,_>("checkpoint_score").unwrap_or(0),
             row.get::<Option<f64>,_>("source_age").unwrap_or(-1.0),row.get::<i64,_>("generation"),row.get::<i64,_>("epoch"),
-            row.get::<i64,_>("revision"),row.get::<Option<i64>,_>("serving_score").unwrap_or(0),row.get::<i64,_>("sequence"))+&history).into_response());
+            row.get::<i64,_>("revision"),row.get::<Option<i64>,_>("serving_score").unwrap_or(0),row.get::<i64,_>("sequence"))+&history+&state.freshness_metrics.render()).into_response());
     }
     // READ COMMITTED deliberately rechecks the selector after acquiring a bank
     // lock. A stale snapshot must never pin a bank that has since been reused.
@@ -441,6 +492,7 @@ async fn pinned_with_selection_budget(
     // Data reads can use a consistent published snapshot regardless of its age.
     // Health and mutation paths retain their existing freshness requirement.
     let allow_lagged_read = wait_for_publication
+        && policy != ReadPolicy::Strict
         && !matches!(request.uri().path(), "/health" | "/health/live" | "/readyz");
     // One deadline includes pool acquisition, lock acquisition, queries and waits.
     let selection_deadline = tokio::time::Instant::now() + selection_budget;
@@ -453,7 +505,7 @@ async fn pinned_with_selection_budget(
             sqlx::query("SELECT pg_advisory_xact_lock_shared(73421001)")
                 .execute(&mut *tx)
                 .await?;
-            let row = sqlx::query("SELECT bank,generation,sequence,reorg_epoch,ready,checkpoint_ms FROM shadow_v2.serving")
+            let row = sqlx::query("SELECT bank,generation,sequence,reorg_epoch,(ready AND NOT invalidation_pending) AS ready,checkpoint_ms FROM shadow_v2.serving")
             .fetch_one(&mut *tx).await?;
             if !row.get::<bool, _>("ready") {
                 tx.rollback().await?;
@@ -494,7 +546,7 @@ async fn pinned_with_selection_budget(
             }
             // Keep health/mutation freshness checks and reject invalid timestamps.
             // Ordinary reads do not wait for a newer checkpoint.
-            let max_selection_age_ms: i64 = if wait_for_publication { 4500 } else { 5000 };
+            let max_selection_age_ms: i64 = if wait_for_publication { 29_500 } else { 30_000 };
             let selectable: bool = sqlx::query_scalar("SELECT COALESCE($1::bigint > 0 AND $1 <= (extract(epoch FROM clock_timestamp())*1000)::bigint+1000 AND ($3::boolean OR $1 >= (extract(epoch FROM clock_timestamp())*1000)::bigint-$2),false)")
             .bind(row.get::<Option<i64>,_>("checkpoint_ms")).bind(max_selection_age_ms).bind(allow_lagged_read).fetch_one(&mut *tx).await?;
             if !selectable {
@@ -521,38 +573,38 @@ async fn pinned_with_selection_budget(
         Err(reason) => return Ok(unavailable(reason)),
     };
     let mut response = state.banks[index].clone().oneshot(request).await?;
-    let fresh: bool = sqlx::query_scalar(
-        "SELECT $1::bigint >= (extract(epoch FROM clock_timestamp())*1000)::bigint-5000",
-    )
-    .bind(row.get::<Option<i64>, _>("checkpoint_ms"))
-    .fetch_one(&mut *tx)
-    .await?;
-    if !fresh && !allow_lagged_read {
+    let checkpoint_ms: i64 = row.get("checkpoint_ms");
+    // Use one database clock sample for the decision and returned metadata.
+    let observed_age: i64 =
+        sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint-$1")
+            .bind(checkpoint_ms)
+            .fetch_one(&mut *tx)
+            .await?;
+    if observed_age < -1000 || (!allow_lagged_read && observed_age > 30_000) {
         return Ok(unavailable("serving_snapshot_stale"));
     }
-    let age_ms: Option<i64> = sqlx::query_scalar(
-        "SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint-$1::bigint",
-    )
-    .bind(row.get::<Option<i64>, _>("checkpoint_ms"))
-    .fetch_one(&mut *tx)
-    .await?;
+    let age_ms = observed_age.max(0);
+    for (name, value) in [
+        ("x-indexer-checkpoint-ms", checkpoint_ms),
+        ("x-indexer-age-ms", age_ms),
+        ("x-indexer-serving-age-ms", age_ms),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_str(&value.to_string())?);
+    }
+    response.headers_mut().insert(
+        "x-indexer-freshness",
+        HeaderValue::from_static(if age_ms > 30_000 { "updating" } else { "fresh" }),
+    );
+    response.headers_mut().insert(
+        "x-indexer-serving-freshness",
+        HeaderValue::from_static(if age_ms > 30_000 { "stale" } else { "fresh" }),
+    );
     response
         .headers_mut()
         .insert("cache-control", HeaderValue::from_static("no-store"));
-    response.headers_mut().insert(
-        "x-indexer-serving-freshness",
-        HeaderValue::from_static(match age_ms {
-            Some(age) if (-1000..=5000).contains(&age) => "fresh",
-            Some(age) if age > 5000 => "stale",
-            _ => "unknown",
-        }),
-    );
-    if let Some(age) = age_ms {
-        response.headers_mut().insert(
-            "x-indexer-serving-age-ms",
-            HeaderValue::from_str(&age.to_string())?,
-        );
-    }
+
     response.headers_mut().insert(
         "x-indexer-serving-generation",
         HeaderValue::from_str(&generation.to_string())?,
@@ -594,7 +646,7 @@ mod tests {
     use tokio::sync::Notify;
 
     async fn fixture(pool: &PgPool) {
-        sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(bank text,generation bigint,sequence bigint,reorg_epoch bigint,ready boolean,checkpoint_ms bigint); INSERT INTO shadow_v2.serving VALUES('a',1,1,0,true,(extract(epoch FROM clock_timestamp())*1000)::bigint)")
+        sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(bank text,generation bigint,sequence bigint,reorg_epoch bigint,ready boolean,checkpoint_ms bigint,invalidation_pending boolean NOT NULL DEFAULT false); INSERT INTO shadow_v2.serving(bank,generation,sequence,reorg_epoch,ready,checkpoint_ms) VALUES('a',1,1,0,true,(extract(epoch FROM clock_timestamp())*1000)::bigint)")
             .execute(pool).await.unwrap();
     }
 
