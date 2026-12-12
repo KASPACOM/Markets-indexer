@@ -761,7 +761,7 @@ mod tests {
         let state = Serving::new(pool.clone(), [Router::new(), Router::new()]);
         assert_eq!(
             pinned(state, request()).await.unwrap().status(),
-            StatusCode::NOT_FOUND
+            StatusCode::SERVICE_UNAVAILABLE
         );
         // Completed actions cannot escape any evidence or reorg boundary.
         for (invalid,restore) in [
