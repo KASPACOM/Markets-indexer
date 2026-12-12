@@ -7,7 +7,7 @@ use sqlx::{Connection, PgConnection};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 async fn fixture(pool: &PgPool) {
-    sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(bank text,generation bigint,sequence bigint,reorg_epoch bigint,ready boolean,invalidation_pending boolean DEFAULT false,checkpoint_ms bigint); INSERT INTO shadow_v2.serving VALUES('a',1,1,0,false,false,(extract(epoch FROM clock_timestamp())*1000)::bigint)")
+    sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(bank text,generation bigint,sequence bigint,reorg_epoch bigint,ready boolean,checkpoint_ms bigint,invalidation_pending boolean NOT NULL DEFAULT false); INSERT INTO shadow_v2.serving(bank,generation,sequence,reorg_epoch,ready,checkpoint_ms) VALUES('a',1,1,0,false,(extract(epoch FROM clock_timestamp())*1000)::bigint)")
         .execute(pool).await.unwrap();
 }
 
@@ -114,7 +114,12 @@ async fn unpublished_read_waits_and_recovery_can_publish(pool: PgPool) {
 #[sqlx::test(migrations = false)]
 async fn published_lagged_reads_return_data_without_waiting(pool: PgPool) {
     fixture(&pool).await;
-    for (age, expected) in [(4700_i64, "fresh"), (19000, "stale"), (3600000, "stale")] {
+    for (age, expected) in [
+        (4700_i64, "fresh"),
+        (19000, "fresh"),
+        (31000, "stale"),
+        (3600000, "stale"),
+    ] {
         for method in ["GET", "HEAD"] {
             sqlx::query("UPDATE shadow_v2.serving SET ready=true,bank='b',checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint-$1")
                 .bind(age).execute(&pool).await.unwrap();
@@ -159,7 +164,7 @@ async fn head_uses_the_same_publication_fence(pool: PgPool) {
 #[sqlx::test(migrations = false)]
 async fn stale_health_still_reports_unavailable(pool: PgPool) {
     fixture(&pool).await;
-    sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=checkpoint_ms-19000")
+    sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=checkpoint_ms-31000")
         .execute(&pool)
         .await
         .unwrap();
@@ -386,7 +391,7 @@ async fn expiry_during_handler_returns_data_and_does_not_repeat_the_handler(pool
                 let calls = calls.clone();
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(5100)).await;
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
                     "old"
                 }
             }
@@ -394,7 +399,7 @@ async fn expiry_during_handler_returns_data_and_does_not_repeat_the_handler(pool
     );
     let state = Serving::new(pool.clone(), [route.clone(), route]);
     for (policy,status) in [("last-verified",StatusCode::OK),("current",StatusCode::SERVICE_UNAVAILABLE)] {
-        sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint-29000").execute(&pool).await.unwrap();
         let mut req=read("GET");
         req.headers_mut().insert("x-indexer-read-consistency",HeaderValue::from_static(policy));
         let before=calls.load(Ordering::SeqCst);
@@ -452,4 +457,153 @@ async fn deadline_includes_recovery_lock_acquisition(pool: PgPool) {
     assert!(start.elapsed() < Duration::from_secs(1));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     barrier.commit().await.unwrap();
+}
+
+async fn display_fixture(pool: &PgPool, age: i64) -> Serving {
+    fixture(pool).await;
+    sqlx::raw_sql("CREATE TABLE shadow_v2.control(direct_sync_verified boolean,direct_verified_epoch bigint,direct_verified_at timestamptz,source_checked_at timestamptz); INSERT INTO shadow_v2.control VALUES(true,0,clock_timestamp(),clock_timestamp())")
+        .execute(pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint-$1")
+        .bind(age).execute(pool).await.unwrap();
+    let bank = Router::new().route("/covenants", get(|| async { Json(json!([{"id":"kept"}])) }));
+    Serving::new(pool.clone(), [bank.clone(), bank]).with_display_reads(true)
+}
+fn display_request() -> Request {
+    Request::builder()
+        .uri("/covenants")
+        .header("x-indexer-read-policy", "display")
+        .body(Body::empty())
+        .unwrap()
+}
+#[sqlx::test(migrations = false)]
+async fn display_and_default_reads_keep_old_data_but_explicit_strict_waits(pool: PgPool) {
+    let state = display_fixture(&pool, 3_600_000).await;
+    for policy in [None, Some("display"), Some("strict")] {
+        let mut req = Request::builder().uri("/covenants");
+        if let Some(policy) = policy {
+            req = req.header("x-indexer-read-policy", policy);
+        }
+        let response = pinned_with_selection_budget(
+            state.clone(),
+            req.body(Body::empty()).unwrap(),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        if policy == Some("strict") {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-indexer-freshness"], "updating");
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+    }
+    sqlx::query("UPDATE shadow_v2.serving SET checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint-19000").execute(&pool).await.unwrap();
+    let strict = Request::builder()
+        .uri("/covenants")
+        .header("x-indexer-read-policy", "strict")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        pinned(state, strict).await.unwrap().status(),
+        StatusCode::OK
+    );
+}
+#[sqlx::test(migrations = false)]
+async fn display_reads_keep_invalidation_and_readiness_fences(pool: PgPool) {
+    let state = display_fixture(&pool, 3_600_000).await;
+    for (change, restore) in [
+        (
+            "UPDATE shadow_v2.serving SET invalidation_pending=true",
+            "UPDATE shadow_v2.serving SET invalidation_pending=false",
+        ),
+        (
+            "UPDATE shadow_v2.serving SET ready=false",
+            "UPDATE shadow_v2.serving SET ready=true",
+        ),
+    ] {
+        sqlx::query(change).execute(&pool).await.unwrap();
+        let response = pinned_with_selection_budget(
+            state.clone(),
+            display_request(),
+            Duration::from_millis(75),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{change}"
+        );
+        sqlx::query(restore).execute(&pool).await.unwrap();
+    }
+}
+#[sqlx::test(migrations = false)]
+async fn display_source_age_is_informational_and_does_not_repeat_handler(pool: PgPool) {
+    let mut state = display_fixture(&pool, 3_600_000).await;
+    let writer = pool.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    state.banks[0]=Router::new().route("/covenants",get(move || {
+        let writer=writer.clone(); let calls=calls.clone();
+        async move {
+            calls.fetch_add(1,Ordering::SeqCst);
+            sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '1 hour'").execute(&writer).await.unwrap();
+            "verified published data"
+        }
+    }));
+    let response = pinned(state, display_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(observed.load(Ordering::SeqCst), 1);
+}
+#[sqlx::test(migrations = false)]
+async fn display_rollout_is_disabled_by_default(pool: PgPool) {
+    let state = display_fixture(&pool, 1000).await.with_display_reads(false);
+    let response = pinned(state, display_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert!(std::str::from_utf8(&body)
+        .unwrap()
+        .contains("display_reads_disabled"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn display_crossing_thirty_seconds_in_handler_returns_data(pool: PgPool) {
+    let mut state = display_fixture(&pool, 28_000).await;
+    state.banks[0] = Router::new().route(
+        "/covenants",
+        get(|| async {
+            tokio::time::sleep(Duration::from_millis(2200)).await;
+            "verified published data"
+        }),
+    );
+    let response = pinned(state, display_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-indexer-freshness"], "updating");
+}
+
+#[sqlx::test(migrations = false)]
+async fn explicit_strict_read_crossing_thirty_seconds_is_rejected(pool: PgPool) {
+    let mut state = display_fixture(&pool, 28_000).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    state.banks[0] = Router::new().route(
+        "/covenants",
+        get(move || {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(2200)).await;
+                "expired strict data must not escape"
+            }
+        }),
+    );
+    let strict = Request::builder()
+        .uri("/covenants")
+        .header("x-indexer-read-policy", "strict")
+        .body(Body::empty())
+        .unwrap();
+    let response = pinned(state, strict).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(observed.load(Ordering::SeqCst), 1);
 }
