@@ -64,15 +64,87 @@ class ForeignKeyImpact(unittest.TestCase):
                         serving.verify_constraints(self.c,proof)
         self.assertEqual(self.c.execute('SELECT count(*) AS n FROM parent').fetchone()['n'],1)
 
-    def test_child_write_is_fully_validated_including_nullable_key(self):
+    def test_child_write_is_proven_including_nullable_key(self):
         proof=self.proof()
         self.apply(proof,'child',{'id':1,'parent_id':1},{'id':1,'parent_id':None})
-        self.assertEqual(len(self.required(proof)),1)
+        self.assertEqual(self.required(proof),[])
         serving.verify_constraints(self.c,proof)
         proof=self.proof()
         self.apply(proof,'child',{'id':1,'parent_id':None},{'id':1,'parent_id':999})
         with self.assertRaises(psycopg.errors.ForeignKeyViolation):
             serving.verify_constraints(self.c,proof)
+
+    def test_child_inserts_and_updates_preserve_constraint_identity(self):
+        proof=self.proof()
+        self.apply(proof,'parent',None,{'id':2,'value':'second'})
+        self.apply(proof,'child',None,{'id':2,'parent_id':1})
+        self.apply(proof,'child',{'id':1,'parent_id':1},{'id':1,'parent_id':2})
+        before=fk.catalog(self.c)
+        self.assertEqual(self.required(proof),[])
+        serving.verify_constraints(self.c,proof)
+        self.assertEqual(fk.catalog(self.c),before)
+        serving.verify_constraints(self.c)
+
+    def test_orphan_insert_and_validation_ddl_roll_back_together(self):
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            with self.c.transaction():
+                proof=self.proof()
+                self.apply(proof,'child',None,{'id':2,'parent_id':404})
+                self.assertEqual(len(self.required(proof)),1)
+                serving.verify_constraints(self.c,proof)
+        self.assertIsNone(self.c.execute('SELECT id FROM child WHERE id=2').fetchone())
+        serving.verify_constraints(self.c)
+
+    def test_transient_orphan_deleted_before_validation_uses_full_fallback(self):
+        proof=self.proof()
+        self.apply(proof,'child',None,{'id':2,'parent_id':404})
+        self.apply(proof,'child',{'id':2,'parent_id':404},None)
+        self.assertEqual(len(self.required(proof)),1)
+        serving.verify_constraints(self.c,proof)
+
+    def test_composite_child_keys_use_all_columns_and_simple_null_semantics(self):
+        self.c.execute('CREATE TABLE pair(a bigint,b integer,PRIMARY KEY(a,b)); CREATE TABLE pair_child(id integer PRIMARY KEY,a bigint,b integer,FOREIGN KEY(a,b) REFERENCES pair MATCH SIMPLE)')
+        self.c.execute('INSERT INTO pair VALUES(1,2),(2,1)')
+        proof=self.proof()
+        self.apply(proof,'pair_child',None,{'id':1,'a':1,'b':2})
+        self.apply(proof,'pair_child',None,{'id':2,'a':404,'b':None})
+        self.assertEqual(self.required(proof),[])
+        serving.verify_constraints(self.c,proof)
+        serving.verify_constraints(self.c)
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            with self.c.transaction():
+                proof=self.proof()
+                self.apply(proof,'pair_child',None,{'id':3,'a':1,'b':1})
+                serving.verify_constraints(self.c,proof)
+
+    def test_child_key_byte_budget_and_repeated_key_bound(self):
+        proof=self.proof()
+        for i in range(fk.MAX_KEYS+1):
+            proof.observe('child',None,{'id':i,'parent_id':1})
+        self.assertTrue(proof.complete)
+        self.assertEqual(self.required(proof),[])
+        with patch.object(fk,'MAX_KEY_BYTES',1):
+            proof=self.proof()
+            proof.observe('child',None,{'id':2,'parent_id':1})
+        self.assertFalse(proof.complete)
+        self.assertEqual(len(self.required(proof)),1)
+
+    def test_changed_child_and_removed_parent_cannot_escape_validation(self):
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            with self.c.transaction():
+                proof=self.proof()
+                self.apply(proof,'child',None,{'id':2,'parent_id':1})
+                self.apply(proof,'parent',{'id':1,'value':'a'},None)
+                serving.verify_constraints(self.c,proof)
+
+    def test_child_missing_fields_and_key_budget_fall_back(self):
+        for configure in (
+            lambda p:p.observe('child',None,{'id':2}),
+            lambda p:[p.observe('child',None,{'id':i,'parent_id':i}) for i in range(fk.MAX_KEYS+1)],
+        ):
+            proof=self.proof();configure(proof)
+            self.assertFalse(proof.complete)
+            self.assertEqual(len(self.required(proof)),1)
 
     def test_new_projection_effects_include_cascades_and_fk_errors(self):
         proof=self.proof()
@@ -82,7 +154,7 @@ class ForeignKeyImpact(unittest.TestCase):
         self.c.execute('UPDATE serving_v2.bank SET capture_projection=false')
         fk.capture_projection_effects(self.c,proof,cursor)
         self.assertTrue({'parent','child'} <= proof.children)
-        self.assertEqual(len(self.required(proof)),1)
+        self.assertEqual(self.required(proof),[])
         serving.verify_constraints(self.c,proof)
         serving.reverse_projection(self.c)
         serving.verify_constraints(self.c)
@@ -98,7 +170,7 @@ class ForeignKeyImpact(unittest.TestCase):
         self.c.execute('UPDATE serving_v2.bank SET capture_projection=false')
         fk.capture_projection_effects(self.c,proof,cursor)
         self.assertEqual(proof.children,{'child'})
-        self.assertEqual(len(self.required(proof)),1)
+        self.assertEqual(self.required(proof),[])
         serving.verify_constraints(self.c,proof)
 
     def test_missing_fields_and_budgets_fall_back_to_full_validation(self):
@@ -162,6 +234,10 @@ class ForeignKeyImpact(unittest.TestCase):
             self.c.execute(f'INSERT INTO {name} VALUES(%s)',(value,))
             self.c.execute(f'INSERT INTO {name}_child VALUES(1,%s)',(value,))
             before=self.c.execute(f'SELECT to_jsonb(p) AS value FROM {name} p').fetchone()['value']
+            child=self.c.execute(f'SELECT to_jsonb(p) AS value FROM {name}_child p').fetchone()['value']
+            proof=self.proof();proof.observe(name+'_child',None,child)
+            self.assertEqual(self.required(proof),[])
+            serving.verify_constraints(self.c,proof)
             proof=self.proof()
             proof.observe(name,before,None)
             self.assertTrue(any(r['child_table']==name+'_child' for r in self.required(proof)))
