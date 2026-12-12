@@ -432,9 +432,10 @@ impl ShadowSource {
             )
             .await?;
         ensure!(
-            info.0.network_id.to_string() == network && info.0.is_synced,
-            "shadow source network mismatch or unsynced"
+            info.0.network_id.to_string() == network,
+            "shadow source network mismatch"
         );
+        ensure!(info.0.is_synced, "shadow source_unavailable: node is unsynced");
         Ok(source)
     }
 

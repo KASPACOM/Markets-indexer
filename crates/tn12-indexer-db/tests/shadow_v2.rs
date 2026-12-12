@@ -933,6 +933,7 @@ async fn independent_history_fixture(pool: &PgPool) -> (PgPersister,i64) {
     sqlx::query("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001')").execute(&mut *tx).await.unwrap();
     sqlx::query("UPDATE shadow_v2.control SET seed_manifest='{\"decoder_revision\":\"fixture\"}'").execute(&mut *tx).await.unwrap();
     sqlx::raw_sql(include_str!("../shadow-migrations/003_worker_split.sql")).execute(&mut *tx).await.unwrap();
+    sqlx::raw_sql(include_str!("../shadow-migrations/003_tx_sync.sql")).execute(&mut *tx).await.unwrap();
     sqlx::raw_sql(include_str!("../shadow-migrations/008_split_direct.sql")).execute(&mut *tx).await.unwrap();
     sqlx::raw_sql(include_str!("../shadow-migrations/012_independent_history.sql")).execute(&mut *tx).await.unwrap();
     sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=2000,direct_sync_verified=true,direct_verified_epoch=0,direct_verified_at=clock_timestamp(),source_checked_at=clock_timestamp()").execute(&mut *tx).await.unwrap();
