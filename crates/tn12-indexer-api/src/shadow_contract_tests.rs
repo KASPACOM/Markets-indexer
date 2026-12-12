@@ -1683,3 +1683,20 @@ async fn fresh_dev_sync_split_queues_on_canonical_and_pins_read_only_receipts(po
     }
     bank.close().await;
 }
+
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn source_freshness_header_ages_during_handler_without_rejecting_data(pool: PgPool) {
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,source_checked_at=clock_timestamp()-interval '59 seconds',checkpoint_hash=$1,checkpoint_score=10,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
+        .bind(vec![1u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
+    let app = Router::new().route("/utxos",get(|| async {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        Json(json!({"utxos":["published-output"]}))
+    })).layer(middleware::from_fn_with_state(shadow::ShadowApi::new(pool.clone()).unwrap(),shadow::fence));
+    let response = app.oneshot(Request::builder().uri("/utxos").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    assert_eq!(response.headers()["x-indexer-source-freshness"],"stale-or-unknown");
+    let body: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(),1024).await.unwrap()).unwrap();
+    assert_eq!(body,json!({"utxos":["published-output"]}));
+}

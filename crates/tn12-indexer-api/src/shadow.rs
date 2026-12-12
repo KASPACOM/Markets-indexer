@@ -337,12 +337,23 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         Err(_) => return unavailable(),
     }
     let mut response = next.run(request).await;
+    // Measure the pinned observation again after the handler, without discarding
+    // consistent data merely because time elapsed while it was being read.
+    let source_fresh_at_response: bool = match sqlx::query_scalar(
+        "SELECT COALESCE(extract(epoch FROM clock_timestamp()-$1::text::timestamptz) BETWEEN -5 AND 60,false)",
+    )
+    .bind(row.get::<Option<String>, _>("source_checked_at"))
+    .fetch_one(&mut *tx)
+    .await {
+        Ok(fresh) => fresh,
+        Err(_) => return unavailable(),
+    };
     response
         .headers_mut()
         .insert("cache-control", HeaderValue::from_static("no-store"));
     response.headers_mut().insert(
         "x-indexer-source-freshness",
-        HeaderValue::from_static(if source_fresh {
+        HeaderValue::from_static(if source_fresh_at_response {
             "fresh"
         } else {
             "stale-or-unknown"
