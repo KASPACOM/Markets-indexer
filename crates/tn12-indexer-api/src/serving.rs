@@ -407,25 +407,51 @@ async fn pinned_with_selection_budget(
         return Ok(Json(json!({"live":true})).into_response());
     }
     if request.uri().path() == "/health/history" {
-        let installed: bool = sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL").fetch_one(&state.canonical).await?;
+        let installed: bool =
+            sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL")
+                .fetch_one(&state.canonical)
+                .await?;
         let value: Value = if installed {
-            sqlx::query_scalar("SELECT shadow_v2.history_status()").fetch_one(&state.canonical).await?
-        } else { json!({"mode":"not_installed","coverageStatus":"incomplete"}) };
+            sqlx::query_scalar("SELECT shadow_v2.history_status()")
+                .fetch_one(&state.canonical)
+                .await?
+        } else {
+            json!({"mode":"not_installed","coverageStatus":"incomplete"})
+        };
         return Ok(Json(value).into_response());
     }
     if request.uri().path() == "/metrics" {
         let row = sqlx::query("SELECT c.checkpoint_score,c.revision,c.epoch,extract(epoch FROM clock_timestamp()-c.source_checked_at)::float8 AS source_age,s.sequence,s.checkpoint_score AS serving_score,(s.ready AND s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) AS ready,s.generation FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s")
             .fetch_one(&state.canonical).await?;
-        let installed: bool = sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL").fetch_one(&state.canonical).await?;
+        let installed: bool =
+            sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL")
+                .fetch_one(&state.canonical)
+                .await?;
         let history: String = if installed {
-            let status: Value = sqlx::query_scalar("SELECT shadow_v2.history_status()").fetch_one(&state.canonical).await?;
+            let status: Value = sqlx::query_scalar("SELECT shadow_v2.history_status()")
+                .fetch_one(&state.canonical)
+                .await?;
             let mut metrics = format!("shadow_history_retained_bytes {}\nshadow_history_committed_total {}\nshadow_history_oldest_eligible_seconds {}\n",
                 status["retainedBytes"].as_i64().unwrap_or(0),status["committed"].as_i64().unwrap_or(0),status["oldestEligibleAgeSeconds"].as_f64().unwrap_or(0.0));
-            for name in ["pending","preparing","prepared","retry","needs_review","complete","superseded"] {
-                metrics.push_str(&format!("shadow_history_jobs{{state=\"{}\"}} {}\n",name,status["states"][name].as_i64().unwrap_or(0)));
+            for name in [
+                "pending",
+                "preparing",
+                "prepared",
+                "retry",
+                "needs_review",
+                "complete",
+                "superseded",
+            ] {
+                metrics.push_str(&format!(
+                    "shadow_history_jobs{{state=\"{}\"}} {}\n",
+                    name,
+                    status["states"][name].as_i64().unwrap_or(0)
+                ));
             }
             metrics
-        } else { "shadow_history_installed 0\n".into() };
+        } else {
+            "shadow_history_installed 0\n".into()
+        };
         return Ok(([("content-type","text/plain; version=0.0.4")],format!(
             "shadow_ready {}\nshadow_checkpoint_blue_score {}\nshadow_source_age_seconds {}\nshadow_generation {}\nshadow_epoch {}\nshadow_revision {}\nshadow_serving_checkpoint_blue_score {}\nshadow_projection_sequence {}\n",
             u8::from(row.get::<bool,_>("ready")),row.get::<Option<i64>,_>("checkpoint_score").unwrap_or(0),
@@ -438,10 +464,10 @@ async fn pinned_with_selection_budget(
         request.method(),
         &axum::http::Method::GET | &axum::http::Method::HEAD
     );
-    // Data reads can use a consistent published snapshot regardless of its age.
-    // Health and mutation paths retain their existing freshness requirement.
-    let allow_lagged_read = wait_for_publication
-        && !matches!(request.uri().path(), "/health" | "/health/live" | "/readyz");
+    // Readiness measures a published bank's availability. Other consumers are
+    // strict unless they explicitly opt into an audited presentation route.
+    let allow_lagged_read = last_verified_browsing(&request)
+        || (wait_for_publication && request.uri().path() == "/readyz");
     // One deadline includes pool acquisition, lock acquisition, queries and waits.
     let selection_deadline = tokio::time::Instant::now() + selection_budget;
     let selection = async {
@@ -453,9 +479,9 @@ async fn pinned_with_selection_budget(
             sqlx::query("SELECT pg_advisory_xact_lock_shared(73421001)")
                 .execute(&mut *tx)
                 .await?;
-            let row = sqlx::query("SELECT bank,generation,sequence,reorg_epoch,ready,checkpoint_ms FROM shadow_v2.serving")
+            let row = sqlx::query("SELECT bank,generation,sequence,reorg_epoch,ready,invalidation_pending,checkpoint_ms FROM shadow_v2.serving")
             .fetch_one(&mut *tx).await?;
-            if !row.get::<bool, _>("ready") {
+            if !row.get::<bool, _>("ready") || row.get::<bool, _>("invalidation_pending") {
                 tx.rollback().await?;
                 if wait_for_publication {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -480,7 +506,7 @@ async fn pinned_with_selection_budget(
                 .fetch_one(&mut *tx)
                 .await?;
             let unchanged: bool = sqlx::query_scalar(
-                "SELECT ready AND bank=$1 AND generation=$2 AND sequence=$3 FROM shadow_v2.serving",
+                "SELECT ready AND NOT invalidation_pending AND bank=$1 AND generation=$2 AND sequence=$3 FROM shadow_v2.serving",
             )
             .bind(&bank)
             .bind(generation)
@@ -553,6 +579,12 @@ async fn pinned_with_selection_budget(
             HeaderValue::from_str(&age.to_string())?,
         );
     }
+    if let Some(checkpoint) = row.get::<Option<i64>, _>("checkpoint_ms") {
+        response.headers_mut().insert(
+            "x-indexer-serving-checkpoint-ms",
+            HeaderValue::from_str(&checkpoint.to_string())?,
+        );
+    }
     response.headers_mut().insert(
         "x-indexer-serving-generation",
         HeaderValue::from_str(&generation.to_string())?,
@@ -566,6 +598,67 @@ async fn pinned_with_selection_budget(
         .insert("x-indexer-serving-bank", HeaderValue::from_str(&bank)?);
     tx.commit().await?;
     Ok(response)
+}
+
+/// Only audited presentation reads may opt into the last published bank.
+/// Fee dashboard inputs are display-only; builders must request current state.
+pub(crate) fn last_verified_browsing(request: &Request) -> bool {
+    if !matches!(
+        request.method(),
+        &axum::http::Method::GET | &axum::http::Method::HEAD
+    ) || request
+        .headers()
+        .get_all("x-indexer-read-consistency")
+        .iter()
+        .count()
+        != 1
+        || request
+            .headers()
+            .get("x-indexer-read-consistency")
+            .and_then(|v| v.to_str().ok())
+            != Some("last-verified")
+    {
+        return false;
+    }
+    let parts: Vec<_> = request.uri().path().split('/').collect();
+    // These raw reads are needed only to display a fee market/account. The
+    // backend opt-in is scoped to dashboard requests, never claim construction.
+    if let ["", "kcc20", id, "utxos"] | ["", "kcc20", "fee-markets", id, "receipts"] =
+        parts.as_slice()
+    {
+        return id.len() == 64 && hex::decode(id).is_ok();
+    }
+    matches!(
+        parts.as_slice(),
+        ["", "explorer", "summary" | "search"]
+            | [
+                "",
+                "kcc20",
+                "markets" | "discovery" | "market-snapshots" | "wrappers" | "listings" | "bids"
+            ]
+            | ["", "kcc20", "wrappers" | "fee-markets", "by-canonical", _]
+            | [
+                "",
+                "kcc20",
+                _,
+                "summary"
+                    | "holders"
+                    | "orderbook"
+                    | "stats"
+                    | "candles"
+                    | "activity"
+                    | "listings"
+                    | "bids"
+                    | "trades"
+            ]
+            | [
+                "",
+                "addresses",
+                _,
+                "kcc20",
+                "orders" | "balances" | "portfolio" | "portfolio-assets" | "trades" | "actions"
+            ]
+    )
 }
 
 /// Verify effective privileges, including ownership and inherited roles.
@@ -594,7 +687,7 @@ mod tests {
     use tokio::sync::Notify;
 
     async fn fixture(pool: &PgPool) {
-        sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(bank text,generation bigint,sequence bigint,reorg_epoch bigint,ready boolean,checkpoint_ms bigint); INSERT INTO shadow_v2.serving VALUES('a',1,1,0,true,(extract(epoch FROM clock_timestamp())*1000)::bigint)")
+        sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(bank text,generation bigint,sequence bigint,reorg_epoch bigint,ready boolean,invalidation_pending boolean DEFAULT false,checkpoint_ms bigint); INSERT INTO shadow_v2.serving VALUES('a',1,1,0,true,false,(extract(epoch FROM clock_timestamp())*1000)::bigint)")
             .execute(pool).await.unwrap();
     }
 
@@ -603,6 +696,179 @@ mod tests {
             .uri("/balances")
             .body(Body::empty())
             .unwrap()
+    }
+
+    #[test]
+    fn browsing_policy_is_explicit_and_route_limited() {
+        for path in [
+            "/kcc20/markets",
+            "/kcc20/a/orderbook",
+            "/addresses/a/kcc20/portfolio",
+            "/kcc20/wrappers/by-canonical/a",
+        ] {
+            for policy in [
+                None,
+                Some("current"),
+                Some("unknown"),
+                Some("last-verified"),
+            ] {
+                let mut builder = Request::builder().uri(path);
+                if let Some(policy) = policy {
+                    builder = builder.header("x-indexer-read-consistency", policy);
+                }
+                assert_eq!(
+                    last_verified_browsing(&builder.body(Body::empty()).unwrap()),
+                    policy == Some("last-verified")
+                );
+            }
+        }
+        for path in [
+            "/unknown",
+            "/utxos",
+            "/kcc20/a/utxos",
+            "/kcc20/a/quote",
+            "/tx/a",
+            "/tx/a/sync",
+            "/tx/a/settlement-status",
+            "/kcc20/freshness",
+            "/health/live",
+            "/kcc20/fee-markets/a/receipts",
+            "/kcc20/snapshot/controllers/a/claims/b",
+            "/kcc20/markets/",
+        ] {
+            assert!(
+                !last_verified_browsing(
+                    &Request::builder()
+                        .uri(path)
+                        .header("x-indexer-read-consistency", "last-verified")
+                        .body(Body::empty())
+                        .unwrap()
+                ),
+                "{path}"
+            );
+        }
+        for path in [
+            format!("/kcc20/{}/utxos", "ab".repeat(32)),
+            format!("/kcc20/fee-markets/{}/receipts", "ab".repeat(32)),
+        ] {
+            for policy in ["current", "last-verified"] {
+                assert_eq!(
+                    last_verified_browsing(
+                        &Request::builder()
+                            .uri(&path)
+                            .header("x-indexer-read-consistency", policy)
+                            .body(Body::empty())
+                            .unwrap()
+                    ),
+                    policy == "last-verified"
+                );
+            }
+        }
+        for method in ["POST", "PUT", "DELETE"] {
+            assert!(!last_verified_browsing(
+                &Request::builder()
+                    .method(method)
+                    .uri("/kcc20/markets")
+                    .header("x-indexer-read-consistency", "last-verified")
+                    .body(Body::empty())
+                    .unwrap()
+            ));
+        }
+        assert!(!last_verified_browsing(
+            &Request::builder()
+                .uri("/kcc20/markets")
+                .header("x-indexer-read-consistency", "last-verified")
+                .header("x-indexer-read-consistency", "current")
+                .body(Body::empty())
+                .unwrap()
+        ));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn last_verified_age_matrix_keeps_strict_default_and_readiness(pool: PgPool) {
+        fixture(&pool).await;
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let router = Router::new().fallback({
+            let count = count.clone();
+            move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { "verified-data" }
+            }
+        });
+        let state = Serving::new(pool.clone(), [router.clone(), router]);
+        for age in [2_i64, 10, 60, 600] {
+            let checkpoint: i64 = sqlx::query_scalar("UPDATE shadow_v2.serving SET checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint-$1 RETURNING checkpoint_ms").bind(age*1000).fetch_one(&pool).await.unwrap();
+            for (path, policy, accepts_old) in [
+                ("/kcc20/markets", Some("last-verified"), true),
+                ("/kcc20/markets", None, false),
+                ("/kcc20/markets", Some("current"), false),
+                ("/unknown", Some("last-verified"), false),
+                ("/health/live", Some("last-verified"), false),
+                ("/kcc20/freshness", Some("last-verified"), false),
+                ("/readyz", None, true),
+            ] {
+                let mut req = Request::builder().uri(path);
+                if let Some(policy) = policy {
+                    req = req.header("x-indexer-read-consistency", policy);
+                }
+                let before = count.load(std::sync::atomic::Ordering::SeqCst);
+                let response = pinned_with_selection_budget(
+                    state.clone(),
+                    req.body(Body::empty()).unwrap(),
+                    Duration::from_millis(75),
+                )
+                .await
+                .unwrap();
+                let allowed = age == 2 || accepts_old;
+                assert_eq!(
+                    response.status(),
+                    if allowed {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    },
+                    "{age} {path} {policy:?}"
+                );
+                assert_eq!(
+                    count.load(std::sync::atomic::Ordering::SeqCst) - before,
+                    usize::from(allowed)
+                );
+                if allowed {
+                    assert_eq!(
+                        response.headers()["x-indexer-serving-checkpoint-ms"],
+                        checkpoint.to_string()
+                    );
+                    assert_eq!(
+                        response.headers()["x-indexer-serving-freshness"],
+                        if age == 2 { "fresh" } else { "stale" }
+                    );
+                }
+            }
+        }
+        for (ready, invalidating) in [(false, false), (true, true)] {
+            sqlx::query("UPDATE shadow_v2.serving SET ready=$1,invalidation_pending=$2")
+                .bind(ready)
+                .bind(invalidating)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for path in ["/kcc20/markets", "/readyz"] {
+                let before = count.load(std::sync::atomic::Ordering::SeqCst);
+                let response = pinned_with_selection_budget(
+                    state.clone(),
+                    Request::builder()
+                        .uri(path)
+                        .header("x-indexer-read-consistency", "last-verified")
+                        .body(Body::empty())
+                        .unwrap(),
+                    Duration::from_millis(75),
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), before);
+            }
+        }
     }
 
     #[sqlx::test(migrations = false)]

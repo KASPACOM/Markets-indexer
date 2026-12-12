@@ -99,6 +99,14 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         }
         return next.run(request).await;
     }
+    if state.serving_bank {
+        let verified = sqlx::query_scalar::<_, bool>(
+            "SELECT verified AND NOT building FROM serving_v2.bank",
+        ).fetch_one(&state.pool).await;
+        if !matches!(verified, Ok(true)) {
+            return unavailable();
+        }
+    }
     // Normal catch-up batches also use a fenced plan. Give a short plan time
     // to publish, releasing the SHARE lock between attempts so the writer can
     // finish. The admission semaphore and outer deadline still bound resources.
@@ -173,6 +181,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();
     let sync_post =
         request.method() == Method::POST && matches!(parts.as_slice(), ["tx", _, "sync"]);
+    let allow_lagged_read = crate::serving::last_verified_browsing(&request);
     if request.method() != Method::GET
         && request.method() != Method::HEAD
         && !(fresh_dev && sync_post)
@@ -197,7 +206,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         path,
         "/health" | "/health/live" | "/health/history" | "/readyz" | "/livez"
     ) {
-        let status = if path == "/livez" || (ready && path != "/health/history") {
+        let status = if path == "/livez" || (path == "/readyz" && consistent) || (ready && path != "/health/history") {
             StatusCode::OK
         } else {
             StatusCode::SERVICE_UNAVAILABLE
@@ -205,7 +214,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         return (
             status,
             Json(
-                json!({"ready":ready,"generation":generation,"historyComplete":false,"incompleteReadsEnabled":state.allow_incomplete_reads,"currentImportsIncomplete":imported_incomplete,
+                json!({"ready":if path == "/readyz" { consistent } else { ready },"generation":generation,"historyComplete":false,"incompleteReadsEnabled":state.allow_incomplete_reads,"currentImportsIncomplete":imported_incomplete,
             "historyStartBlueScore":start,"historySource":history_source,"historyStartMs":start_ms,"preexistingStateComplete":!fresh_dev,
             "checkpointBlueScore":row.get::<Option<i64>,_>("checkpoint_score"),
             "sourceAgeSeconds":source_age,
@@ -216,7 +225,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         )
             .into_response();
     }
-    if !consistent || (sync_post && !source_fresh) {
+    if !consistent || (!allow_lagged_read && !source_fresh) {
         return unavailable();
     }
     if imported_incomplete && !state.allow_incomplete_reads {
@@ -337,8 +346,8 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         Err(_) => return unavailable(),
     }
     let mut response = next.run(request).await;
-    // Measure the pinned observation again after the handler, without discarding
-    // consistent data merely because time elapsed while it was being read.
+    // Recheck the pinned source observation once after the handler. Strict
+    // reads fail closed if it aged out; never execute the handler a second time.
     let source_fresh_at_response: bool = match sqlx::query_scalar(
         "SELECT COALESCE(extract(epoch FROM clock_timestamp()-$1::text::timestamptz) BETWEEN -5 AND 60,false)",
     )
@@ -348,6 +357,9 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         Ok(fresh) => fresh,
         Err(_) => return unavailable(),
     };
+    if !source_fresh_at_response && !allow_lagged_read {
+        return unavailable();
+    }
     response
         .headers_mut()
         .insert("cache-control", HeaderValue::from_static("no-store"));

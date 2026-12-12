@@ -260,8 +260,8 @@ async fn dev_incomplete_reads_preserve_available_data_and_recovery_fences(pool: 
     }
     // Source delay changes diagnostics, not the contents of published data.
     sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '1 hour'").execute(&pool).await.unwrap();
-    for path in ["/utxos", "/covenants", "/kcc20/discovery?limit=5&sort=created_desc"] {
-        let response = flagged.clone().oneshot(Request::builder().uri(path).body(Body::empty()).unwrap()).await.unwrap();
+    for path in ["/kcc20/discovery?limit=5&sort=created_desc"] {
+        let response = flagged.clone().oneshot(Request::builder().uri(path).header("x-indexer-read-consistency","last-verified").body(Body::empty()).unwrap()).await.unwrap();
         let expected = base.clone().oneshot(Request::builder().uri(path).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(),StatusCode::OK,"{path}");
         assert_eq!(response.headers()["x-indexer-source-freshness"],"stale-or-unknown");
@@ -345,8 +345,7 @@ async fn dev_incomplete_reads_preserve_available_data_and_recovery_fences(pool: 
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["x-indexer-source-freshness"], "stale-or-unknown");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()")
         .execute(&pool)
         .await
@@ -1290,10 +1289,7 @@ async fn fresh_dev_freshness_uses_vspc_without_fabricating_rest_observations(poo
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["x-indexer-source-freshness"], "stale-or-unknown");
-    let body: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(),1024*1024).await.unwrap()).unwrap();
-    assert_eq!(body["stale"],true);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
@@ -1690,13 +1686,53 @@ async fn source_freshness_header_ages_during_handler_without_rejecting_data(pool
     sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION).execute(&pool).await.unwrap();
     sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,source_checked_at=clock_timestamp()-interval '59 seconds',checkpoint_hash=$1,checkpoint_score=10,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
         .bind(vec![1u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
-    let app = Router::new().route("/utxos",get(|| async {
+    let app = Router::new().route("/kcc20/markets",get(|| async {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         Json(json!({"utxos":["published-output"]}))
     })).layer(middleware::from_fn_with_state(shadow::ShadowApi::new(pool.clone()).unwrap(),shadow::fence));
-    let response = app.oneshot(Request::builder().uri("/utxos").body(Body::empty()).unwrap()).await.unwrap();
+    let response = app.oneshot(Request::builder().uri("/kcc20/markets").header("x-indexer-read-consistency","last-verified").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(response.status(),StatusCode::OK);
     assert_eq!(response.headers()["x-indexer-source-freshness"],"stale-or-unknown");
     let body: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(),1024).await.unwrap()).unwrap();
     assert_eq!(body,json!({"utxos":["published-output"]}));
+}
+
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn last_verified_source_policy_keeps_readiness_and_coverage_separate(pool: PgPool) {
+    sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET ready=true,source_validated=true,source_checked_at=clock_timestamp(),checkpoint_hash=$1,checkpoint_score=10,history_start_score=10,history_start_ms=1000,seed_manifest=$2")
+        .bind(vec![1u8;32]).bind(json!({"format":"tn10-fresh-dev/1","data_scope":"fresh-dev-observed","preexisting_state_complete":false})).execute(&pool).await.unwrap();
+    sqlx::raw_sql("CREATE SCHEMA serving_v2; CREATE TABLE serving_v2.bank(verified boolean,building boolean); INSERT INTO serving_v2.bank VALUES(true,false)").execute(&pool).await.unwrap();
+    let count=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app=Router::new().route("/kcc20/markets",get({let count=count.clone();move || {count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);async {Json(json!([]))}}}))
+        .route("/readyz",get(|| async {"unexpected"}))
+        .route("/health/live",get(|| async {"unexpected"}))
+        .layer(middleware::from_fn_with_state(shadow::ShadowApi::new(pool.clone()).unwrap().as_serving_bank().with_incomplete_reads("testnet-10",true).unwrap(),shadow::fence));
+    for age in [2_i64,10,60,600] {
+        sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-make_interval(secs=>$1::double precision)").bind(age as f64).execute(&pool).await.unwrap();
+        let request=|| Request::builder().uri("/kcc20/markets").header("x-indexer-read-consistency","last-verified").body(Body::empty()).unwrap();
+        let before=count.load(std::sync::atomic::Ordering::SeqCst);
+        let response=app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        assert_eq!(response.headers()["x-indexer-coverage"],"incomplete");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst),before+1);
+        let response=app.clone().oneshot(Request::builder().uri("/readyz").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        let body:serde_json::Value=serde_json::from_slice(&to_bytes(response.into_body(),4096).await.unwrap()).unwrap();
+        assert_eq!(body["ready"],true);
+        if age>=60 {
+            for path in ["/health/live","/kcc20/markets"] {
+                let response=app.clone().oneshot(Request::builder().uri(path).header("x-indexer-read-consistency","current").body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+    }
+    for (verified,building) in [(false,false),(true,true)] {
+        sqlx::query("UPDATE serving_v2.bank SET verified=$1,building=$2").bind(verified).bind(building).execute(&pool).await.unwrap();
+        for path in ["/readyz","/kcc20/markets"] {
+            let response=app.clone().oneshot(Request::builder().uri(path).header("x-indexer-read-consistency","last-verified").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
 }
