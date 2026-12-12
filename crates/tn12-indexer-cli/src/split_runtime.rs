@@ -62,7 +62,7 @@ pub async fn run(
                 }
                 if independent_history {
                     if let Err(error) = super::independent_history::pressure(pool).await {
-                        tracing::warn!(error=%error,"history pressure observation failed; admission remains fail-closed");
+                        tracing::warn!(error=%error,"history pressure observation failed; per-job admission checks remain active");
                     }
                 }
                 let result = cycle(pool, &writer, &owner, network, endpoint, confirmations, ceiling, &mut source, direct_enabled, independent_history).await;

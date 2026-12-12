@@ -154,7 +154,7 @@ pub async fn apply_one(
     admission: &mut Admission,
 ) -> Result<bool> {
     if admission.pending.is_none() {
-        let job: Option<(i64,Value)> = sqlx::query_as("SELECT j.id,j.evidence FROM shadow_v2.history_jobs j CROSS JOIN shadow_v2.history_control c CROSS JOIN shadow_v2.control w WHERE j.state='prepared' AND c.mode='apply' AND c.pause_reason IS NULL AND c.healthy_since<=clock_timestamp()-interval '60 seconds' AND c.last_sample_at>=clock_timestamp()-interval '5 seconds' AND (c.last_commit_at IS NULL OR c.last_commit_at<clock_timestamp()-interval '1 second') AND w.active_plan IS NULL AND NOT EXISTS(SELECT 1 FROM shadow_v2.tx_sync_requests WHERE expires_at>clock_timestamp()) AND j.decoder_revision=$1 ORDER BY j.prepared_at,j.id LIMIT 1")
+        let job: Option<(i64,Value)> = sqlx::query_as("SELECT j.id,j.evidence FROM shadow_v2.history_jobs j CROSS JOIN shadow_v2.history_control c CROSS JOIN shadow_v2.control w WHERE j.state='prepared' AND c.mode='apply' AND (c.last_commit_at IS NULL OR c.last_commit_at<clock_timestamp()-interval '1 second') AND w.active_plan IS NULL AND NOT EXISTS(SELECT 1 FROM shadow_v2.tx_sync_requests WHERE expires_at>clock_timestamp()) AND j.decoder_revision=$1 ORDER BY j.prepared_at,j.id LIMIT 1")
         .bind(shadow::repair_decoder_revision()).fetch_optional(pool).await?;
         let Some((id, evidence)) = job else {
             return Ok(false);

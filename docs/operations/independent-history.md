@@ -30,11 +30,13 @@ correction in one transaction. No new database or host is involved.
 5. Set `shadow_v2.history_control.mode='prepare'`. Confirm discovery, worker
    heartbeat, permissions and evidence capacity. Inspect missing-source and
    `needs_review` jobs. Preparation never certifies coverage.
-6. Enable `mode='apply'` only after capture confirms live and serving latency are
-   within target. The writer also requires 60 seconds of healthy freshness
-   samples, a fresh canonical source proof, and no outstanding direct-sync
-   requests. Observe first commits and verify their outputs, acceptance and
-   serving results. Keep exactly one canonical writer.
+6. Enable `mode='apply'` after the reviewed migration and runtime are installed.
+   Preparation runs continuously within the existing connection, lease and memory
+   limits. The writer attempts one small correction between live batches, at most
+   once per second. Direct-sync work and active canonical recovery take priority.
+   Freshness samples remain diagnostics, not a requirement for 60 perfect seconds.
+   Per-job source, acceptance, reorg and publication proofs remain mandatory.
+   Observe actual repair receipts and live latency before calling recovery complete.
 
 A migration detects the approved semantic decoder fingerprint. A new fingerprint
 requires a privileged migration and returns mode to disabled. The worker cannot

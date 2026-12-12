@@ -1175,3 +1175,17 @@ async fn independent_history_lock_contention_defers_without_failure_budget(pool:
     tx.commit().await.unwrap();
     assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn independent_history_progresses_without_perfect_serving_samples(pool: PgPool) {
+    let (writer, job) = independent_history_fixture(&pool).await;
+    sqlx::query("UPDATE shadow_v2.history_control SET pause_reason='live_pressure',healthy_since=NULL,last_sample_at=NULL")
+        .execute(&pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let (epoch, plan) = writer.apply_history_job_in(&mut tx, job, "writer").await.unwrap().unwrap();
+    writer.finish_history_job_in(&mut tx, job, epoch, plan).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1")
+        .bind(job).fetch_one(&pool).await.unwrap(),1);
+}

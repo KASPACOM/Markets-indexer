@@ -148,7 +148,7 @@ impl PgPersister {
             decoder == tn12_indexer_decoder::revision(),
             "history decoder revision mismatch"
         );
-        let allowed: bool = sqlx::query_scalar("SELECT mode='apply' AND pause_reason IS NULL AND healthy_since<=clock_timestamp()-interval '60 seconds' AND last_sample_at>=clock_timestamp()-interval '5 seconds' AND (last_commit_at IS NULL OR last_commit_at<clock_timestamp()-interval '1 second') FROM shadow_v2.history_control")
+        let allowed: bool = sqlx::query_scalar("SELECT mode='apply' AND (last_commit_at IS NULL OR last_commit_at<clock_timestamp()-interval '1 second') FROM shadow_v2.history_control")
             .fetch_one(&mut **tx).await?;
         if !allowed {
             return Ok(None);
