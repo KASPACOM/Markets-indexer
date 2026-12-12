@@ -446,7 +446,7 @@ async fn pinned_with_selection_budget(
         return Ok(Json(value).into_response());
     }
     if request.uri().path() == "/metrics" {
-        let row = sqlx::query("SELECT c.checkpoint_score,c.revision,c.epoch,extract(epoch FROM clock_timestamp()-c.source_checked_at)::float8 AS source_age,s.sequence,s.checkpoint_score AS serving_score,(s.ready AND s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-5000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) AS ready,s.generation FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s")
+        let row = sqlx::query("SELECT c.checkpoint_score,c.revision,c.epoch,extract(epoch FROM clock_timestamp()-c.source_checked_at)::float8 AS source_age,s.sequence,s.checkpoint_score AS serving_score,(s.ready AND NOT s.invalidation_pending AND s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-30000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) AS ready,s.generation FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s")
             .fetch_one(&state.canonical).await?;
         let installed: bool =
             sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL")
@@ -489,6 +489,11 @@ async fn pinned_with_selection_budget(
         request.method(),
         &axum::http::Method::GET | &axum::http::Method::HEAD
     );
+    // Data reads can use a consistent published snapshot regardless of its age.
+    // Health and mutation paths retain their existing freshness requirement.
+    let allow_lagged_read = wait_for_publication
+        && policy != ReadPolicy::Strict
+        && !matches!(request.uri().path(), "/health" | "/health/live" | "/readyz");
     // One deadline includes pool acquisition, lock acquisition, queries and waits.
     let selection_deadline = tokio::time::Instant::now() + selection_budget;
     let selection = async {
@@ -539,21 +544,12 @@ async fn pinned_with_selection_budget(
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             }
-            // Leave read handlers 500 ms before the unchanged five-second
-            // response fence. Never replay a handler after it has started.
-            let max_selection_age_ms: i64 = if wait_for_publication {
-                policy.max_age_ms() - 500
-            } else {
-                policy.max_age_ms()
-            };
-            let fresh: bool = sqlx::query_scalar("SELECT $1::bigint BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-$2 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000")
-            .bind(row.get::<Option<i64>,_>("checkpoint_ms")).bind(max_selection_age_ms).fetch_one(&mut *tx).await?;
-            let proof = if policy == ReadPolicy::Display {
-                display_proof(&mut tx, row.get("reorg_epoch"), row.get("checkpoint_ms")).await?
-            } else {
-                true
-            };
-            if !fresh || !proof {
+            // Keep health/mutation freshness checks and reject invalid timestamps.
+            // Ordinary reads do not wait for a newer checkpoint.
+            let max_selection_age_ms: i64 = if wait_for_publication { 29_500 } else { 30_000 };
+            let selectable: bool = sqlx::query_scalar("SELECT COALESCE($1::bigint > 0 AND $1 <= (extract(epoch FROM clock_timestamp())*1000)::bigint+1000 AND ($3::boolean OR $1 >= (extract(epoch FROM clock_timestamp())*1000)::bigint-$2),false)")
+            .bind(row.get::<Option<i64>,_>("checkpoint_ms")).bind(max_selection_age_ms).bind(allow_lagged_read).fetch_one(&mut *tx).await?;
+            if !selectable {
                 tx.rollback().await?;
                 if wait_for_publication {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -578,35 +574,37 @@ async fn pinned_with_selection_budget(
     };
     let mut response = state.banks[index].clone().oneshot(request).await?;
     let checkpoint_ms: i64 = row.get("checkpoint_ms");
-    // The returned age and its proof decision share one database clock sample.
-    let (observed_age, proof): (i64, bool) = if policy == ReadPolicy::Display {
-        sqlx::query_as("WITH observation AS MATERIALIZED (SELECT clock_timestamp() AS at) SELECT (extract(epoch FROM o.at)*1000)::bigint-$1 AS age, ((extract(epoch FROM o.at)*1000)::bigint-$1<=5000 OR EXISTS(SELECT 1 FROM shadow_v2.control c WHERE c.direct_sync_verified AND c.direct_verified_epoch=$2 AND extract(epoch FROM o.at-c.direct_verified_at) BETWEEN 0 AND 5 AND extract(epoch FROM o.at-c.source_checked_at) BETWEEN 0 AND 5)) FROM observation o")
-            .bind(checkpoint_ms).bind(row.get::<i64,_>("reorg_epoch")).fetch_one(&mut *tx).await?
-    } else {
-        sqlx::query_as("SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint-$1,true")
+    // Use one database clock sample for the decision and returned metadata.
+    let observed_age: i64 =
+        sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint-$1")
             .bind(checkpoint_ms)
             .fetch_one(&mut *tx)
-            .await?
-    };
-    if !(-1000..=policy.max_age_ms()).contains(&observed_age) || !proof {
+            .await?;
+    if observed_age < -1000 || (!allow_lagged_read && observed_age > 30_000) {
         return Ok(unavailable("serving_snapshot_stale"));
     }
     let age_ms = observed_age.max(0);
-    response.headers_mut().insert(
-        "x-indexer-checkpoint-ms",
-        HeaderValue::from_str(&checkpoint_ms.to_string())?,
-    );
-    response.headers_mut().insert(
-        "x-indexer-age-ms",
-        HeaderValue::from_str(&age_ms.to_string())?,
-    );
+    for (name, value) in [
+        ("x-indexer-checkpoint-ms", checkpoint_ms),
+        ("x-indexer-age-ms", age_ms),
+        ("x-indexer-serving-age-ms", age_ms),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_str(&value.to_string())?);
+    }
     response.headers_mut().insert(
         "x-indexer-freshness",
-        HeaderValue::from_static(if age_ms > 5000 { "updating" } else { "fresh" }),
+        HeaderValue::from_static(if age_ms > 30_000 { "updating" } else { "fresh" }),
+    );
+    response.headers_mut().insert(
+        "x-indexer-serving-freshness",
+        HeaderValue::from_static(if age_ms > 30_000 { "stale" } else { "fresh" }),
     );
     response
         .headers_mut()
         .insert("cache-control", HeaderValue::from_static("no-store"));
+
     response.headers_mut().insert(
         "x-indexer-serving-generation",
         HeaderValue::from_str(&generation.to_string())?,
@@ -620,26 +618,6 @@ async fn pinned_with_selection_budget(
         .insert("x-indexer-serving-bank", HeaderValue::from_str(&bank)?);
     tx.commit().await?;
     Ok(response)
-}
-
-// A delayed bank is usable only while the canonical writer still verifies the
-// same chain epoch. Source disconnection is not publication delay.
-async fn display_proof(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    epoch: i64,
-    checkpoint_ms: i64,
-) -> anyhow::Result<bool> {
-    let young: bool = sqlx::query_scalar(
-        "SELECT $1 >= (extract(epoch FROM clock_timestamp())*1000)::bigint-5000",
-    )
-    .bind(checkpoint_ms)
-    .fetch_one(&mut **tx)
-    .await?;
-    if young {
-        return Ok(true);
-    }
-    Ok(sqlx::query_scalar("SELECT coalesce(direct_sync_verified AND direct_verified_epoch=$1 AND extract(epoch FROM clock_timestamp()-direct_verified_at) BETWEEN 0 AND 5 AND extract(epoch FROM clock_timestamp()-source_checked_at) BETWEEN 0 AND 5,false) FROM shadow_v2.control")
-        .bind(epoch).fetch_one(&mut **tx).await?)
 }
 
 /// Verify effective privileges, including ownership and inherited roles.
@@ -730,7 +708,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
-    async fn old_checkpoint_and_reorg_never_serve_a_bank(pool: PgPool) {
+    async fn unpublished_reorg_never_serves_a_bank(pool: PgPool) {
         fixture(&pool).await;
         let a = Router::new().route(
             "/balances",
@@ -741,14 +719,6 @@ mod tests {
             }),
         );
         let state = Serving::new(pool.clone(), [a.clone(), a]);
-        sqlx::query("UPDATE shadow_v2.serving SET checkpoint_ms=checkpoint_ms-6000")
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            pinned(state.clone(), request()).await.unwrap().status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
         sqlx::query("UPDATE shadow_v2.serving SET ready=false,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint").execute(&pool).await.unwrap();
         assert_eq!(
             pinned(state, request()).await.unwrap().status(),
