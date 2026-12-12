@@ -8,6 +8,7 @@
 
 mod shadow;
 mod serving;
+mod read_policy;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -75,6 +76,9 @@ struct Cli {
     serving_canonical_database_url: Option<String>,
     #[arg(long, env = "SERVING_B_DATABASE_URL", hide_env_values = true)]
     serving_b_database_url: Option<String>,
+    /// Opt-in bounded display reads. Disabled until display clients consume freshness.
+    #[arg(long, env = "SERVING_DISPLAY_READS_ENABLED", default_value_t = false)]
+    serving_display_reads_enabled: bool,
     /// TN10 only: serve available data while explicitly reporting incomplete coverage.
     #[arg(long, env = "SHADOW_ALLOW_INCOMPLETE_READS", default_value_t = false)]
     shadow_allow_incomplete_reads: bool,
@@ -573,7 +577,7 @@ async fn main() -> Result<()> {
     let app = if let Some((bank_b,bank_b_pool)) = bank_b {
         let canonical = db_connect(cli.serving_canonical_database_url.as_deref().unwrap()).await?;
         tn12_indexer_db::shadow::verify_format(&canonical,&cli.api_payment_network_id,cli.shadow_instance_id.as_deref().unwrap(),2).await?;
-        Router::new().fallback(serving::dispatch).with_state(serving::Serving::new(canonical,[app,bank_b]).with_sync_banks([bank_a_pool.unwrap(),bank_b_pool]))
+        Router::new().fallback(serving::dispatch).with_state(serving::Serving::new(canonical,[app,bank_b]).with_display_reads(cli.serving_display_reads_enabled).with_sync_banks([bank_a_pool.unwrap(),bank_b_pool]))
             .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any).expose_headers(Any))
     } else { app };
     let listener = tokio::net::TcpListener::bind(&cli.bind)
