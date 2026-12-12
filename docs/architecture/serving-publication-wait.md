@@ -1,30 +1,34 @@
-# Wait for verified publication before selecting a read snapshot
+# Published reads and freshness diagnostics
 
-DEV observation on December 11 found 61 HTTP 503 responses in 90 half-second
-freshness probes: 37 reported `serving_generation_not_ready`, and 24 reported
-`serving_snapshot_stale`. The 87 available canonical checkpoint ages stayed below 2.5 seconds;
-three samples had no checkpoint block.
-Completed unavailable intervals lasted about 1–6 seconds during publication.
-The selector currently rejects those reads immediately.
+Ordinary GET and HEAD requests serve the latest consistent published bank even
+when its checkpoint or source observation is delayed. This follows the legacy
+kaspa-covenants API's separation between query availability and freshness health.
+A 19-second-old published snapshot must not turn wrappers, orders, balances or
+discovery into an eight-second 503.
 
-GET and HEAD requests may wait up to eight seconds to select a published, fresh
-snapshot within the existing ten-second request deadline. Every failed attempt
-releases its transaction, database connection and advisory locks before a short
-wait. A new attempt selects the current generation, pins that bank, and rechecks
-its identity and the unchanged five-second freshness limit.
+Responses retain their payload and coverage scope and add:
 
-The handler runs once. Expiration during handler execution remains an error.
-Database errors and malformed metadata remain errors. Transaction sync and other
-POST requests retain their existing behavior. An expired selection budget returns
-HTTP 503 `serving_publication_timeout`; no stale or empty replacement is served.
+- `x-indexer-serving-freshness`: `fresh`, `stale`, or `unknown`.
+- `x-indexer-serving-age-ms`: elapsed time since the selected checkpoint.
+- `x-indexer-source-freshness`: `fresh` or `stale-or-unknown`.
+- `cache-control: no-store` so delayed responses are not retained by caches.
 
-The four-request admission limit stays in place. Waiting occupies admission slots,
-so concurrent backend reads must be checked for `shadow_api_busy` and bounded
-latency. This change absorbs publication gaps; it does not establish historical
-completeness or guarantee availability during sustained indexing delay.
+Health, readiness, metrics and transaction-sync evidence keep their freshness
+checks. A successful data read does not certify fresh spendable inputs or complete
+history. Backend/node input validation remains necessary before a trade.
 
-Regression coverage must prove delayed publication succeeds, stale data and
-unfinished recovery never reach a handler, recovery can obtain its exclusive lock
-while requests wait, generation changes are rechecked, admission stays bounded,
-and cancellation and post-handler expiry release pins. Repeat the same DEV
-fixture queries after deployment before claiming improved usability.
+The bank must still be published, have a valid checkpoint timestamp, and pass the
+existing generation, bank-pin and recovery checks. GET and HEAD can wait up to
+eight seconds for a consistent publication during recovery, within the ten-second
+request deadline. Waiting releases database connections and locks between attempts.
+It does not wait merely because a valid published checkpoint is old.
+
+The handler runs once. Aging past five seconds during the handler does not discard
+its result. Recovery locks remain held across handler reads, preventing exposure
+of partially rolled-back data. Missing metadata, database errors, future/invalid
+checkpoints and unpublished recovery generations remain failures.
+
+Regression coverage includes delayed GET/HEAD reads, unchanged response data,
+aging during a handler, stale health, invalid timestamps, source delays, recovery,
+bank reuse, bounded admission and cancellation. Live DEV sell-order proof remains
+a separate rollout check; this change does not fix the backend RPC client lifecycle.

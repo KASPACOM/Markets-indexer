@@ -3,6 +3,7 @@ use axum::http::{HeaderMap, Method};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadPolicy {
+    Published,
     Strict,
     Display,
 }
@@ -15,7 +16,8 @@ impl ReadPolicy {
             return Err("invalid_read_policy");
         }
         match value.map(|v| v.to_str()) {
-            None | Some(Ok("strict")) => Ok(Self::Strict),
+            None => Ok(Self::Published),
+            Some(Ok("strict")) => Ok(Self::Strict),
             Some(Ok("display"))
                 if matches!(*method, Method::GET | Method::HEAD) && display_route(path) =>
             {
@@ -23,13 +25,6 @@ impl ReadPolicy {
             }
             Some(Ok("display")) => Err("display_read_not_supported"),
             _ => Err("invalid_read_policy"),
-        }
-    }
-    pub fn max_age_ms(self) -> i64 {
-        if self == Self::Display {
-            30_000
-        } else {
-            5_000
         }
     }
 }
@@ -54,7 +49,7 @@ fn display_route(path: &str) -> bool {
 
 #[derive(Default)]
 pub struct ReadMetrics {
-    counts: [std::sync::atomic::AtomicU64; 6],
+    counts: [std::sync::atomic::AtomicU64; 9],
 }
 impl ReadMetrics {
     pub fn observe(&self, policy: ReadPolicy, response: &axum::response::Response) {
@@ -71,12 +66,16 @@ impl ReadMetrics {
                 _ => return,
             }
         };
-        let index = if policy == ReadPolicy::Display { 3 } else { 0 };
+        let index = match policy {
+            ReadPolicy::Strict => 0,
+            ReadPolicy::Display => 3,
+            ReadPolicy::Published => 6,
+        };
         self.counts[index + result].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn render(&self) -> String {
         let mut output = String::from("# TYPE shadow_api_freshness_responses_total counter\n");
-        for (i, policy) in ["strict", "display"].iter().enumerate() {
+        for (i, policy) in ["strict", "display", "published"].iter().enumerate() {
             for (j, result) in ["fresh", "updating", "rejected"].iter().enumerate() {
                 output.push_str(&format!(
                     "shadow_api_freshness_responses_total{{policy=\"{}\",result=\"{}\"}} {}\n",
@@ -124,12 +123,10 @@ mod tests {
         assert!(ReadPolicy::parse(&Method::GET, "/covenants", &headers).is_err());
     }
     #[test]
-    fn absent_policy_stays_strict() {
+    fn absent_policy_uses_published_reads() {
         assert_eq!(
             ReadPolicy::parse(&Method::GET, "/covenants", &HeaderMap::new()),
-            Ok(ReadPolicy::Strict)
+            Ok(ReadPolicy::Published)
         );
-        assert_eq!(ReadPolicy::Strict.max_age_ms(), 5000);
-        assert_eq!(ReadPolicy::Display.max_age_ms(), 30000);
     }
 }
