@@ -469,41 +469,71 @@ fn display_request() -> Request {
         .unwrap()
 }
 #[sqlx::test(migrations = false)]
-async fn display_reads_serve_delayed_verified_data_but_strict_reads_wait(pool: PgPool) {
-    let state = display_fixture(&pool, 10_000).await;
-    let response = pinned(state.clone(), display_request()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["x-indexer-freshness"], "updating");
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    let strict = Request::builder()
-        .uri("/covenants")
-        .body(Body::empty())
-        .unwrap();
-    let response = pinned_with_selection_budget(state, strict, Duration::from_millis(100))
+async fn display_and_default_reads_keep_old_data_but_explicit_strict_waits(pool: PgPool) {
+    let state = display_fixture(&pool, 3_600_000).await;
+    for policy in [None, Some("display"), Some("strict")] {
+        let mut req = Request::builder().uri("/covenants");
+        if let Some(policy) = policy {
+            req = req.header("x-indexer-read-policy", policy);
+        }
+        let response = pinned_with_selection_budget(
+            state.clone(),
+            req.body(Body::empty()).unwrap(),
+            Duration::from_millis(100),
+        )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        if policy == Some("strict") {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-indexer-freshness"], "updating");
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+    }
+    sqlx::query("UPDATE shadow_v2.serving SET checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint-19000").execute(&pool).await.unwrap();
+    let strict = Request::builder()
+        .uri("/covenants")
+        .header("x-indexer-read-policy", "strict")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        pinned(state, strict).await.unwrap().status(),
+        StatusCode::OK
+    );
 }
 #[sqlx::test(migrations = false)]
-async fn display_reads_reject_expired_proof_epoch_and_invalidation(pool: PgPool) {
-    let state = display_fixture(&pool, 10_000).await;
-    for (change,restore) in [
-        ("UPDATE shadow_v2.control SET direct_verified_at=clock_timestamp()-interval '6 seconds'", "UPDATE shadow_v2.control SET direct_verified_at=clock_timestamp()"),
-        ("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '6 seconds'", "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()"),
-        ("UPDATE shadow_v2.control SET direct_verified_epoch=1", "UPDATE shadow_v2.control SET direct_verified_epoch=0"),
-        ("UPDATE shadow_v2.serving SET invalidation_pending=true", "UPDATE shadow_v2.serving SET invalidation_pending=false"),
-        ("UPDATE shadow_v2.serving SET ready=false", "UPDATE shadow_v2.serving SET ready=true"),
-        ("UPDATE shadow_v2.serving SET checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint-31000", "UPDATE shadow_v2.serving SET checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint-10000"),
+async fn display_reads_keep_invalidation_and_readiness_fences(pool: PgPool) {
+    let state = display_fixture(&pool, 3_600_000).await;
+    for (change, restore) in [
+        (
+            "UPDATE shadow_v2.serving SET invalidation_pending=true",
+            "UPDATE shadow_v2.serving SET invalidation_pending=false",
+        ),
+        (
+            "UPDATE shadow_v2.serving SET ready=false",
+            "UPDATE shadow_v2.serving SET ready=true",
+        ),
     ] {
         sqlx::query(change).execute(&pool).await.unwrap();
-        let response=pinned_with_selection_budget(state.clone(),display_request(),Duration::from_millis(75)).await.unwrap();
-        assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE,"{change}");
+        let response = pinned_with_selection_budget(
+            state.clone(),
+            display_request(),
+            Duration::from_millis(75),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{change}"
+        );
         sqlx::query(restore).execute(&pool).await.unwrap();
     }
 }
 #[sqlx::test(migrations = false)]
-async fn display_expiry_during_handler_does_not_replay_or_return_data(pool: PgPool) {
-    let mut state = display_fixture(&pool, 10_000).await;
+async fn display_source_age_is_informational_and_does_not_repeat_handler(pool: PgPool) {
+    let mut state = display_fixture(&pool, 3_600_000).await;
     let writer = pool.clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
@@ -511,12 +541,12 @@ async fn display_expiry_during_handler_does_not_replay_or_return_data(pool: PgPo
         let writer=writer.clone(); let calls=calls.clone();
         async move {
             calls.fetch_add(1,Ordering::SeqCst);
-            sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '6 seconds'").execute(&writer).await.unwrap();
-            "must not escape"
+            sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '1 hour'").execute(&writer).await.unwrap();
+            "verified published data"
         }
     }));
     let response = pinned(state, display_request()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(observed.load(Ordering::SeqCst), 1);
 }
 #[sqlx::test(migrations = false)]
@@ -531,35 +561,42 @@ async fn display_rollout_is_disabled_by_default(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn display_crossing_thirty_seconds_in_handler_is_rejected(pool: PgPool) {
+async fn display_crossing_thirty_seconds_in_handler_returns_data(pool: PgPool) {
     let mut state = display_fixture(&pool, 28_000).await;
     state.banks[0] = Router::new().route(
         "/covenants",
         get(|| async {
             tokio::time::sleep(Duration::from_millis(2200)).await;
-            "expired data must not escape"
+            "verified published data"
         }),
     );
     let response = pinned(state, display_request()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-indexer-freshness"], "updating");
 }
 
 #[sqlx::test(migrations = false)]
-async fn display_crossing_five_seconds_requires_fresh_source_proof(pool: PgPool) {
-    let mut state = display_fixture(&pool, 3_000).await;
-    sqlx::query(
-        "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '6 seconds'",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+async fn explicit_strict_read_crossing_thirty_seconds_is_rejected(pool: PgPool) {
+    let mut state = display_fixture(&pool, 28_000).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
     state.banks[0] = Router::new().route(
         "/covenants",
-        get(|| async {
-            tokio::time::sleep(Duration::from_millis(2200)).await;
-            "unverified data must not escape"
+        get(move || {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(2200)).await;
+                "expired strict data must not escape"
+            }
         }),
     );
-    let response = pinned(state, display_request()).await.unwrap();
+    let strict = Request::builder()
+        .uri("/covenants")
+        .header("x-indexer-read-policy", "strict")
+        .body(Body::empty())
+        .unwrap();
+    let response = pinned(state, strict).await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(observed.load(Ordering::SeqCst), 1);
 }
