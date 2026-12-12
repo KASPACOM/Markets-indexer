@@ -70,4 +70,101 @@ class DirectSync(unittest.TestCase):
         self.c.execute((ROOT/'scripts/hetzner/retention.sql').read_text())
         self.assertFalse(self.c.execute('SELECT shadow_v2.unrelated_transport(%s)',(Jsonb(body),)).fetchone()[0])
 
+class DirectPreparation(unittest.TestCase):
+    """Exercise the worker's actual candidate query against independent queue fixtures."""
+    def setUp(self):
+        self.dsn = os.environ['SHADOW_TEST_ADMIN_DSN']
+        self.name = 'direct_preparation_' + uuid.uuid4().hex
+        self.admin = psycopg.connect(self.dsn, autocommit=True)
+        self.admin.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(self.name)))
+        self.c = psycopg.connect(self.dsn, dbname=self.name, autocommit=True)
+        self.c.execute("""
+            CREATE SCHEMA shadow_v2;
+            CREATE TABLE shadow_v2.tx_sync_requests (
+                txid bytea PRIMARY KEY, expires_at timestamptz NOT NULL,
+                attempted_at timestamptz, requested_at timestamptz DEFAULT now());
+            CREATE TABLE shadow_v2.direct_sync (txid bytea);
+            CREATE TABLE shadow_v2.plans (id bigint PRIMARY KEY, status text);
+            CREATE TABLE shadow_v2.control (checkpoint_score bigint);
+            CREATE TABLE shadow_v2.acceptance_events (
+                txid bytea, plan_id bigint, cursor bigint, kind text, block_hash bytea);
+            CREATE TABLE blocks (hash bytea PRIMARY KEY, blue_score bigint, is_chain_block boolean);
+            INSERT INTO shadow_v2.control VALUES (100);
+        """)
+        source = (ROOT / 'crates/tn12-indexer-cli/src/direct_sync.rs').read_text()
+        self.query = source.split('const NEXT_REQUEST: &str = r#"', 1)[1].split('"#;', 1)[0]
+
+    def tearDown(self):
+        self.c.close()
+        self.admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(self.name)))
+        self.admin.close()
+
+    def request(self, number):
+        txid = number.to_bytes(32, 'big')
+        self.c.execute("INSERT INTO shadow_v2.tx_sync_requests(txid,expires_at) VALUES(%s,now()+interval '2 minutes')", (txid,))
+        return txid
+
+    def accepted(self, txid, status='completed', score=100, canonical=True):
+        block = bytes([7])*32
+        self.c.execute('INSERT INTO shadow_v2.plans VALUES(1,%s)', (status,))
+        self.c.execute('INSERT INTO blocks VALUES(%s,%s,%s)', (block, score, canonical))
+        self.c.execute("INSERT INTO shadow_v2.acceptance_events VALUES(%s,1,1,'accepted',%s)", (txid, block))
+        return block
+
+    def test_completed_canonical_request_stays_queued_without_preparation(self):
+        txid = self.request(1)
+        self.accepted(txid)
+        self.assertIsNone(self.c.execute(self.query).fetchone())
+        self.assertEqual(self.c.execute('SELECT txid,attempted_at FROM shadow_v2.tx_sync_requests').fetchall(), [(txid, None)])
+
+    def test_completed_request_does_not_starve_new_transaction(self):
+        old = self.request(1)
+        self.accepted(old)
+        new = self.request(2)
+        self.assertEqual(self.c.execute(self.query).fetchone(), (new,))
+
+    def test_unfinished_acceptance_still_prepares(self):
+        txid = self.request(1)
+        self.accepted(txid, status='applying')
+        self.assertEqual(self.c.execute(self.query).fetchone(), (txid,))
+
+    def test_ahead_of_checkpoint_still_prepares(self):
+        txid = self.request(1)
+        self.accepted(txid, score=101)
+        self.assertEqual(self.c.execute(self.query).fetchone(), (txid,))
+
+    def test_removed_acceptance_becomes_eligible_again(self):
+        txid = self.request(1)
+        block = self.accepted(txid)
+        self.assertIsNone(self.c.execute(self.query).fetchone())
+        self.c.execute("INSERT INTO shadow_v2.acceptance_events VALUES(NULL,2,0,'removed',%s)", (block,))
+        self.assertEqual(self.c.execute(self.query).fetchone(), (txid,))
+
+    def test_checkpoint_rewind_restores_preparation(self):
+        txid = self.request(1)
+        self.accepted(txid)
+        self.assertIsNone(self.c.execute(self.query).fetchone())
+        self.c.execute('UPDATE shadow_v2.control SET checkpoint_score=99')
+        self.assertEqual(self.c.execute(self.query).fetchone(), (txid,))
+
+    def test_removal_before_latest_acceptance_does_not_trigger_preparation(self):
+        txid = self.request(1)
+        block = self.accepted(txid)
+        self.c.execute("INSERT INTO shadow_v2.acceptance_events VALUES(NULL,1,0,'removed',%s)", (block,))
+        self.assertIsNone(self.c.execute(self.query).fetchone())
+        self.c.execute("INSERT INTO shadow_v2.acceptance_events VALUES(NULL,1,2,'removed',%s)", (block,))
+        self.assertEqual(self.c.execute(self.query).fetchone(), (txid,))
+
+    def test_noncanonical_block_still_prepares(self):
+        txid = self.request(1)
+        self.accepted(txid, canonical=False)
+        self.assertEqual(self.c.execute(self.query).fetchone(), (txid,))
+
+    def test_expired_and_already_direct_requests_are_not_prepared(self):
+        expired = self.request(1)
+        self.c.execute("UPDATE shadow_v2.tx_sync_requests SET expires_at=now()-interval '1 second' WHERE txid=%s", (expired,))
+        direct = self.request(2)
+        self.c.execute('INSERT INTO shadow_v2.direct_sync VALUES(%s)', (direct,))
+        self.assertIsNone(self.c.execute(self.query).fetchone())
+
 if __name__=='__main__':unittest.main()
