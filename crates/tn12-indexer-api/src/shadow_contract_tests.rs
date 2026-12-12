@@ -258,6 +258,23 @@ async fn dev_incomplete_reads_preserve_available_data_and_recovery_fences(pool: 
             "flag must not filter old rows or change sorting/pagination"
         );
     }
+    // Source delay changes diagnostics, not the contents of published data.
+    sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()-interval '1 hour'").execute(&pool).await.unwrap();
+    for path in ["/utxos", "/covenants", "/kcc20/discovery?limit=5&sort=created_desc"] {
+        let response = flagged.clone().oneshot(Request::builder().uri(path).body(Body::empty()).unwrap()).await.unwrap();
+        let expected = base.clone().oneshot(Request::builder().uri(path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK,"{path}");
+        assert_eq!(response.headers()["x-indexer-source-freshness"],"stale-or-unknown");
+        let mut actual: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(),1024*1024).await.unwrap()).unwrap();
+        let mut expected: serde_json::Value = serde_json::from_slice(&to_bytes(expected.into_body(),1024*1024).await.unwrap()).unwrap();
+        for value in [&mut actual,&mut expected] {
+            if let Some(object)=value.as_object_mut() { object.remove("queryDurationMs"); }
+        }
+        assert_eq!(actual,expected,"{path}");
+    }
+    let health = flagged.clone().oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(health.status(),StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()").execute(&pool).await.unwrap();
     for (path, method, status) in [
         ("/covenants".into(), "POST", StatusCode::METHOD_NOT_ALLOWED),
         (
@@ -1272,7 +1289,10 @@ async fn fresh_dev_freshness_uses_vspc_without_fabricating_rest_observations(poo
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-indexer-source-freshness"], "stale-or-unknown");
+    let body: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(),1024*1024).await.unwrap()).unwrap();
+    assert_eq!(body["stale"],true);
 }
 
 #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
