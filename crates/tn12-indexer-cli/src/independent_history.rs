@@ -122,7 +122,7 @@ async fn prepare_one(
 }
 
 /// The freshness proxy is deliberately conservative, and is not reported as
-/// accepted-to-queryable p95. Missing samples disable repair admission.
+/// accepted-to-queryable p95. Scheduling uses live work, not this age proxy.
 pub async fn pressure(pool: &PgPool) -> Result<()> {
     sqlx::query("SELECT shadow_v2.history_sample() ")
         .execute(pool)
