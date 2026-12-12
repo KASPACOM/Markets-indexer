@@ -67,6 +67,7 @@ class Impact:
         self.constraints = constraints
         self.children = set()
         self.parent_keys = {r['oid']: {} for r in constraints}
+        self.child_keys = {r['oid']: {} for r in constraints}
         self.full = set()
         self.complete = True
         self.events = 0
@@ -82,6 +83,19 @@ class Impact:
             return
         self.children.add(table)
         for r in self.constraints:
+            if table == r['child_table'] and after is not None:
+                names = r['child_columns']
+                if any(name not in after for name in names):
+                    self.complete = False
+                    return
+                if not r['supported']:
+                    self.full.add(r['oid'])
+                elif all(after[name] is not None for name in names):
+                    # MATCH SIMPLE exempts a key containing NULL. Check all
+                    # other new keys against the final parent state, including
+                    # updates whose FK value did not change.
+                    self.remember(self.child_keys[r['oid']],
+                                  {name: after[name] for name in names})
             if table != r['parent_table'] or before is None:
                 continue  # Inserting a parent cannot invalidate an existing FK.
             names = r['parent_columns']
@@ -94,23 +108,39 @@ class Impact:
                 self.full.add(r['oid'])
                 continue
             key = {name: before[name] for name in names}
-            encoded = json.dumps(key, sort_keys=True)
-            keys = self.parent_keys[r['oid']]
-            if encoded not in keys:
-                self.key_bytes += len(encoded.encode())
-                keys[encoded] = key
-            if len(keys) > MAX_KEYS or self.key_bytes > MAX_KEY_BYTES:
-                self.complete = False
-                return
+            self.remember(self.parent_keys[r['oid']], key)
+
+    def remember(self, keys, key):
+        encoded = json.dumps(key, sort_keys=True)
+        if encoded not in keys:
+            self.key_bytes += len(encoded.encode())
+            keys[encoded] = key
+        if len(keys) > MAX_KEYS or self.key_bytes > MAX_KEY_BYTES:
+            self.complete = False
 
     def required(self, bank, current):
         if not self.complete or current != self.constraints:
             return current
         required = []
         for r in current:
-            if not r['supported'] or r['child_table'] in self.children or r['oid'] in self.full:
+            if not r['supported'] or r['oid'] in self.full:
                 required.append(r)
                 continue
+            child_keys = list(self.child_keys[r['oid']].values())
+            if child_keys:
+                # Probe the parent's unique index, not the entire child table.
+                # Missing keys conservatively invoke PostgreSQL's validator:
+                # a transient child may already have been deleted or updated.
+                predicate = sql.SQL(' AND ').join(
+                    sql.SQL('p.{} OPERATOR(pg_catalog.=) c.{}').format(
+                        sql.Identifier(parent), sql.Identifier(child))
+                    for parent, child in zip(r['parent_columns'], r['child_columns']))
+                query = sql.SQL('SELECT EXISTS(SELECT 1 FROM jsonb_populate_recordset(NULL::{},%s) c WHERE NOT EXISTS(SELECT 1 FROM {} p WHERE {})) AS missing').format(
+                    sql.Identifier(r['child_schema'], r['child_table']),
+                    sql.Identifier(r['parent_schema'], r['parent_table']), predicate)
+                if bank.execute(query, (Jsonb(child_keys),)).fetchone()['missing']:
+                    required.append(r)
+                    continue
             keys = list(self.parent_keys[r['oid']].values())
             if not keys:
                 continue
