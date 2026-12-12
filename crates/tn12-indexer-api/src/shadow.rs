@@ -145,9 +145,9 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     };
     let source_age = row.get::<Option<f64>, _>("source_age_seconds");
     let source_fresh = source_age.is_some_and(|age| (-5.0..=60.0).contains(&age));
-    let ready = row.get::<bool, _>("ready")
-        && row.get::<Option<i64>, _>("active_plan").is_none()
-        && source_fresh;
+    let consistent =
+        row.get::<bool, _>("ready") && row.get::<Option<i64>, _>("active_plan").is_none();
+    let ready = consistent && source_fresh;
     let generation = row.get::<i64, _>("generation");
     let manifest = row.get::<Option<serde_json::Value>, _>("seed_manifest");
     let fresh_dev = manifest.as_ref().is_some_and(|m| {
@@ -216,7 +216,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         )
             .into_response();
     }
-    if !ready {
+    if !consistent || (sync_post && !source_fresh) {
         return unavailable();
     }
     if imported_incomplete && !state.allow_incomplete_reads {
@@ -337,6 +337,28 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         Err(_) => return unavailable(),
     }
     let mut response = next.run(request).await;
+    // Measure the pinned observation again after the handler, without discarding
+    // consistent data merely because time elapsed while it was being read.
+    let source_fresh_at_response: bool = match sqlx::query_scalar(
+        "SELECT COALESCE(extract(epoch FROM clock_timestamp()-$1::text::timestamptz) BETWEEN -5 AND 60,false)",
+    )
+    .bind(row.get::<Option<String>, _>("source_checked_at"))
+    .fetch_one(&mut *tx)
+    .await {
+        Ok(fresh) => fresh,
+        Err(_) => return unavailable(),
+    };
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        "x-indexer-source-freshness",
+        HeaderValue::from_static(if source_fresh_at_response {
+            "fresh"
+        } else {
+            "stale-or-unknown"
+        }),
+    );
     // Axum JSON handlers materialize their response before returning. Holding
     // this transaction prevents guarded state changes across all handler reads.
     if tx.commit().await.is_err() {
@@ -535,7 +557,11 @@ pub async fn sync_status(pool: &PgPool, txid: &str, force: bool) -> Response {
                 }
             };
             body["queued"] = json!(queued);
-            body["syncMode"] = json!(if body["directSyncEnabled"]==true {"direct-transaction"}else{"canonical-feed-priority"});
+            body["syncMode"] = json!(if body["directSyncEnabled"] == true {
+                "direct-transaction"
+            } else {
+                "canonical-feed-priority"
+            });
             body["retryAfterMs"] = json!(1000);
             body["decodingStatus"] = json!(if decoded { "decoded" } else { "pending" });
             let generation = body["generation"].as_i64();

@@ -112,8 +112,44 @@ async fn unpublished_read_waits_and_recovery_can_publish(pool: PgPool) {
     delayed_publication(pool, 0, "GET").await;
 }
 #[sqlx::test(migrations = false)]
-async fn stale_read_selects_new_generation_without_reading_old_bank(pool: PgPool) {
-    delayed_publication(pool, 6000, "GET").await;
+async fn published_lagged_reads_return_data_without_waiting(pool: PgPool) {
+    fixture(&pool).await;
+    for (age, expected) in [(4700_i64, "fresh"), (19000, "stale"), (3600000, "stale")] {
+        for method in ["GET", "HEAD"] {
+            sqlx::query("UPDATE shadow_v2.serving SET ready=true,bank='b',checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint-$1")
+                .bind(age).execute(&pool).await.unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let response = tokio::time::timeout(
+                Duration::from_secs(1),
+                pinned_with_selection_budget(
+                    state(&pool, calls.clone()),
+                    read(method),
+                    Duration::from_secs(8),
+                ),
+            )
+            .await
+            .expect("published reads must not wait for catch-up")
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-indexer-serving-freshness"], expected);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert!(
+                response.headers()["x-indexer-serving-age-ms"]
+                    .to_str()
+                    .unwrap()
+                    .parse::<i64>()
+                    .unwrap()
+                    >= age
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            if method == "GET" {
+                assert_eq!(
+                    to_bytes(response.into_body(), 1024).await.unwrap(),
+                    "bank-b"
+                );
+            }
+        }
+    }
 }
 #[sqlx::test(migrations = false)]
 async fn head_uses_the_same_publication_fence(pool: PgPool) {
@@ -121,15 +157,30 @@ async fn head_uses_the_same_publication_fence(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn nearly_expired_read_waits_for_a_new_generation_before_handler(pool: PgPool) {
-    delayed_publication(pool, 4700, "GET").await;
+async fn stale_health_still_reports_unavailable(pool: PgPool) {
+    fixture(&pool).await;
+    sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=checkpoint_ms-19000")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let req = Request::builder()
+        .uri("/health")
+        .body(Body::empty())
+        .unwrap();
+    let response =
+        pinned_with_selection_budget(state(&pool, calls.clone()), req, Duration::from_millis(100))
+            .await
+            .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[sqlx::test(migrations = false)]
 async fn timeout_never_invokes_handler_and_releases_pins(pool: PgPool) {
     fixture(&pool).await;
     let calls = Arc::new(AtomicUsize::new(0));
-    for offset_ms in [-6000_i64, 60000_i64] {
+    for offset_ms in [60000_i64, 120000_i64] {
         sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint+$1")
         .bind(offset_ms)
         .execute(&pool)
@@ -324,7 +375,7 @@ async fn mutation_and_database_errors_are_not_retried(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn expiry_during_handler_does_not_repeat_the_handler(pool: PgPool) {
+async fn expiry_during_handler_returns_data_and_does_not_repeat_the_handler(pool: PgPool) {
     fixture(&pool).await;
     let calls = Arc::new(AtomicUsize::new(0));
     let route = Router::new().route(
@@ -344,14 +395,9 @@ async fn expiry_during_handler_does_not_repeat_the_handler(pool: PgPool) {
     let state = Serving::new(pool.clone(), [route.clone(), route]);
     sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint").execute(&pool).await.unwrap();
     let response = pinned(state, read("GET")).await.unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(
-            &to_bytes(response.into_body(), 1024).await.unwrap()
-        )
-        .unwrap()["error"],
-        "serving_snapshot_stale"
-    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-indexer-serving-freshness"], "stale");
+    assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap(), "old");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
