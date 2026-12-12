@@ -17,7 +17,19 @@ impl ReadPolicy {
         }
         match value.map(|v| v.to_str()) {
             None => Ok(Self::Published),
-            Some(Ok("strict")) => Ok(Self::Strict),
+            Some(Ok("strict")) => {
+                // These routes report independent transaction/health evidence,
+                // not a pinned serving checkpoint. Do not promise its age bound.
+                let parts: Vec<_> = path.trim_matches('/').split('/').collect();
+                if matches!(
+                    parts.as_slice(),
+                    ["tx", _] | ["tx", _, "sync"] | ["livez"] | ["metrics"] | ["health", "history"]
+                ) {
+                    Err("strict_read_not_supported")
+                } else {
+                    Ok(Self::Strict)
+                }
+            }
             Some(Ok("display"))
                 if matches!(*method, Method::GET | Method::HEAD) && display_route(path) =>
             {
@@ -121,6 +133,27 @@ mod tests {
         );
         headers.append("x-indexer-read-policy", "strict".parse().unwrap());
         assert!(ReadPolicy::parse(&Method::GET, "/covenants", &headers).is_err());
+    }
+    #[test]
+    fn strict_policy_cannot_bypass_checkpoint_fence_through_metadata_routes() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-indexer-read-policy", "strict".parse().unwrap());
+        for path in [
+            "/tx/abc",
+            "/tx/abc/sync",
+            "/livez",
+            "/metrics",
+            "/health/history",
+        ] {
+            assert_eq!(
+                ReadPolicy::parse(&Method::GET, path, &headers),
+                Err("strict_read_not_supported")
+            );
+        }
+        assert_eq!(
+            ReadPolicy::parse(&Method::GET, "/covenants", &headers),
+            Ok(ReadPolicy::Strict)
+        );
     }
     #[test]
     fn absent_policy_uses_published_reads() {
