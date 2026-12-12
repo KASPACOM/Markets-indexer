@@ -3,6 +3,31 @@
 use super::*;
 use tn12_indexer_crawl::RestClient;
 
+// A normally replayed transaction needs publication, not another node fetch.
+// Keep its hint intact: after a removal or checkpoint rewind it can be prepared
+// again. This optimization does not publish or certify any receipt.
+const NEXT_REQUEST: &str = r#"
+UPDATE shadow_v2.tx_sync_requests SET attempted_at=clock_timestamp()
+WHERE txid=(
+    SELECT r.txid FROM shadow_v2.tx_sync_requests r
+    WHERE expires_at>clock_timestamp()
+      AND (attempted_at IS NULL OR attempted_at<clock_timestamp()-interval '2 seconds')
+      AND NOT EXISTS(SELECT 1 FROM shadow_v2.direct_sync d WHERE d.txid=r.txid)
+      AND NOT EXISTS(
+          SELECT 1 FROM shadow_v2.acceptance_events e
+          JOIN shadow_v2.plans p ON p.id=e.plan_id
+          JOIN blocks b ON b.hash=e.block_hash
+          CROSS JOIN shadow_v2.control c
+          WHERE e.txid=r.txid AND e.kind='accepted' AND p.status='completed'
+            AND b.is_chain_block AND b.blue_score<=c.checkpoint_score
+            AND NOT EXISTS(
+                SELECT 1 FROM shadow_v2.acceptance_events removed
+                WHERE removed.kind='removed' AND removed.block_hash=e.block_hash
+                  AND (removed.plan_id,removed.cursor)>(e.plan_id,e.cursor)))
+    ORDER BY attempted_at NULLS FIRST,requested_at,txid LIMIT 1
+) RETURNING txid
+"#;
+
 pub struct PreparedDirect {
     ready: tokio::sync::mpsc::Receiver<(
         tn12_indexer_core::RestTransaction,
@@ -41,7 +66,8 @@ impl PreparedDirect {
                 let Ok(slot) = sender.reserve().await else {
                     return;
                 };
-                let candidate:Result<Option<Vec<u8>>,sqlx::Error>=sqlx::query_scalar("UPDATE shadow_v2.tx_sync_requests SET attempted_at=clock_timestamp() WHERE txid=(SELECT r.txid FROM shadow_v2.tx_sync_requests r WHERE expires_at>clock_timestamp() AND (attempted_at IS NULL OR attempted_at<clock_timestamp()-interval '2 seconds') AND NOT EXISTS(SELECT 1 FROM shadow_v2.direct_sync d WHERE d.txid=r.txid) ORDER BY attempted_at NULLS FIRST,requested_at,txid LIMIT 1) RETURNING txid").fetch_optional(&pool).await;
+                let candidate: Result<Option<Vec<u8>>, sqlx::Error> =
+                    sqlx::query_scalar(NEXT_REQUEST).fetch_optional(&pool).await;
                 let txid = match candidate {
                     Ok(Some(id)) => hex::encode(id),
                     Ok(None) => {
@@ -58,7 +84,14 @@ impl PreparedDirect {
                 };
                 let fetch = async {
                     let mut source = ShadowSource::connect(&endpoint, &network).await?;
-                    source.direct_transaction_with_archive(&rest, &txid, confirmations, parent_archive.as_deref()).await
+                    source
+                        .direct_transaction_with_archive(
+                            &rest,
+                            &txid,
+                            confirmations,
+                            parent_archive.as_deref(),
+                        )
+                        .await
                 };
                 match tokio::time::timeout(Duration::from_secs(8), fetch).await {
                     Ok(Ok((body, anchor))) => slot.send((body, anchor, std::time::Instant::now())),
