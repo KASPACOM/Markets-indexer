@@ -621,6 +621,26 @@ pub(crate) fn last_verified_browsing(request: &Request) -> bool {
         return false;
     }
     let parts: Vec<_> = request.uri().path().split('/').collect();
+    // Identity and mint discovery omit current spendable outputs. Repeated
+    // selector keys are rejected so parser precedence cannot broaden the read.
+    if matches!(parts.as_slice(), ["", "covenants"] | ["", "covenants", _]) {
+        let Ok(axum::extract::Query(query)) =
+            axum::extract::Query::<Vec<(String, String)>>::try_from_uri(request.uri())
+        else {
+            return false;
+        };
+        let exactly = |key: &str, value: &str| {
+            let values: Vec<_> = query.iter().filter(|(k, _)| k == key).collect();
+            values.len() == 1 && values[0].1 == value
+        };
+        return match parts.as_slice() {
+            ["", "covenants"] => exactly("template", "KCC20") && exactly("verified_only", "true"),
+            ["", "covenants", id] => {
+                id.len() == 64 && hex::decode(id).is_ok() && exactly("limit", "0")
+            }
+            _ => false,
+        };
+    }
     // These raw reads are needed only to display a fee market/account. The
     // backend opt-in is scoped to dashboard requests, never claim construction.
     if let ["", "kcc20", id, "utxos"] | ["", "kcc20", "fee-markets", id, "receipts"] =
@@ -782,6 +802,56 @@ mod tests {
                 .body(Body::empty())
                 .unwrap()
         ));
+    }
+
+    #[test]
+    fn identity_display_requires_bounded_verified_queries() {
+        let id = "ab".repeat(32);
+        for (path, allowed) in [
+            (
+                "/covenants?template=KCC20&verified_only=true&limit=20".to_owned(),
+                true,
+            ),
+            (format!("/covenants/{id}?limit=0"), true),
+            ("/covenants".to_owned(), false),
+            ("/covenants?template=KCC20".to_owned(), false),
+            (
+                "/covenants?template=KCC20&verified_only=false".to_owned(),
+                false,
+            ),
+            (
+                "/covenants?template=OTHER&verified_only=true".to_owned(),
+                false,
+            ),
+            (
+                "/covenants?template=KCC20&template=OTHER&verified_only=true".to_owned(),
+                false,
+            ),
+            (
+                "/covenants?template=KCC20&verified_only=true&verified_only=false".to_owned(),
+                false,
+            ),
+            (format!("/covenants/{id}"), false),
+            (format!("/covenants/{id}?limit=1"), false),
+            (format!("/covenants/{id}?limit=0&limit=10"), false),
+            ("/covenants/not-an-id?limit=0".to_owned(), false),
+        ] {
+            for method in ["GET", "HEAD", "POST"] {
+                for policy in ["current", "last-verified"] {
+                    let req = Request::builder()
+                        .method(method)
+                        .uri(&path)
+                        .header("x-indexer-read-consistency", policy)
+                        .body(Body::empty())
+                        .unwrap();
+                    assert_eq!(
+                        last_verified_browsing(&req),
+                        allowed && method != "POST" && policy == "last-verified",
+                        "{method} {path} {policy}"
+                    );
+                }
+            }
+        }
     }
 
     #[sqlx::test(migrations = false)]
