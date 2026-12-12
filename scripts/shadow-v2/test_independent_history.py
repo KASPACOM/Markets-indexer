@@ -242,6 +242,20 @@ class History(WorkerSplit):
         self.scalar("SELECT shadow_v2.history_discover('next-decoder',16)")
         self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_jobs WHERE decoder_revision='next-decoder'"),3)
 
+    def test_same_decoder_migration_retires_legacy_jobs_without_resetting_progress(self):
+        for n in range(1,3):self.enqueue(n)
+        (prepared,prepared_epoch),(leased,lease_epoch)=self.claim()
+        self.assertTrue(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{\"proof\":1}','{\"state\":1}',0)",(prepared,prepared_epoch)))
+        # Simulate the old migration: update the decoder without cleanup.
+        self.c.execute("UPDATE shadow_v2.history_control SET decoder_revision='next-decoder',mode='prepare',scan_cursor=2")
+        self.assertGreater(self.scalar('SELECT retained_bytes FROM shadow_v2.history_control'),0)
+        self.scalar("SELECT shadow_v2.history_set_decoder('next-decoder')")
+        self.assertEqual(self.scalar('SELECT retained_bytes FROM shadow_v2.history_control'),0)
+        self.assertTrue(self.scalar("SELECT mode='prepare' AND scan_cursor=2 FROM shadow_v2.history_control"))
+        for job,epoch in [(prepared,prepared_epoch),(leased,lease_epoch)]:
+            self.assertTrue(self.scalar("SELECT state='superseded' AND evidence IS NULL AND affected IS NULL AND lease_owner IS NULL AND lease_until IS NULL AND lease_epoch>%s FROM shadow_v2.history_jobs WHERE id=%s",(epoch,job)))
+            self.assertFalse(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",(job,epoch)))
+
     def test_workers_and_observers_cannot_change_approved_decoder(self):
         for role in ['markets_history_worker','markets_history_observer']:
             self.c.execute('SET ROLE '+role)

@@ -1143,6 +1143,7 @@ async fn independent_history_lock_contention_defers_without_failure_budget(pool:
     for query in [
         "SELECT 1 FROM shadow_v2.control FOR SHARE",
         "SELECT 1 FROM shadow_v2.history_control FOR UPDATE",
+        "SELECT pg_advisory_xact_lock(1415074642,1)",
     ] {
         let before=independent_history_state(&pool).await;
         let mut reader=pool.begin().await.unwrap();
@@ -1163,6 +1164,13 @@ async fn independent_history_lock_contention_defers_without_failure_budget(pool:
         .execute(&pool).await.unwrap();
     let mut tx=pool.begin().await.unwrap();
     let (epoch,plan)=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().unwrap();
+    // Admission stays serialized until the correction commits, not just during
+    // the queue check. request_tx_sync takes this same transaction lock.
+    let mut admission=pool.begin().await.unwrap();
+    let available:bool=sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(1415074642,1)")
+        .fetch_one(&mut *admission).await.unwrap();
+    assert!(!available,"history ownership must retain the direct-admission lock");
+    admission.rollback().await.unwrap();
     writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();
     tx.commit().await.unwrap();
     assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
