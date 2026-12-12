@@ -345,7 +345,8 @@ async fn dev_incomplete_reads_preserve_available_data_and_recovery_fences(pool: 
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-indexer-source-freshness"], "stale-or-unknown");
     sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()")
         .execute(&pool)
         .await
