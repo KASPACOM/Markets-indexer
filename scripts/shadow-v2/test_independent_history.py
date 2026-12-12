@@ -22,6 +22,12 @@ class History(WorkerSplit):
     def claim(self,owner='worker'):
         return self.c.execute("SELECT id,lease_epoch FROM shadow_v2.history_claim(%s,2)",(owner,)).fetchall()
 
+    def test_preparation_runs_despite_stale_live_pressure(self):
+        self.enqueue()
+        self.c.execute("UPDATE shadow_v2.history_control SET pause_reason='live_pressure',healthy_since=NULL,last_sample_at=NULL")
+        self.assertEqual(len(self.claim()),1)
+        self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
+
     def test_discovery_idempotent_and_keeps_old_attempts(self):
         self.enqueue()
         self.scalar("SELECT shadow_v2.history_discover('fixture',16)")

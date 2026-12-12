@@ -136,7 +136,7 @@ BEGIN
  PERFORM 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE;
  SELECT greatest(0,2-count(*))::integer INTO available FROM shadow_v2.history_jobs WHERE state='preparing' AND lease_until>clock_timestamp();
  IF available=0 THEN RETURN; END IF;
- IF NOT EXISTS(SELECT 1 FROM shadow_v2.history_control WHERE mode<>'disabled' AND retained_bytes<byte_limit AND coalesce(pause_reason,'') NOT IN ('live_pressure','metrics_unavailable')) THEN RETURN; END IF;
+ IF NOT EXISTS(SELECT 1 FROM shadow_v2.history_control WHERE mode<>'disabled' AND retained_bytes<byte_limit) THEN RETURN; END IF;
  RETURN QUERY UPDATE shadow_v2.history_jobs j SET state='preparing',lease_owner=p_owner,
   lease_epoch=lease_epoch+1,lease_until=clock_timestamp()+interval '60 seconds',attempts=attempts+1,updated_at=clock_timestamp()
  WHERE id IN (SELECT q.id FROM shadow_v2.history_jobs q CROSS JOIN shadow_v2.history_control c
@@ -233,7 +233,7 @@ BEGIN
  FROM shadow_v2.history_pressure WHERE observed_at>=clock_timestamp()-interval '60 seconds';
  good:=coalesce(source_age BETWEEN 0 AND 5000 AND serving_age BETWEEN 0 AND 2000 AND p95<=2000 AND n>=2,false);
  UPDATE shadow_v2.history_control SET last_sample_at=clock_timestamp(),
-  pause_reason=CASE WHEN source_age IS NULL OR serving_age IS NULL THEN 'metrics_unavailable' WHEN NOT good THEN 'live_pressure' ELSE NULL END,
+  pause_reason=CASE WHEN EXISTS(SELECT 1 FROM shadow_v2.control WHERE active_plan IS NOT NULL) THEN 'canonical_busy' WHEN EXISTS(SELECT 1 FROM shadow_v2.tx_sync_requests WHERE expires_at>clock_timestamp()) THEN 'direct_sync_pending' ELSE NULL END,
   healthy_since=CASE WHEN good THEN coalesce(healthy_since,clock_timestamp()) END;
 END $$;
 REVOKE ALL ON FUNCTION shadow_v2.history_admission_failed(bigint,text,text),shadow_v2.history_retry(bigint),shadow_v2.history_sample() FROM PUBLIC;
