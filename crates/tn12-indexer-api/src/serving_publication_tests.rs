@@ -7,21 +7,21 @@ use sqlx::{Connection, PgConnection};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 async fn fixture(pool: &PgPool) {
-    sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(bank text,generation bigint,sequence bigint,reorg_epoch bigint,ready boolean,checkpoint_ms bigint); INSERT INTO shadow_v2.serving VALUES('a',1,1,0,false,(extract(epoch FROM clock_timestamp())*1000)::bigint)")
+    sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(bank text,generation bigint,sequence bigint,reorg_epoch bigint,ready boolean,invalidation_pending boolean DEFAULT false,checkpoint_ms bigint); INSERT INTO shadow_v2.serving VALUES('a',1,1,0,false,false,(extract(epoch FROM clock_timestamp())*1000)::bigint)")
         .execute(pool).await.unwrap();
 }
 
 fn read(method: &str) -> Request {
     Request::builder()
         .method(method)
-        .uri("/balances")
+        .uri("/kcc20/markets")
         .body(Body::empty())
         .unwrap()
 }
 
 fn state(pool: &PgPool, calls: Arc<AtomicUsize>) -> Serving {
     let a = Router::new().route(
-        "/balances",
+        "/kcc20/markets",
         get(|| async {
             panic!("unpublished bank used");
             #[allow(unreachable_code)]
@@ -29,7 +29,7 @@ fn state(pool: &PgPool, calls: Arc<AtomicUsize>) -> Serving {
         }),
     );
     let b = Router::new().route(
-        "/balances",
+        "/kcc20/markets",
         get(move || {
             let calls = calls.clone();
             async move {
@@ -123,7 +123,7 @@ async fn published_lagged_reads_return_data_without_waiting(pool: PgPool) {
                 Duration::from_secs(1),
                 pinned_with_selection_budget(
                     state(&pool, calls.clone()),
-                    read(method),
+                    { let mut req=read(method); req.headers_mut().insert("x-indexer-read-consistency",HeaderValue::from_static("last-verified")); req },
                     Duration::from_secs(8),
                 ),
             )
@@ -379,7 +379,7 @@ async fn expiry_during_handler_returns_data_and_does_not_repeat_the_handler(pool
     fixture(&pool).await;
     let calls = Arc::new(AtomicUsize::new(0));
     let route = Router::new().route(
-        "/balances",
+        "/kcc20/markets",
         get({
             let calls = calls.clone();
             move || {
@@ -393,12 +393,19 @@ async fn expiry_during_handler_returns_data_and_does_not_repeat_the_handler(pool
         }),
     );
     let state = Serving::new(pool.clone(), [route.clone(), route]);
-    sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint").execute(&pool).await.unwrap();
-    let response = pinned(state, read("GET")).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["x-indexer-serving-freshness"], "stale");
-    assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap(), "old");
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for (policy,status) in [("last-verified",StatusCode::OK),("current",StatusCode::SERVICE_UNAVAILABLE)] {
+        sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint").execute(&pool).await.unwrap();
+        let mut req=read("GET");
+        req.headers_mut().insert("x-indexer-read-consistency",HeaderValue::from_static(policy));
+        let before=calls.load(Ordering::SeqCst);
+        let response = pinned(state.clone(), req).await.unwrap();
+        assert_eq!(response.status(),status);
+        if policy=="last-verified" {
+            assert_eq!(response.headers()["x-indexer-serving-freshness"], "stale");
+            assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap(), "old");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst),before+1);
+    }
 }
 
 #[sqlx::test(migrations = false)]

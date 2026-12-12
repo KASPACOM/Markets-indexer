@@ -1030,7 +1030,7 @@ async fn fresh_dev_sync_queues_without_independent_canonical_writes(pool: PgPool
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::OK);
     sqlx::query(
         "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp(),seed_manifest='{}'",
     )
