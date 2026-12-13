@@ -489,11 +489,14 @@ async fn pinned_with_selection_budget(
         request.method(),
         &axum::http::Method::GET | &axum::http::Method::HEAD
     );
-    // Data reads can use a consistent published snapshot regardless of its age.
-    // Health and mutation paths retain their existing freshness requirement.
+    // Published reads retain develop's availability semantics. Explicit
+    // strict reads always win; compatibility display selectors are audited.
     let allow_lagged_read = wait_for_publication
         && policy != ReadPolicy::Strict
-        && !matches!(request.uri().path(), "/health" | "/health/live" | "/readyz");
+        && (request.uri().path() == "/readyz"
+            || last_verified_browsing(&request)
+            || (!request.headers().contains_key("x-indexer-read-consistency")
+                && !matches!(request.uri().path(), "/health" | "/health/live")));
     // One deadline includes pool acquisition, lock acquisition, queries and waits.
     let selection_deadline = tokio::time::Instant::now() + selection_budget;
     let selection = async {
@@ -505,9 +508,9 @@ async fn pinned_with_selection_budget(
             sqlx::query("SELECT pg_advisory_xact_lock_shared(73421001)")
                 .execute(&mut *tx)
                 .await?;
-            let row = sqlx::query("SELECT bank,generation,sequence,reorg_epoch,(ready AND NOT invalidation_pending) AS ready,checkpoint_ms FROM shadow_v2.serving")
+            let row = sqlx::query("SELECT bank,generation,sequence,reorg_epoch,ready,invalidation_pending,checkpoint_ms FROM shadow_v2.serving")
             .fetch_one(&mut *tx).await?;
-            if !row.get::<bool, _>("ready") {
+            if !row.get::<bool, _>("ready") || row.get::<bool, _>("invalidation_pending") {
                 tx.rollback().await?;
                 if wait_for_publication {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -532,7 +535,7 @@ async fn pinned_with_selection_budget(
                 .fetch_one(&mut *tx)
                 .await?;
             let unchanged: bool = sqlx::query_scalar(
-                "SELECT ready AND bank=$1 AND generation=$2 AND sequence=$3 FROM shadow_v2.serving",
+                "SELECT ready AND NOT invalidation_pending AND bank=$1 AND generation=$2 AND sequence=$3 FROM shadow_v2.serving",
             )
             .bind(&bank)
             .bind(generation)
@@ -604,7 +607,10 @@ async fn pinned_with_selection_budget(
     response
         .headers_mut()
         .insert("cache-control", HeaderValue::from_static("no-store"));
-
+    response.headers_mut().insert(
+        "x-indexer-serving-checkpoint-ms",
+        HeaderValue::from_str(&checkpoint_ms.to_string())?,
+    );
     response.headers_mut().insert(
         "x-indexer-serving-generation",
         HeaderValue::from_str(&generation.to_string())?,
@@ -618,6 +624,70 @@ async fn pinned_with_selection_budget(
         .insert("x-indexer-serving-bank", HeaderValue::from_str(&bank)?);
     tx.commit().await?;
     Ok(response)
+}
+
+/// Only audited presentation reads may opt into the last published bank.
+/// Fee dashboard inputs are display-only; builders must request current state.
+pub(crate) fn last_verified_browsing(request: &Request) -> bool {
+    if request.headers().get("x-indexer-read-policy").is_some_and(|v| v == "strict") {
+        return false;
+    }
+    if !matches!(
+        request.method(),
+        &axum::http::Method::GET | &axum::http::Method::HEAD
+    ) || request
+        .headers()
+        .get_all("x-indexer-read-consistency")
+        .iter()
+        .count()
+        != 1
+        || request
+            .headers()
+            .get("x-indexer-read-consistency")
+            .and_then(|v| v.to_str().ok())
+            != Some("last-verified")
+    {
+        return false;
+    }
+    let parts: Vec<_> = request.uri().path().split('/').collect();
+    // These raw reads are needed only to display a fee market/account. The
+    // backend opt-in is scoped to dashboard requests, never claim construction.
+    if let ["", "kcc20", id, "utxos"] | ["", "kcc20", "fee-markets", id, "receipts"] =
+        parts.as_slice()
+    {
+        return id.len() == 64 && hex::decode(id).is_ok();
+    }
+    matches!(
+        parts.as_slice(),
+        ["", "explorer", "summary" | "search"]
+            | [
+                "",
+                "kcc20",
+                "markets" | "discovery" | "market-snapshots" | "wrappers" | "listings" | "bids"
+            ]
+            | ["", "kcc20", "wrappers" | "fee-markets", "by-canonical", _]
+            | [
+                "",
+                "kcc20",
+                _,
+                "summary"
+                    | "holders"
+                    | "orderbook"
+                    | "stats"
+                    | "candles"
+                    | "activity"
+                    | "listings"
+                    | "bids"
+                    | "trades"
+            ]
+            | [
+                "",
+                "addresses",
+                _,
+                "kcc20",
+                "orders" | "balances" | "portfolio" | "portfolio-assets" | "trades" | "actions"
+            ]
+    )
 }
 
 /// Verify effective privileges, including ownership and inherited roles.
@@ -655,6 +725,185 @@ mod tests {
             .uri("/balances")
             .body(Body::empty())
             .unwrap()
+    }
+
+    #[test]
+    fn browsing_policy_is_explicit_and_route_limited() {
+        assert!(!last_verified_browsing(&Request::builder()
+            .uri("/kcc20/markets")
+            .header("x-indexer-read-policy", "strict")
+            .header("x-indexer-read-consistency", "last-verified")
+            .body(Body::empty()).unwrap()));
+
+        for path in [
+            "/kcc20/markets",
+            "/kcc20/a/orderbook",
+            "/addresses/a/kcc20/portfolio",
+            "/kcc20/wrappers/by-canonical/a",
+        ] {
+            for policy in [
+                None,
+                Some("current"),
+                Some("unknown"),
+                Some("last-verified"),
+            ] {
+                let mut builder = Request::builder().uri(path);
+                if let Some(policy) = policy {
+                    builder = builder.header("x-indexer-read-consistency", policy);
+                }
+                assert_eq!(
+                    last_verified_browsing(&builder.body(Body::empty()).unwrap()),
+                    policy == Some("last-verified")
+                );
+            }
+        }
+        for path in [
+            "/unknown",
+            "/utxos",
+            "/kcc20/a/utxos",
+            "/kcc20/a/quote",
+            "/tx/a",
+            "/tx/a/sync",
+            "/tx/a/settlement-status",
+            "/kcc20/freshness",
+            "/health/live",
+            "/kcc20/fee-markets/a/receipts",
+            "/kcc20/snapshot/controllers/a/claims/b",
+            "/kcc20/markets/",
+        ] {
+            assert!(
+                !last_verified_browsing(
+                    &Request::builder()
+                        .uri(path)
+                        .header("x-indexer-read-consistency", "last-verified")
+                        .body(Body::empty())
+                        .unwrap()
+                ),
+                "{path}"
+            );
+        }
+        for path in [
+            format!("/kcc20/{}/utxos", "ab".repeat(32)),
+            format!("/kcc20/fee-markets/{}/receipts", "ab".repeat(32)),
+        ] {
+            for policy in ["current", "last-verified"] {
+                assert_eq!(
+                    last_verified_browsing(
+                        &Request::builder()
+                            .uri(&path)
+                            .header("x-indexer-read-consistency", policy)
+                            .body(Body::empty())
+                            .unwrap()
+                    ),
+                    policy == "last-verified"
+                );
+            }
+        }
+        for method in ["POST", "PUT", "DELETE"] {
+            assert!(!last_verified_browsing(
+                &Request::builder()
+                    .method(method)
+                    .uri("/kcc20/markets")
+                    .header("x-indexer-read-consistency", "last-verified")
+                    .body(Body::empty())
+                    .unwrap()
+            ));
+        }
+        assert!(!last_verified_browsing(
+            &Request::builder()
+                .uri("/kcc20/markets")
+                .header("x-indexer-read-consistency", "last-verified")
+                .header("x-indexer-read-consistency", "current")
+                .body(Body::empty())
+                .unwrap()
+        ));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn last_verified_age_matrix_keeps_explicit_strict_and_readiness(pool: PgPool) {
+        fixture(&pool).await;
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let router = Router::new().fallback({
+            let count = count.clone();
+            move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { "verified-data" }
+            }
+        });
+        let state = Serving::new(pool.clone(), [router.clone(), router]);
+        for age in [2_i64, 10, 60, 600] {
+            let checkpoint: i64 = sqlx::query_scalar("UPDATE shadow_v2.serving SET checkpoint_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint-$1 RETURNING checkpoint_ms").bind(age*1000).fetch_one(&pool).await.unwrap();
+            for (path, policy, accepts_old) in [
+                ("/kcc20/markets", Some("last-verified"), true),
+                ("/kcc20/markets", None, true),
+                ("/kcc20/markets", Some("current"), false),
+                ("/unknown", Some("last-verified"), false),
+                ("/health/live", Some("last-verified"), false),
+                ("/kcc20/freshness", Some("last-verified"), false),
+                ("/readyz", None, true),
+            ] {
+                let mut req = Request::builder().uri(path);
+                if let Some(policy) = policy {
+                    req = req.header("x-indexer-read-consistency", policy);
+                }
+                let before = count.load(std::sync::atomic::Ordering::SeqCst);
+                let response = pinned_with_selection_budget(
+                    state.clone(),
+                    req.body(Body::empty()).unwrap(),
+                    Duration::from_millis(75),
+                )
+                .await
+                .unwrap();
+                let allowed = age <= 10 || accepts_old;
+                assert_eq!(
+                    response.status(),
+                    if allowed {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    },
+                    "{age} {path} {policy:?}"
+                );
+                assert_eq!(
+                    count.load(std::sync::atomic::Ordering::SeqCst) - before,
+                    usize::from(allowed)
+                );
+                if allowed {
+                    assert_eq!(
+                        response.headers()["x-indexer-serving-checkpoint-ms"],
+                        checkpoint.to_string()
+                    );
+                    assert_eq!(
+                        response.headers()["x-indexer-serving-freshness"],
+                        if age <= 10 { "fresh" } else { "stale" }
+                    );
+                }
+            }
+        }
+        for (ready, invalidating) in [(false, false), (true, true)] {
+            sqlx::query("UPDATE shadow_v2.serving SET ready=$1,invalidation_pending=$2")
+                .bind(ready)
+                .bind(invalidating)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for path in ["/kcc20/markets", "/readyz"] {
+                let before = count.load(std::sync::atomic::Ordering::SeqCst);
+                let response = pinned_with_selection_budget(
+                    state.clone(),
+                    Request::builder()
+                        .uri(path)
+                        .header("x-indexer-read-consistency", "last-verified")
+                        .body(Body::empty())
+                        .unwrap(),
+                    Duration::from_millis(75),
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), before);
+            }
+        }
     }
 
     #[sqlx::test(migrations = false)]
