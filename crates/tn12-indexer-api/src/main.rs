@@ -6,6 +6,7 @@
 
 #![recursion_limit = "512"]
 
+mod covenant_evidence;
 mod shadow;
 mod serving;
 mod read_policy;
@@ -652,6 +653,7 @@ fn build_router(state: AppState) -> Router {
         .route("/covenants/{script_hash}", get(covenant_detail))
         .route("/covenants/{script_hash}/actions", get(covenant_actions))
         .route("/covenants/{script_hash}/utxos", get(covenant_utxos))
+        .route("/covenants/{script_hash}/evidence", get(covenant_evidence::lookup))
         .route("/kcom/campaigns/{graph_id}", get(kcom_campaign))
         .route("/kcom/campaigns/{graph_id}/participants/{authority}", get(kcom_participant))
         .route("/addresses/{address}/covenants", get(covenants_for_address))
