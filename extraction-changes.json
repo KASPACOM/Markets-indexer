@@ -1,5 +1,5 @@
 {
-  "Cargo.lock": "97e24ff7cb26028aa1280f164a034eac417fafad67a68eb867fac9ce2c636866",
+  "Cargo.lock": "ef03e537ebd68a0561efb0733cf848d0fe743ea02218f2f77f2d3154f12c4fd5",
   "Cargo.toml": "2e61fd2c4aaa8f632be6e00b74222254270b1359ab35852b1c0ee470d65a7b35",
   "Dockerfile.shadow-v2": "b99082d5cbc6e69354a8a318b6e96d0b9f6a6ec7e2a4dcddda55f5c11dffb350",
   "crates/tn12-indexer-api/Cargo.toml": "cf1b70f2832b02793a6ef102059faec1d98ec7b952d8f33318f0eb3a6de5b9ab",
@@ -20,7 +20,7 @@
   "crates/tn12-indexer-db/src/queries/kcc20_token_summaries.sql": "9c3c87a2f9c4e1e5b74faea7bf26e89db38f65c6319462d4c75652e0c178833c",
   "crates/tn12-indexer-db/src/repo.rs": "e6d1bbd6deb171499477e82ad45304d0942030e9a359f9735c319e4b3f36f1ad",
   "crates/tn12-indexer-db/src/shadow.rs": "3064076555eed006dd715e51fbd298906229e4e6e85005bcd8102d44bca55ab2",
-  "crates/tn12-indexer-db/tests/shadow_v2.rs": "1db3740dea9263a11015443ceb3ad0134b2ead1ff729622f8f0423a41421eb00",
+  "crates/tn12-indexer-db/tests/shadow_v2.rs": "6f9bed2df4c3f818a9634bff1ff28f023919b18380878af9c54a225cfc186bfa",
   "crates/tn12-indexer-decoder/src/kcc20_standard.rs": "1b3397dec71ff4ad636eab479b2df9e525655389becb61dcce0ae64178ef6866",
   "docs/architecture/tn10-shadow-v2.md": "fbab1653e81cf53e596cfefee3e632a47995108377bbc893d970d22f7a2106cb",
   "scripts/shadow-v2/archive.py": "1edca68cde358c35e4e3e581914054f29fa6793ed29a6881c48618c0a0201507",
@@ -28,5 +28,6 @@
   "scripts/shadow-v2/test_archive.py": "4e6afc52159573c8b87fb5531dd0955e38bfcc367c7648b7d4eaff1ed0a85def",
   "scripts/shadow-v2/test_coordination.py": "16f8001f578605a3aed3ef764d1761199bff854091a18e725f65dc05e5d6f935",
   "scripts/shadow-v2/test_snapshot.py": "1924f046fca4d093be0a54a7618477f4bb8b9d8dc52bea1d9545d20dd23aa394",
-  "crates/tn12-indexer-db/src/persist/deferred_decode.rs": "c51a7b685e45ec794f0895ef9758ae771852b3cd985c565c6c589ed432ad1b88"
+  "crates/tn12-indexer-db/src/persist/deferred_decode.rs": "c51a7b685e45ec794f0895ef9758ae771852b3cd985c565c6c589ed432ad1b88",
+  "crates/tn12-indexer-cli/Cargo.toml": "6e8e5f2847d7259709bb507aead697785405579f6acb32c120f5f11a832b7863"
 }

@@ -1400,3 +1400,18 @@ async fn history_removed_receipt_requires_new_transaction_acceptance(pool: PgPoo
     tx.rollback().await.unwrap();
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts").fetch_one(&pool).await.unwrap(),0);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_renewed_acceptance_after_removal_can_repair(pool: PgPool) {
+    let (writer,job)=independent_history_fixture(&pool).await;
+    let (plan,cursor,block):(i64,i64,Vec<u8>)=sqlx::query_as("SELECT plan_id,cursor,block_hash FROM shadow_v2.acceptance_events WHERE txid=$1")
+        .bind(vec![2u8;32]).fetch_one(&pool).await.unwrap();
+    // Synthetic append-only receipt order in this isolated proof fixture.
+    sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) VALUES($1,$2,'removed',NULL,$4),($1,$3,'accepted',$5,$4)")
+        .bind(plan).bind(cursor+1000).bind(cursor+1001).bind(block).bind(vec![2u8;32]).execute(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let (epoch,plan)=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().unwrap();
+    writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+}

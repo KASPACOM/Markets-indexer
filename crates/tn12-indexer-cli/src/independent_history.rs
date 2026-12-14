@@ -233,3 +233,7 @@ pub async fn apply_one(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "independent_history_tests.rs"]
+mod admission_tests;
