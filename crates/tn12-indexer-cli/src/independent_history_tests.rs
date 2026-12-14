@@ -8,6 +8,7 @@ use std::sync::{
     Arc,
 };
 use tn12_indexer_core::{RestTransaction, RestTxInput, RestTxOutput};
+use tn12_indexer_db::Persister;
 use tokio_tungstenite::tungstenite::Message;
 use workflow_rpc::messages::borsh::{BorshReqHeader, BorshServerMessageHeader, ServerMessageKind};
 use workflow_serializer::prelude::Serializable;
