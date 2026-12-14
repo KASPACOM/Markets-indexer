@@ -1,0 +1,319 @@
+//! Retained canonical spend facts let history progress without resurrecting outputs.
+use super::*;
+
+pub(super) async fn witnesses(
+    conn: &mut sqlx::PgConnection,
+    body: &RestTransaction,
+) -> Result<Value> {
+    let semantic: Vec<i64> = body
+        .outputs
+        .iter()
+        .filter(|o| !shadow_funding::plain(o))
+        .map(|o| i64::try_from(o.index))
+        .collect::<std::result::Result<_, _>>()?;
+    if semantic.is_empty() {
+        return Ok(serde_json::json!([]));
+    }
+    let rows: Vec<(i64,Vec<u8>,Vec<u8>,i64)> = sqlx::query_as(
+        "SELECT (i->>'previous_outpoint_index')::bigint,d.txid,d.block_hash,d.blue_score \
+         FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block \
+         CROSS JOIN LATERAL jsonb_array_elements(d.raw_transaction->'inputs') i \
+         WHERE d.status='pending' AND lower((d.raw_transaction->'inputs')::text)::jsonb @> $3 \
+         AND lower(i->>'previous_outpoint_hash')=$1 AND (i->>'previous_outpoint_index')::bigint=ANY($2) \
+         ORDER BY 1,d.txid LIMIT 33")
+        .bind(body.transaction_id.to_ascii_lowercase()).bind(&semantic)
+        .bind(serde_json::json!([{"previous_outpoint_hash":body.transaction_id.to_ascii_lowercase()}]))
+        .fetch_all(&mut *conn).await?;
+    anyhow::ensure!(
+        rows.len() <= semantic.len(),
+        "history integrity: conflicting retained spenders"
+    );
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for (vout, id, block, score) in rows {
+        anyhow::ensure!(
+            seen.insert(vout)
+                && hex::encode(&id) != body.transaction_id
+                && u64::try_from(score)?
+                    >= body
+                        .accepting_block_blue_score
+                        .context("history creator score missing")?,
+            "history integrity: conflicting or preceding retained spender"
+        );
+        let spender = RestTransaction {
+            transaction_id: hex::encode(&id),
+            accepting_block_hash: Some(hex::encode(&block)),
+            ..Default::default()
+        };
+        anyhow::ensure!(
+            shadow_history::retained_acceptance(conn, &spender).await?,
+            "history evidence changed: retained spender acceptance missing or removed"
+        );
+        result.push(
+            serde_json::json!({"vout":vout,"txid":hex::encode(id),"block":hex::encode(block)}),
+        );
+    }
+    Ok(Value::Array(result))
+}
+
+/// All mutations, including final spent state and derived state, belong to the
+/// same guarded step. Its undo must be captured before finish_step advances.
+pub(super) async fn finish(
+    conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    body: &RestTransaction,
+    spent: &Value,
+    undo_start: i64,
+) -> Result<()> {
+    let mut families = HashSet::new();
+    for witness in spent
+        .as_array()
+        .context("history spent proof is not an array")?
+    {
+        let vout = witness["vout"]
+            .as_i64()
+            .context("history spent index missing")?;
+        let spender = hex::decode(
+            witness["txid"]
+                .as_str()
+                .context("history spender missing")?,
+        )?;
+        let block = hex::decode(
+            witness["block"]
+                .as_str()
+                .context("history spend block missing")?,
+        )?;
+        let family: Vec<u8>=sqlx::query_scalar(
+            "UPDATE covenant_utxos SET status='spent',spent_by_txid=$3,spent_block=$4 \
+             WHERE txid=$1 AND vout=$2 AND (status='active' OR (spent_by_txid=$3 AND spent_block=$4)) \
+             RETURNING covenant_id")
+            .bind(hex::decode(&body.transaction_id)?).bind(i32::try_from(vout)?)
+            .bind(spender).bind(block).fetch_one(&mut **conn).await?;
+        families.insert(family);
+    }
+    let touched:Vec<String>=sqlx::query_scalar("SELECT DISTINCT coalesce(after_row,before_row)->>'covenant_id' FROM shadow_v2.undo WHERE id>$1 AND table_name IN ('covenant_utxos','kcc20_holders') AND coalesce(after_row,before_row)->>'covenant_id' IS NOT NULL")
+        .bind(undo_start).fetch_all(&mut **conn).await?;
+    for id in touched {
+        families.insert(hex::decode(id.trim_start_matches("\\x"))?);
+    }
+    for family in families {
+        // Replay may already have refreshed holders with its older timestamp.
+        // Preserve the maximum pre-repair timestamp from this step's undo.
+        let time:i64=sqlx::query_scalar(
+            "SELECT greatest(coalesce(max((before_row->>'last_change_ms')::bigint),0),$2) \
+             FROM shadow_v2.undo WHERE id>$1 AND table_name='kcc20_holders' AND before_row->>'covenant_id'=$3")
+            .bind(undo_start).bind(body.accepting_block_time.unwrap_or(0) as i64)
+            .bind(format!("\\x{}",hex::encode(&family))).fetch_one(&mut **conn).await?;
+        refresh_kcc20_holders(conn, &family, time).await?;
+        sqlx::query("SELECT finalize_deferred_covenant_summary($1)")
+            .bind(&family)
+            .execute(&mut **conn)
+            .await?;
+    }
+    let dirty:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.undo WHERE id>$1 AND table_name IN ('kcc20_holders','kcc20_projection_dirty'))").bind(undo_start).fetch_one(&mut **conn).await?;
+    if dirty {
+        repo::mark_kcc20_projection_dirty_tx(
+            conn,
+            "history_retained_spend",
+            Some(&hex::decode(&body.transaction_id)?),
+        )
+        .await?;
+    }
+    audit(conn, body, undo_start).await
+}
+
+/// Fail closed on shared metadata or template-state mutations. Use the actual
+/// guarded write set, so a new decoder cannot silently expand history's scope.
+async fn audit(conn: &mut sqlx::PgConnection, body: &RestTransaction, start: i64) -> Result<()> {
+    let rows: Vec<(String, Option<Value>, Option<Value>)> = sqlx::query_as(
+        "SELECT table_name,before_row,after_row FROM shadow_v2.undo WHERE id>$1 ORDER BY id",
+    )
+    .bind(start)
+    .fetch_all(&mut *conn)
+    .await?;
+    let id = format!("\\x{}", body.transaction_id);
+    let mut keys = HashSet::new();
+    for input in &body.inputs {
+        keys.insert((
+            format!("\\x{}", input.previous_outpoint_hash),
+            input.previous_outpoint_index.parse::<i64>()?,
+        ));
+    }
+    for output in &body.outputs {
+        keys.insert((id.clone(), i64::try_from(output.index)?));
+    }
+    let mut families = HashSet::new();
+    let mut output_families = HashSet::new();
+    for (table, before, after) in &rows {
+        if table != "covenant_utxos" {
+            continue;
+        }
+        for row in before.iter().chain(after.iter()) {
+            let key = (
+                row["txid"].as_str().unwrap_or("").to_owned(),
+                row["vout"].as_i64().unwrap_or(-1),
+            );
+            anyhow::ensure!(
+                keys.contains(&key),
+                "history unsupported: unrelated output mutation"
+            );
+            let family = row["covenant_id"]
+                .as_str()
+                .context("history output family missing")?
+                .to_owned();
+            families.insert(family.clone());
+            if key.0 == id {
+                output_families.insert(family);
+                let output = body
+                    .outputs
+                    .iter()
+                    .find(|o| o.index == key.1 as u64)
+                    .context("history output scope missing")?;
+                anyhow::ensure!(
+                    row["script_pubkey"] == format!("\\x{}", output.script_public_key)
+                        && row["amount_sompi"].as_i64() == Some(i64::try_from(output.amount)?)
+                        && row["created_block"]
+                            == format!("\\x{}", body.accepting_block_hash.as_deref().unwrap_or("")),
+                    "history integrity: output fields outside retained scope"
+                );
+            }
+        }
+        if let Some(before) = before {
+            let after = after
+                .as_ref()
+                .context("history unsupported: output deletion")?;
+            let mut left = before.clone();
+            let mut right = after.clone();
+            for field in ["status", "spent_by_txid", "spent_block"] {
+                left.as_object_mut().unwrap().remove(field);
+                right.as_object_mut().unwrap().remove(field);
+            }
+            anyhow::ensure!(
+                left == right,
+                "history unsupported: existing output identity or state would change"
+            );
+        }
+    }
+    let mut templates = HashSet::new();
+    for family in &families {
+        let name:Option<String>=sqlx::query_scalar("SELECT coalesce(template_name,claimed_template,'Unknown') FROM covenants WHERE covenant_id=$1")
+            .bind(hex::decode(family.trim_start_matches("\\x"))?).fetch_optional(&mut *conn).await?;
+        if let Some(name) = name {
+            templates.insert(name);
+        }
+    }
+    for (table, before, after) in &rows {
+        if table == "covenants" {
+            for row in before.iter().chain(after.iter()) {
+                anyhow::ensure!(
+                    families.contains(row["covenant_id"].as_str().unwrap_or("")),
+                    "history unsupported: unrelated covenant mutation"
+                );
+                templates.insert(
+                    row["template_name"]
+                        .as_str()
+                        .or(row["claimed_template"].as_str())
+                        .unwrap_or("Unknown")
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    let mut metadata: std::collections::BTreeMap<String, (Option<Value>, Option<Value>)> =
+        std::collections::BTreeMap::new();
+    for (table, before, after) in rows {
+        if before == after {
+            continue;
+        }
+        let values = before.iter().chain(after.iter());
+        match table.as_str() {
+            "covenants" => {
+                let key = after
+                    .as_ref()
+                    .or(before.as_ref())
+                    .and_then(|r| r["covenant_id"].as_str())
+                    .context("history metadata key missing")?
+                    .to_owned();
+                metadata
+                    .entry(key)
+                    .and_modify(|pair| pair.1 = after.clone())
+                    .or_insert((before, after));
+            }
+            "covenant_utxos" | "covenant_active_output_order" => {
+                for row in values {
+                    anyhow::ensure!(
+                        keys.contains(&(
+                            row["txid"].as_str().unwrap_or("").to_owned(),
+                            row["vout"].as_i64().unwrap_or(-1)
+                        )),
+                        "history unsupported: unrelated output mutation"
+                    );
+                }
+            }
+            "covenant_actions" | "indexer_deferred_decodes" | "kcc20_projection_dirty" => {
+                for row in values {
+                    anyhow::ensure!(
+                        row["txid"].as_str() == Some(&id),
+                        "history unsupported: unrelated transaction mutation"
+                    );
+                }
+            }
+            "covenant_action_summaries" | "covenant_summaries" | "kcc20_holders" => {
+                for row in values {
+                    anyhow::ensure!(
+                        families.contains(row["covenant_id"].as_str().unwrap_or("")),
+                        "history unsupported: unrelated derived family mutation"
+                    );
+                }
+            }
+            "covenant_template_summaries" => {
+                for row in values {
+                    anyhow::ensure!(
+                        templates.contains(row["template"].as_str().unwrap_or("")),
+                        "history unsupported: unrelated template summary mutation"
+                    );
+                }
+            }
+            "indexer_deferred_decode_capacity" => {}
+            _ => anyhow::bail!("history unsupported: template state mutation in {table}"),
+        }
+    }
+    for (family, (before, after)) in metadata {
+        if before.is_none() {
+            let row = after
+                .as_ref()
+                .context("history unsupported: new covenant removed")?;
+            anyhow::ensure!(
+                output_families.contains(&family)
+                    && row["genesis_txid"].as_str() == Some(&id)
+                    && body
+                        .outputs
+                        .iter()
+                        .any(|o| Some(o.index) == row["genesis_vout"].as_u64()),
+                "history unsupported: new covenant outside creator genesis scope"
+            );
+        }
+        anyhow::ensure!(
+            before.is_none() || before == after,
+            "history unsupported: existing shared metadata would change"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn guard_coverage(conn: &mut sqlx::PgConnection) -> Result<i64> {
+    let guarded:bool=sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace \
+         WHERE n.nspname='public' AND c.relkind IN ('r','p') AND c.relname<>'_sqlx_migrations' AND NOT EXISTS( \
+         SELECT 1 FROM pg_trigger t WHERE t.tgrelid=c.oid AND t.tgname='shadow_v2_write' \
+         AND t.tgenabled IN ('O','A') AND t.tgfoid='shadow_v2.guard_write()'::regprocedure))")
+        .fetch_one(&mut *conn).await?;
+    anyhow::ensure!(
+        guarded,
+        "history unsupported: incomplete canonical undo guards"
+    );
+    Ok(
+        sqlx::query_scalar("SELECT coalesce(max(id),0) FROM shadow_v2.undo")
+            .fetch_one(conn)
+            .await?,
+    )
+}

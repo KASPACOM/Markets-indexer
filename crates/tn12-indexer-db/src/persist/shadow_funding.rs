@@ -252,7 +252,7 @@ impl PgPersister {
         conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         evidence: &Value,
     ) -> Result<()> {
-        let original: RestTransaction = serde_json::from_value(evidence["body"].clone())?;
+        let mut original: RestTransaction = serde_json::from_value(evidence["body"].clone())?;
         let txid = hex::decode(&original.transaction_id)?;
         let block = hex::decode(
             original
@@ -269,6 +269,13 @@ impl PgPersister {
         let accepted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events WHERE txid=$1 AND block_hash=$2 AND kind='accepted')")
             .bind(&txid).bind(&block).fetch_one(&mut **conn).await?;
         anyhow::ensure!(accepted, "repair lacks canonical ingestion receipt");
+        original.normalize_missing_output_indexes();
+        let witnessed = evidence.get("spentOutputs");
+        let undo_start = if let Some(spent) = witnessed {
+            anyhow::ensure!(shadow_history_spends::witnesses(&mut **conn,&original).await? == *spent,
+                "history evidence changed: retained spenders");
+            Some(shadow_history_spends::guard_coverage(&mut **conn).await?)
+        } else { None };
         let mut body = original;
         hydrate(&mut **conn, &mut body, Some(&evidence["parents"])).await?;
         anyhow::ensure!(
@@ -318,6 +325,9 @@ impl PgPersister {
             changed == 1,
             "funding repair did not decode exactly one obligation"
         );
+        if let (Some(spent),Some(start)) = (witnessed,undo_start) {
+            shadow_history_spends::finish(conn,&body,spent,start).await?;
+        }
         Ok(())
     }
 }

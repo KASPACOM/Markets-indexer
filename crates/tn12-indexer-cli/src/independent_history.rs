@@ -172,8 +172,11 @@ pub async fn apply_one(
                 // receipt and canonical block, rechecked under writer ownership.
                 // Requiring old headers here deadlocks repair after node pruning.
                 // Current outputs still require fresh independent node evidence.
+                let spent: Vec<u64> = evidence["evidence"]["spentOutputs"].as_array()
+                    .map(|values| values.iter().map(|v| v["vout"].as_u64().context("history spent output index missing")).collect::<Result<Vec<_>>>())
+                    .transpose()?.unwrap_or_default();
                 source
-                    .verify_history_outputs(&body)
+                    .verify_history_outputs_with_spends(&body, &spent)
                     .await
                     .context("history source_unavailable")?;
                 Ok(std::time::Instant::now())

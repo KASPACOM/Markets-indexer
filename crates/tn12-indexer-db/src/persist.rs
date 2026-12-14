@@ -11,6 +11,7 @@ pub mod current_import;
 mod shadow_identity;
 mod shadow_funding;
 mod shadow_history;
+mod shadow_history_spends;
 pub mod genesis;
 pub mod identity;
 

@@ -3,7 +3,7 @@ use super::*;
 
 /// Retained canonical ingestion is the historical acceptance proof. Old node
 /// headers may be pruned. A later removal retires the receipt until reacceptance.
-async fn retained_acceptance(conn: &mut sqlx::PgConnection, body: &RestTransaction) -> Result<bool> {
+pub(super) async fn retained_acceptance(conn: &mut sqlx::PgConnection, body: &RestTransaction) -> Result<bool> {
     let id=hex::decode(&body.transaction_id)?;
     let block=hex::decode(body.accepting_block_hash.as_deref().context("history acceptance hash missing")?)?;
     Ok(sqlx::query_scalar(
@@ -25,18 +25,7 @@ async fn affected(conn: &mut sqlx::PgConnection, raw: &Value) -> Result<Value> {
         body.inputs.len() + body.outputs.len() <= 32,
         "history oversized: more than 32 outpoints"
     );
-    // Only spends of semantic outputs require coordinated replay. A later
-    // transaction spending ordinary change does not depend on this decode.
-    let semantic_outputs: Vec<i64> = body.outputs.iter().filter(|o| !shadow_funding::plain(o))
-        .map(|o| i64::try_from(o.index)).collect::<std::result::Result<_, _>>()?;
-    if !semantic_outputs.is_empty() {
-        let descendant: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block WHERE d.status='pending' AND lower((d.raw_transaction->'inputs')::text)::jsonb @> $3 AND EXISTS(SELECT 1 FROM jsonb_array_elements(d.raw_transaction->'inputs') i WHERE lower(i->>'previous_outpoint_hash')=$1 AND (i->>'previous_outpoint_index')::bigint=ANY($2)))")
-            .bind(body.transaction_id.to_ascii_lowercase()).bind(semantic_outputs)
-            .bind(serde_json::json!([{"previous_outpoint_hash":body.transaction_id.to_ascii_lowercase()}]))
-            .fetch_one(&mut *conn).await?;
-        anyhow::ensure!(!descendant,
-            "history integrity: retained descendant requires coordinated repair");
-    }
+    let spent = shadow_history_spends::witnesses(conn, &body).await?;
     let mut keys = std::collections::BTreeSet::new();
     for input in &body.inputs {
         keys.insert((
@@ -59,11 +48,12 @@ async fn affected(conn: &mut sqlx::PgConnection, raw: &Value) -> Result<Value> {
         .fetch_optional(&mut *conn)
         .await?;
         if let Some(ref row) = row {
-            let spent = row["spent_by_txid"].as_str();
+            let spent_by = row["spent_by_txid"].as_str();
             anyhow::ensure!(
-                spent.is_none()
+                spent_by.is_none()
+                    || (txid == id && spent.as_array().unwrap().iter().any(|w| w["vout"].as_i64()==Some(i64::from(vout)) && row["spent_by_txid"].as_str()==Some(format!("\\x{}",w["txid"].as_str().unwrap()).as_str()) && row["spent_block"].as_str()==Some(format!("\\x{}",w["block"].as_str().unwrap()).as_str())))
                     || (txid != id
-                        && spent == Some(format!("\\x{}", body.transaction_id).as_str())),
+                        && spent_by == Some(format!("\\x{}", body.transaction_id).as_str())),
                 "history integrity: newer spend conflicts with repair"
             );
             if let Some(family) = row["covenant_id"].as_str() {
@@ -86,7 +76,7 @@ async fn affected(conn: &mut sqlx::PgConnection, raw: &Value) -> Result<Value> {
                 .await?;
         metadata.push(serde_json::json!({"id":family,"row":row}));
     }
-    let value = serde_json::json!({"outpoints":rows,"families":metadata});
+    let value = serde_json::json!({"outpoints":rows,"families":metadata,"spentOutputs":spent});
     anyhow::ensure!(
         serde_json::to_vec(&value)?.len() <= 2 * 1024 * 1024,
         "history oversized: affected state exceeds proof budget"
@@ -121,9 +111,10 @@ impl PgPersister {
         // Bound before looking up parents or running decoder classification.
         let snapshot = affected(&mut tx, &raw).await?;
         let evidence = self.preview_shadow_identity_repair_in(&mut tx, &id).await?;
-        let Some(evidence) = evidence else {
+        let Some(mut evidence) = evidence else {
             return Ok(None);
         };
+        evidence["evidence"]["spentOutputs"] = snapshot["spentOutputs"].clone();
         let epoch: i64 = sqlx::query_scalar("SELECT reorg_epoch FROM shadow_v2.serving")
             .fetch_one(&mut *tx)
             .await?;
@@ -235,9 +226,10 @@ impl PgPersister {
             affected(&mut **tx, &evidence["evidence"]["body"]).await? == snapshot,
             "history evidence changed: affected state"
         );
-        let checked = self
+        let mut checked = self
             .preview_shadow_identity_repair_in(tx, &hex::encode(&id))
             .await?;
+        if let Some(ref mut proof) = checked { proof["evidence"]["spentOutputs"] = snapshot["spentOutputs"].clone(); }
         anyhow::ensure!(
             checked.as_ref() == Some(&evidence),
             "history evidence changed: dependency proof"
