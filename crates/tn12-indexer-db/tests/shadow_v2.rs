@@ -1348,3 +1348,45 @@ async fn live_funding_lookup_preserves_existing_normalized_covenant_parent(pool:
     writer.apply_shadow_step(epoch,plan,1).await.unwrap();
     assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_missing_acceptance_receipt_cannot_repair(pool: PgPool) {
+    let (writer,job)=independent_history_fixture(&pool).await;
+    // Simulate incomplete restored evidence in this disposable database only.
+    sqlx::query("TRUNCATE shadow_v2.acceptance_events").execute(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let error=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap_err();
+    assert!(error.to_string().contains("acceptance receipt"),"{error:#}");
+    tx.rollback().await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts").fetch_one(&pool).await.unwrap(),0);
+    assert!(!writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_wrong_transaction_receipt_cannot_repair(pool: PgPool) {
+    let (writer,job)=independent_history_fixture(&pool).await;
+    let (plan,cursor,block):(i64,i64,Vec<u8>)=sqlx::query_as("SELECT plan_id,cursor,block_hash FROM shadow_v2.acceptance_events WHERE txid=$1")
+        .bind(vec![2u8;32]).fetch_one(&pool).await.unwrap();
+    sqlx::query("TRUNCATE shadow_v2.acceptance_events").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) VALUES($1,$2,'accepted',$3,$4)")
+        .bind(plan).bind(cursor).bind(vec![99u8;32]).bind(block).execute(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let error=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap_err();
+    assert!(error.to_string().contains("acceptance receipt"),"{error:#}");
+    tx.rollback().await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_removed_receipt_requires_new_transaction_acceptance(pool: PgPool) {
+    let (writer,job)=independent_history_fixture(&pool).await;
+    let (plan,cursor,block):(i64,i64,Vec<u8>)=sqlx::query_as("SELECT plan_id,cursor,block_hash FROM shadow_v2.acceptance_events WHERE txid=$1")
+        .bind(vec![2u8;32]).fetch_one(&pool).await.unwrap();
+    // A block row marked canonical again must not revive its old tx receipt.
+    sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,block_hash) VALUES($1,$2,'removed',$3)")
+        .bind(plan).bind(cursor+1000).bind(block).execute(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let error=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap_err();
+    assert!(error.to_string().contains("acceptance receipt"),"{error:#}");
+    tx.rollback().await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts").fetch_one(&pool).await.unwrap(),0);
+}
