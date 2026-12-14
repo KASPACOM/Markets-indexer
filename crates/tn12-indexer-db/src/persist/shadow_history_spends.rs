@@ -304,7 +304,8 @@ async fn audit(conn: &mut sqlx::PgConnection, body: &RestTransaction, start: i64
                     body
                 )
                 .await?,
-            "history unsupported: existing shared metadata would change"
+            "history unsupported: existing shared metadata would change: {}",
+            after.as_ref().and_then(Value::as_object).map(|row| row.keys().filter(|key| before.as_ref().and_then(|b| b.get(*key)) != row.get(*key)).cloned().collect::<Vec<_>>().join(",")).unwrap_or_default()
         );
     }
     Ok(())
@@ -440,7 +441,7 @@ mod tests {
             .unwrap();
         let hash = blake2b_256(&reveal);
         let script = hex::decode(format!("aa20{}87", hex::encode(hash))).unwrap();
-        sqlx::query("INSERT INTO blocks(hash,blue_score,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,1,1,true,1)").bind(vec![1u8;32]).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,1,1,ARRAY[]::bytea[],1,true,1)").bind(vec![1u8;32]).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO covenants(covenant_id,address,script_version,script_hash,genesis_txid,genesis_vout,genesis_block,created_at_ms,claimed_template,claimed_args) VALUES($1,'fixture',0,$2,$3,0,$4,1,'KCC20',$5)")
             .bind(vec![0x66u8;32]).bind(hash.to_vec()).bind(vec![2u8;32]).bind(vec![1u8;32])
             .bind(json!({"tmpl":"KCC20","args":[{"name":"creator","type":"bytes","value":"99".repeat(32)}]})).execute(&pool).await.unwrap();

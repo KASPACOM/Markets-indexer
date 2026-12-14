@@ -1526,7 +1526,12 @@ async fn history_spent_case(pool: PgPool, decode_spender: bool, reject: Option<&
         let (evidence,affected,epoch)=writer.prepare_history_job(seq,tn12_indexer_decoder::revision()).await.unwrap().unwrap();
         sqlx::query("SELECT shadow_v2.history_prepared($1,$2,'fixture',$3,$4,$5)").bind(next).bind(lease).bind(evidence).bind(affected).bind(epoch).execute(&pool).await.unwrap();
         let mut tx=pool.begin().await.unwrap();
-        let (epoch,plan)=writer.apply_history_job_in(&mut tx,next,"writer").await.unwrap().unwrap();
+        let result=writer.apply_history_job_in(&mut tx,next,"writer").await;
+        if result.is_err() {
+            let changes:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('before',before_row,'after',after_row) FROM shadow_v2.undo WHERE table_name='covenants' ORDER BY id DESC LIMIT 8").fetch_all(&mut *tx).await.unwrap();
+            panic!("history repair failed: {result:?}; metadata={changes:?}");
+        }
+        let (epoch,plan)=result.unwrap().unwrap();
         writer.finish_history_job_in(&mut tx,next,epoch,plan).await.unwrap();
         let policy:Option<String>=sqlx::query_scalar("SELECT current_setting('shadow_v2.history_metadata_preserve',true)").fetch_one(&mut *tx).await.unwrap();
         assert_ne!(policy.as_deref(),Some("on"),"history policy must not escape its step");
@@ -1618,7 +1623,7 @@ async fn seed_newer_native_history_state(pool:&PgPool)->Value {
         .bind(epoch).bind(json!([{"kind":"anchor","evidence":{}}])).fetch_one(&mut *tx).await.unwrap();
     sqlx::query("SELECT shadow_v2.fence($1,$2)").bind(epoch).bind(plan).execute(&mut *tx).await.unwrap();
     sqlx::query("UPDATE covenants SET template_name='KCC20',constructor_args=$2,classification_kind='covenant',classification_status='matched' WHERE covenant_id=$1").bind(vec![0x66u8;32]).bind(&constructor).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO blocks(hash,blue_score,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,1900,9000,true,9000)").bind(vec![7u8;32]).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,1900,1900,ARRAY[]::bytea[],9000,true,9000)").bind(vec![7u8;32]).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO covenant_utxos(txid,vout,covenant_id,address,amount_sompi,script_pubkey,state,created_block,status) VALUES($1,0,$2,'fixture',1,$3,$4,$5,'active')")
         .bind(vec![7u8;32]).bind(vec![0x66u8;32]).bind(hex::decode(format!("aa20{}87",hex::encode(tn12_indexer_core::blake2b_256(&reveal)))).unwrap()).bind(state).bind(vec![7u8;32]).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO kcc20_holders(covenant_id,owner_identifier,identifier_type,amount_total,utxo_count,is_minter,last_change_ms) VALUES($1,$2,0,17,1,false,9000)").bind(vec![0x66u8;32]).bind(vec![0x55u8;32]).execute(&mut *tx).await.unwrap();

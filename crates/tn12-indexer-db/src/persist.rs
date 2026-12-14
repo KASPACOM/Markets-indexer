@@ -1932,7 +1932,7 @@ impl PgPersister {
         // last-spend unclassification can remove the KCC20 template marker.
         let affected_holders: Vec<Vec<u8>> = sqlx::query_scalar(
             "SELECT c.covenant_id FROM covenants c WHERE c.covenant_id=ANY($1::bytea[]) \
-             AND (c.template_name LIKE 'KCC20%' OR EXISTS \
+             AND (c.template_name LIKE 'KCC20%' OR c.claimed_template='KCC20' OR EXISTS \
                  (SELECT 1 FROM kcc20_holders h WHERE h.covenant_id=c.covenant_id))",
         )
         .bind(&affected_summaries)
