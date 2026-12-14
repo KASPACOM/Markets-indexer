@@ -11,6 +11,7 @@ pub mod current_import;
 mod shadow_identity;
 mod shadow_funding;
 mod shadow_history;
+mod shadow_history_spends;
 pub mod genesis;
 pub mod identity;
 
@@ -1312,6 +1313,8 @@ impl PgPersister {
                        WHERE covenant_id = $4
                          AND (template_name IS NULL OR template_name = $1)
                          AND claim_source IS DISTINCT FROM 'verified-current-utxo'
+                         AND NOT (coalesce(current_setting('shadow_v2.history_metadata_preserve',true),'')='on'
+                                  AND $1='KCC20' AND template_name='KCC20' AND constructor_args IS NOT NULL)
                        FOR UPDATE SKIP LOCKED
                    )
                    UPDATE covenants c
@@ -1929,7 +1932,7 @@ impl PgPersister {
         // last-spend unclassification can remove the KCC20 template marker.
         let affected_holders: Vec<Vec<u8>> = sqlx::query_scalar(
             "SELECT c.covenant_id FROM covenants c WHERE c.covenant_id=ANY($1::bytea[]) \
-             AND (c.template_name LIKE 'KCC20%' OR EXISTS \
+             AND (c.template_name LIKE 'KCC20%' OR c.claimed_template='KCC20' OR EXISTS \
                  (SELECT 1 FROM kcc20_holders h WHERE h.covenant_id=c.covenant_id))",
         )
         .bind(&affected_summaries)

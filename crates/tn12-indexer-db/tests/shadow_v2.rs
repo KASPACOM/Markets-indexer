@@ -934,6 +934,9 @@ async fn parent_retired_before_admission_does_not_create_active_repair(pool: PgP
 
 async fn independent_history_fixture(pool: &PgPool) -> (PgPersister,i64) {
     let (body, _) = pending_plain_funding(pool).await;
+    prepare_history_fixture(pool, &body).await
+}
+async fn prepare_history_fixture(pool: &PgPool, body: &RestTransaction) -> (PgPersister,i64) {
     let mut tx=pool.begin().await.unwrap();
     sqlx::query("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001')").execute(&mut *tx).await.unwrap();
     sqlx::query("UPDATE shadow_v2.control SET seed_manifest='{\"decoder_revision\":\"fixture\"}'").execute(&mut *tx).await.unwrap();
@@ -1072,7 +1075,7 @@ async fn history_retained_descendant_blocks_resurrection(pool: PgPool,index: &st
     sqlx::query("SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))").bind(epoch).bind(plan).execute(&pool).await.unwrap();
     let mut tx=pool.begin().await.unwrap();
     let error=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap_err();
-    assert!(error.to_string().contains("retained descendant"),"{error:#}");
+    assert!(error.to_string().contains("affected state"),"{error:#}");
     tx.rollback().await.unwrap();
     assert!(!writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
     assert!(sqlx::query_scalar::<_,bool>("SELECT active_plan IS NULL AND owner_id IS NULL FROM shadow_v2.control").fetch_one(&pool).await.unwrap());
@@ -1414,4 +1417,273 @@ async fn history_renewed_acceptance_after_removal_can_repair(pool: PgPool) {
     writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();
     tx.commit().await.unwrap();
     assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_replays_creator_without_resurrecting_retained_spent_output(pool: PgPool) {
+    history_spent_case(pool,false,None,false,false, "").await;
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_replays_spender_once_and_reorg_restores_creator(pool: PgPool) {
+    history_spent_case(pool,true,None,false,false, "").await;
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_spent_repair_rolls_back_unexpected_template_table(pool: PgPool) {
+    history_spent_case(pool,false,Some("table"),false,false, "").await;
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_spent_repair_preserves_existing_shared_metadata(pool: PgPool) {
+    history_spent_case(pool,false,Some("metadata"),false,false, "").await;
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_native_kcc20_preserves_balances_through_spent_repair_and_reorg(pool: PgPool) {
+    history_spent_case(pool,true,None,true,false, "").await;
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_native_kcc20_spender_removal_before_decode_restores_holder(pool: PgPool) {
+    history_spent_case(pool,false,None,true,false, "").await;
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_native_transfer_preserves_newer_metadata_and_other_holder(pool: PgPool) {
+    history_spent_case(pool,true,None,true,true, "").await;
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_rejects_spender_without_acceptance_receipt(pool:PgPool) {history_spent_case(pool,false,Some("missing_receipt"),false,false, "").await;}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_rejects_removed_spender_receipt(pool:PgPool) {history_spent_case(pool,false,Some("removed_spender"),false,false, "").await;}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_rejects_conflicting_canonical_spenders(pool:PgPool) {history_spent_case(pool,false,Some("conflicting"),false,false, "").await;}
+async fn history_spent_case(pool: PgPool, decode_spender: bool, reject: Option<&str>, native: bool, newer: bool, variant: &str) {
+    let (writer,job,descendant)=if native {native_history_fixture(&pool,variant).await} else {
+        let (writer,job)=independent_history_fixture(&pool).await;
+        (writer,job,identity_body(3,Some(2)))
+    };
+    let mut steps=vec![json!({"kind":"apply","evidence":descendant})];
+    if reject==Some("conflicting") {steps.push(json!({"kind":"apply","evidence":identity_body(4,Some(2))}));}
+    if reject==Some("metadata") {
+        let mut unrelated=identity_body(7,None);
+        unrelated.outputs[0].script_public_key=format!("aa20{}87","72".repeat(32));
+        steps.push(json!({"kind":"apply","evidence":unrelated}));
+    }
+    let epoch:i64=sqlx::query_scalar("SELECT shadow_v2.acquire('source')").fetch_one(&pool).await.unwrap();
+    let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,checkpoint_hash,checkpoint_hash,checkpoint_score,$2) FROM shadow_v2.control")
+        .bind(epoch).bind(json!(&steps)).fetch_one(&pool).await.unwrap();
+    for cursor in 0..steps.len() { writer.apply_shadow_step(epoch,plan,cursor as i64).await.unwrap(); }
+    sqlx::query("SELECT shadow_v2.consumer_done($1,$2,'ingestor')").bind(epoch).bind(plan).execute(&pool).await.unwrap();
+    sqlx::query("SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))").bind(epoch).bind(plan).execute(&pool).await.unwrap();
+    let sequence:i64=sqlx::query_scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE id=$1").bind(job).fetch_one(&pool).await.unwrap();
+    if reject==Some("missing_receipt") {
+        // Deliberately corrupt only this disposable test database's receipt set.
+        sqlx::raw_sql("CREATE TEMP TABLE saved_acceptance AS SELECT * FROM shadow_v2.acceptance_events WHERE txid IS DISTINCT FROM decode(repeat('03',32),'hex'); TRUNCATE shadow_v2.acceptance_events; INSERT INTO shadow_v2.acceptance_events SELECT * FROM saved_acceptance; DROP TABLE saved_acceptance").execute(&pool).await.unwrap();
+    }
+    if reject==Some("removed_spender") {
+        sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,block_hash) VALUES($1,10,'removed',$2)").bind(plan).bind(vec![3u8;32]).execute(&pool).await.unwrap();
+    }
+    if matches!(reject,Some("missing_receipt"|"removed_spender"|"conflicting")) {
+        let before=independent_history_state(&pool).await;
+        let error=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap_err();
+        assert!(format!("{error:#}").contains(if reject==Some("conflicting") {"conflicting"} else {"spender acceptance"}),"{error:#}");
+        assert_eq!(before,independent_history_state(&pool).await);return;
+    }
+    let (evidence,affected,source_epoch)=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().unwrap();
+    assert_eq!(evidence["evidence"]["spentOutputs"][0]["vout"],0);
+    sqlx::query("UPDATE shadow_v2.history_jobs SET evidence=$2,affected=$3,source_epoch=$4 WHERE id=$1").bind(job).bind(evidence).bind(affected).bind(source_epoch).execute(&pool).await.unwrap();
+    if let Some(kind)=reject {
+        let body=if kind=="table" {
+            sqlx::raw_sql("CREATE TABLE history_test_state(id int PRIMARY KEY,value int); INSERT INTO history_test_state VALUES(1,0)").execute(&pool).await.unwrap();
+            "UPDATE history_test_state SET value=value+1;"
+        } else { "UPDATE covenants SET constructor_args='{\"changed\":true}' WHERE genesis_txid=decode(repeat('07',32),'hex');" };
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION history_test_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} RETURN NULL; END $$; CREATE TRIGGER history_test_mutation AFTER INSERT ON covenant_utxos FOR EACH ROW WHEN(NEW.txid=decode(repeat('02',32),'hex')) EXECUTE FUNCTION history_test_mutation()")))
+            .execute(&pool).await.unwrap();
+        sqlx::query("SELECT shadow_v2.install_guards()").execute(&pool).await.unwrap();
+    }
+    let before=if reject.is_some() {Some(independent_history_state(&pool).await)} else {None};
+    let mut tx=pool.begin().await.unwrap();
+    let result=writer.apply_history_job_in(&mut tx,job,"writer").await;
+    if let Some(before)=before {
+        let error=result.unwrap_err();
+        assert!(format!("{error:#}").contains(if reject==Some("table") {"template state mutation"} else {"covenant mutation"}),"{error:#}");
+        tx.rollback().await.unwrap();assert_eq!(before,independent_history_state(&pool).await);return;
+    }
+    let (epoch,plan)=result.unwrap().unwrap();
+    writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();
+    tx.commit().await.unwrap();
+    verify_history_serving_delta(&pool,plan).await;
+    let output:(String,Vec<u8>,Vec<u8>)=sqlx::query_as("SELECT status,spent_by_txid,spent_block FROM covenant_utxos WHERE txid=$1 AND vout=0").bind(vec![2u8;32]).fetch_one(&pool).await.unwrap();
+    assert_eq!(output,("spent".into(),vec![3u8;32],vec![3u8;32]));
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM indexer_deferred_decodes WHERE txid=$1").bind(vec![3u8;32]).fetch_one(&pool).await.unwrap(),"pending");
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM covenant_active_output_order WHERE txid=$1").bind(vec![2u8;32]).fetch_one(&pool).await.unwrap(),0);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.undo WHERE plan_id=$1 AND cursor<>0").bind(plan).fetch_one(&pool).await.unwrap(),0);
+    if native {
+        assert_eq!(native_history_balance(&pool,0x11).await,"0");
+        assert_eq!(native_history_balance(&pool,0x44).await,"0");
+    }
+    let newer_constructor=if newer {Some(seed_newer_native_history_state(&pool).await)} else {None};
+    if decode_spender {
+        sqlx::query("UPDATE shadow_v2.history_control SET last_commit_at=NULL").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE shadow_v2.control SET direct_verified_at=clock_timestamp(),source_checked_at=clock_timestamp()").execute(&pool).await.unwrap();
+        sqlx::query("SELECT shadow_v2.history_discover($1,16)").bind(tn12_indexer_decoder::revision()).execute(&pool).await.unwrap();
+        let (next,lease,seq):(i64,i64,i64)=sqlx::query_as("SELECT id,lease_epoch,obligation_sequence FROM shadow_v2.history_claim('fixture',1)").fetch_one(&pool).await.unwrap();
+        let (evidence,affected,epoch)=writer.prepare_history_job(seq,tn12_indexer_decoder::revision()).await.unwrap().unwrap();
+        sqlx::query("SELECT shadow_v2.history_prepared($1,$2,'fixture',$3,$4,$5)").bind(next).bind(lease).bind(evidence).bind(affected).bind(epoch).execute(&pool).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();
+        let result=writer.apply_history_job_in(&mut tx,next,"writer").await;
+        if result.is_err() {
+            let changes:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('before',before_row,'after',after_row) FROM shadow_v2.undo WHERE table_name='covenants' ORDER BY id DESC LIMIT 8").fetch_all(&mut *tx).await.unwrap();
+            panic!("history repair failed: {result:?}; metadata={changes:?}");
+        }
+        let (epoch,plan)=result.unwrap().unwrap();
+        writer.finish_history_job_in(&mut tx,next,epoch,plan).await.unwrap();
+        let policy:Option<String>=sqlx::query_scalar("SELECT current_setting('shadow_v2.history_metadata_preserve',true)").fetch_one(&mut *tx).await.unwrap();
+        assert_ne!(policy.as_deref(),Some("on"),"history policy must not escape its step");
+        tx.commit().await.unwrap();
+        verify_history_serving_delta(&pool,plan).await;
+        if let Some(expected)=&newer_constructor {
+            let actual:Value=sqlx::query_scalar("SELECT constructor_args FROM covenants WHERE covenant_id=$1").bind(vec![0x66u8;32]).fetch_one(&pool).await.unwrap();
+            assert_eq!(&actual,expected);assert_eq!(native_history_balance(&pool,0x55).await,"17");
+            assert!(sqlx::query_scalar::<_,i64>("SELECT last_change_ms FROM kcc20_holders WHERE covenant_id=$1 AND owner_identifier=$2").bind(vec![0x66u8;32]).bind(vec![0x55u8;32]).fetch_one(&pool).await.unwrap()>=9000);
+        }
+        let state_before=independent_history_state(&pool).await;
+        let mut retry=pool.begin().await.unwrap();assert!(writer.apply_history_job_in(&mut retry,next,"writer").await.unwrap().is_none());retry.commit().await.unwrap();
+        assert_eq!(state_before,independent_history_state(&pool).await);
+        assert_eq!(writer.has_utxo(&hex::encode([3u8;32]),0).await.unwrap(),variant!="burn");
+        if native {assert_eq!(native_history_balance(&pool,0x11).await,"0");assert_eq!(native_history_balance(&pool,0x44).await,if variant=="burn" {"0"} else {"100"});}
+    }
+    let epoch:i64=sqlx::query_scalar("SELECT shadow_v2.acquire('remove')").fetch_one(&pool).await.unwrap();
+    let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,checkpoint_hash,checkpoint_hash,checkpoint_score,$2) FROM shadow_v2.control")
+        .bind(epoch).bind(json!([{"kind":"remove","evidence":{"hash":hex::encode([3u8;32])}}])).fetch_one(&pool).await.unwrap();
+    writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    sqlx::query("SELECT shadow_v2.consumer_done($1,$2,'ingestor')").bind(epoch).bind(plan).execute(&pool).await.unwrap();
+    sqlx::query("SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))").bind(epoch).bind(plan).execute(&pool).await.unwrap();
+    let restored:(String,bool,bool)=sqlx::query_as("SELECT status,spent_by_txid IS NULL,spent_block IS NULL FROM covenant_utxos WHERE txid=$1 AND vout=0").bind(vec![2u8;32]).fetch_one(&pool).await.unwrap();
+    assert_eq!(restored,("active".into(),true,true));
+    if native {assert_eq!(native_history_balance(&pool,0x11).await,"100");assert_eq!(native_history_balance(&pool,0x44).await,"0");}
+    assert!(!writer.has_utxo(&hex::encode([3u8;32]),0).await.unwrap());
+    if !newer {
+        let epoch:i64=sqlx::query_scalar("SELECT shadow_v2.acquire('remove-creator')").fetch_one(&pool).await.unwrap();
+        let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,checkpoint_hash,checkpoint_hash,checkpoint_score,$2) FROM shadow_v2.control")
+            .bind(epoch).bind(json!([{"kind":"remove","evidence":{"hash":hex::encode([2u8;32])}}])).fetch_one(&pool).await.unwrap();
+        writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+        sqlx::query("SELECT shadow_v2.consumer_done($1,$2,'ingestor')").bind(epoch).bind(plan).execute(&pool).await.unwrap();
+        sqlx::query("SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))").bind(epoch).bind(plan).execute(&pool).await.unwrap();
+        assert!(!writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+        if native {assert_eq!(native_history_balance(&pool,0x11).await,"0");}
+    }
+}
+
+async fn native_history_balance(pool:&PgPool,owner:u8)->String {
+    sqlx::query_scalar("SELECT coalesce(sum(amount_total),0)::text FROM kcc20_holders WHERE covenant_id=$1 AND owner_identifier=$2")
+        .bind(vec![0x66u8;32]).bind(vec![owner;32]).fetch_one(pool).await.unwrap()
+}
+
+async fn native_history_fixture(pool:&PgPool,variant:&str)->(PgPersister,i64,RestTransaction) {
+    use tn12_indexer_decoder::kcc20_standard;
+    let fields=json!({"creator":"11".repeat(32),"ticker":"HISTORY","name":"History fixture","displayScale":"1","maxSupply":"100","premintSupply":"100","mintLaneCount":1,"mintPolicy":0,"mintPriceSompi":"0","treasury":"22".repeat(32),"protocolFeeRecipient":"33".repeat(32),"protocolFeeBps":"200"});
+    let args:Vec<Value>=fields.as_object().unwrap().iter().map(|(name,value)|json!({"name":name,"type":"string","value":value})).collect();
+    let states=kcc20_standard::deploy_output_states_from_claimed_args(&json!({"args":args})).unwrap();
+    let state=states[0].state.clone();
+    let reveal=kcc20_standard::script_for_state_value(&state).unwrap();
+    let mut root=identity_body(2,Some(1));
+    root.payload=Some(hex::encode(json!({"tn10":{"v":1,"tmpl":"KCC20","args":args}}).to_string()));
+    root.outputs[0].script_public_key=format!("aa20{}87",hex::encode(tn12_indexer_core::blake2b_256(&reveal)));
+    root.outputs[0].covenant_id=Some("66".repeat(32));
+    if variant=="null_state" {root.payload=None;}
+    let mut funding=identity_body(1,None);funding.version=0;funding.subnetwork_id="0100000000000000000000000000000000000000".into();
+    // The creator consumes a missing P2SH input, a real identity dependency
+    // even though its newly deployed native token has an explicit covenant ID.
+    let (epoch,plan)=identity_plan(pool,&[root.clone(),funding]).await;
+    let writer=PgPersister::new(pool.clone());writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM indexer_deferred_decodes WHERE txid=$1").bind(vec![2u8;32]).fetch_one(pool).await.unwrap(),"pending");
+    writer.apply_shadow_step(epoch,plan,1).await.unwrap();
+    finish_repair_fixture(pool,epoch,plan).await;
+    let (writer,job)=prepare_history_fixture(pool,&root).await;
+    let mut next=state.clone();next["owner"]=json!("44".repeat(32));
+    let successor=kcc20_standard::script_for_state_value(&next).unwrap();
+    let mut signature=Vec::new();
+    fn push(out:&mut Vec<u8>,bytes:&[u8]) { match bytes.len() {0..=75=>out.push(bytes.len() as u8),76..=255=>out.extend([0x4c,bytes.len() as u8]),_=>{out.push(0x4d);out.extend((bytes.len() as u16).to_le_bytes());}} out.extend(bytes); }
+    if variant=="burn" {
+        for _ in 0..6 {push(&mut signature,&[]);}
+        push(&mut signature,&100i64.to_le_bytes());push(&mut signature,&[0;66]);push(&mut signature,&kcc20_standard::BURN_TAG);push(&mut signature,&reveal);
+    } else {
+    push(&mut signature,&100i64.to_le_bytes());push(&mut signature,&[0x44;32]);push(&mut signature,&[0]);push(&mut signature,&[0]);push(&mut signature,&[0;32]);
+    push(&mut signature,&hex::decode(state["extensionCommitment"].as_str().unwrap()).unwrap());push(&mut signature,&kcc20_standard::TRANSFER_TAG);push(&mut signature,&reveal);
+    }
+    let mut child=identity_body(3,Some(2));child.inputs[0].previous_outpoint_script=Some(root.outputs[0].script_public_key.clone());child.inputs[0].previous_outpoint_amount=Some(1);child.inputs[0].signature_script=hex::encode(signature);
+    child.outputs[0].script_public_key=format!("aa20{}87",hex::encode(tn12_indexer_core::blake2b_256(&successor)));
+    child.outputs[0].covenant_id=Some("66".repeat(32));child.outputs[0].covenant=Some(tn12_indexer_core::RestCovenantBinding{covenant_id:Some("66".repeat(32)),authorizing_input:Some(0)});
+    if variant=="burn" {child.outputs.clear();}
+    (writer,job,child)
+}
+
+
+// A synthetic, independently indexed current holder and constructor view. Its
+// script is generated by the real registered native template. History must not
+// replace either while replaying the other owner's older transfer.
+async fn seed_newer_native_history_state(pool:&PgPool)->Value {
+    use tn12_indexer_decoder::kcc20_standard;
+    let mut state:Value=sqlx::query_scalar("SELECT state FROM covenant_utxos WHERE txid=$1 AND vout=0").bind(vec![2u8;32]).fetch_one(pool).await.unwrap();
+    state["owner"]=json!("55".repeat(32));state["amount"]=json!("17");
+    let reveal=kcc20_standard::script_for_state_value(&state).unwrap();
+    let registry=tn12_indexer_decoder::default_registry();
+    let constructor=registry.find_for_reveal(&reveal).unwrap().decode_constructor(&reveal).unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let epoch:i64=sqlx::query_scalar("SELECT shadow_v2.acquire('current-fixture')").fetch_one(&mut *tx).await.unwrap();
+    let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,checkpoint_hash,checkpoint_hash,checkpoint_score,$2) FROM shadow_v2.control")
+        .bind(epoch).bind(json!([{"kind":"anchor","evidence":{}}])).fetch_one(&mut *tx).await.unwrap();
+    sqlx::query("SELECT shadow_v2.fence($1,$2)").bind(epoch).bind(plan).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE covenants SET template_name='KCC20',constructor_args=$2,classification_kind='covenant',classification_status='matched' WHERE covenant_id=$1").bind(vec![0x66u8;32]).bind(&constructor).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,1900,1900,ARRAY[]::bytea[],9000,true,9000)").bind(vec![7u8;32]).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO covenant_utxos(txid,vout,covenant_id,address,amount_sompi,script_pubkey,state,created_block,status) VALUES($1,0,$2,'fixture',1,$3,$4,$5,'active')")
+        .bind(vec![7u8;32]).bind(vec![0x66u8;32]).bind(hex::decode(format!("aa20{}87",hex::encode(tn12_indexer_core::blake2b_256(&reveal)))).unwrap()).bind(state).bind(vec![7u8;32]).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO kcc20_holders(covenant_id,owner_identifier,identifier_type,amount_total,utxo_count,is_minter,last_change_ms) VALUES($1,$2,0,17,1,false,9000)").bind(vec![0x66u8;32]).bind(vec![0x55u8;32]).execute(&mut *tx).await.unwrap();
+    sqlx::query("SELECT shadow_v2.finish_step($1,$2,0)").bind(epoch).bind(plan).execute(&mut *tx).await.unwrap();
+    sqlx::query("SELECT shadow_v2.consumer_done($1,$2,'ingestor')").bind(epoch).bind(plan).execute(&mut *tx).await.unwrap();
+    sqlx::query("SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))").bind(epoch).bind(plan).execute(&mut *tx).await.unwrap();tx.commit().await.unwrap();
+    constructor
+}
+
+// Exercise the real serving replay functions with the actual history write set.
+// A rollback-only transaction temporarily replaces coordination with a serving
+// bank, reverses this completion to its preimage, then replays its ordered pages.
+async fn verify_history_serving_delta(pool:&PgPool,plan:i64) {
+    let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(u) FROM shadow_v2.undo u WHERE plan_id=$1 ORDER BY id").bind(plan).fetch_all(pool).await.unwrap();
+    assert!(!rows.is_empty());
+    let mut tx=pool.begin().await.unwrap();
+    let snapshot=history_public_snapshot(&mut tx).await;
+    sqlx::raw_sql("ALTER SCHEMA shadow_v2 RENAME TO history_test_source").execute(&mut *tx).await.unwrap();
+    for migration in [include_str!("../shadow-migrations/004_serving_bank.sql"),include_str!("../shadow-migrations/005_serving_pages.sql"),include_str!("../shadow-migrations/008_serving_replay_role.sql")] {
+        sqlx::raw_sql(migration).execute(&mut *tx).await.unwrap();
+    }
+    sqlx::query("INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash,build_epoch) VALUES('a','00000000-0000-0000-0000-000000000001','testnet-10','fixture',$1,1)").bind(vec![0u8;32]).execute(&mut *tx).await.unwrap();
+    sqlx::query("SELECT set_config('serving_v2.epoch','1',true)").execute(&mut *tx).await.unwrap();
+    for row in rows.iter().rev() {
+        sqlx::query("SELECT serving_v2.apply_row($1,nullif($2::jsonb,'null'),nullif($3::jsonb,'null'))")
+            .bind(row["table_name"].as_str().unwrap()).bind(&row["after_row"]).bind(&row["before_row"]).execute(&mut *tx).await.unwrap();
+    }
+    for page in rows.chunks(128) {
+        sqlx::query("SELECT serving_v2.apply_page($1)").bind(json!(page)).execute(&mut *tx).await.unwrap();
+    }
+    assert_eq!(snapshot,history_public_snapshot(&mut tx).await,"serving must reproduce every history mutation exactly");
+    let cursor:i64=sqlx::query_scalar("SELECT delta_cursor FROM serving_v2.bank").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(Some(cursor),rows.last().unwrap()["id"].as_i64());
+    tx.rollback().await.unwrap();
+}
+async fn history_public_snapshot(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>)->Vec<(String,Value)> {
+    let tables:Vec<String>=sqlx::query_scalar("SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename<>'_sqlx_migrations' ORDER BY tablename").fetch_all(&mut **tx).await.unwrap();
+    let mut result=Vec::new();
+    for table in tables {
+        let quoted=table.replace('"',"\"\"");
+        let rows:Value=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text),'[]') FROM public.\"{quoted}\" t"))).fetch_one(&mut **tx).await.unwrap();
+        result.push((table,rows));
+    }
+    result
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_native_full_burn_preserves_scope_and_reorg_balance(pool:PgPool) {
+    history_spent_case(pool,true,None,true,true,"burn").await;
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_native_first_spend_initializes_only_authenticated_state(pool:PgPool) {
+    history_spent_case(pool,true,None,true,false,"null_state").await;
 }
