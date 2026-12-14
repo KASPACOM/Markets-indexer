@@ -20,12 +20,13 @@
   "crates/tn12-indexer-db/src/queries/kcc20_token_summaries.sql": "9c3c87a2f9c4e1e5b74faea7bf26e89db38f65c6319462d4c75652e0c178833c",
   "crates/tn12-indexer-db/src/repo.rs": "e6d1bbd6deb171499477e82ad45304d0942030e9a359f9735c319e4b3f36f1ad",
   "crates/tn12-indexer-db/src/shadow.rs": "3064076555eed006dd715e51fbd298906229e4e6e85005bcd8102d44bca55ab2",
-  "crates/tn12-indexer-db/tests/shadow_v2.rs": "4e932f02af0c2716b9dd93c0a4b03cc979d8059c6035cc3f08dd1b3241406df5",
+  "crates/tn12-indexer-db/tests/shadow_v2.rs": "7a6a06c4f33a120d11755808f4601ec565354c21dccb9f460c9d343efd995821",
   "crates/tn12-indexer-decoder/src/kcc20_standard.rs": "1b3397dec71ff4ad636eab479b2df9e525655389becb61dcce0ae64178ef6866",
   "docs/architecture/tn10-shadow-v2.md": "fbab1653e81cf53e596cfefee3e632a47995108377bbc893d970d22f7a2106cb",
   "scripts/shadow-v2/archive.py": "1edca68cde358c35e4e3e581914054f29fa6793ed29a6881c48618c0a0201507",
   "scripts/shadow-v2/snapshot.py": "071b374bc016427b696c2e0a5099f8f1511d5d1e8ff625bb636242303e08f6a2",
   "scripts/shadow-v2/test_archive.py": "4e6afc52159573c8b87fb5531dd0955e38bfcc367c7648b7d4eaff1ed0a85def",
   "scripts/shadow-v2/test_coordination.py": "16f8001f578605a3aed3ef764d1761199bff854091a18e725f65dc05e5d6f935",
-  "scripts/shadow-v2/test_snapshot.py": "1924f046fca4d093be0a54a7618477f4bb8b9d8dc52bea1d9545d20dd23aa394"
+  "scripts/shadow-v2/test_snapshot.py": "1924f046fca4d093be0a54a7618477f4bb8b9d8dc52bea1d9545d20dd23aa394",
+  "crates/tn12-indexer-db/src/persist/deferred_decode.rs": "c51a7b685e45ec794f0895ef9758ae771852b3cd985c565c6c589ed432ad1b88"
 }

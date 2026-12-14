@@ -9,11 +9,7 @@ pub(super) async fn pending_raw_dependency(
     if !any {
         return Ok(false);
     }
-    let parents: Vec<Vec<u8>> = body
-        .inputs
-        .iter()
-        .map(|i| hex::decode(&i.previous_outpoint_hash))
-        .collect::<std::result::Result<_, _>>()?;
+    let (parents, _) = shadow_funding::dependent_outpoints(conn, std::slice::from_ref(body)).await?;
     let ids = deferred_decode::families(conn, std::slice::from_ref(body)).await?;
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%' AND (txid=$1 OR txid=ANY($2) OR covenant_ids && $3))")
         .bind(hex::decode(&body.transaction_id)?).bind(parents).bind(ids).fetch_one(conn).await?)
