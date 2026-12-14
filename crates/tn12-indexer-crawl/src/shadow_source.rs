@@ -1532,7 +1532,7 @@ mod tests {
     }
     #[tokio::test]
     async fn retained_history_with_pruned_header_still_verifies_current_outputs() {
-        let (url, task)=node("testnet-10",false,true).await;
+        let (url, task)=node_with_options("testnet-10",false,true).await;
         let mut source=ShadowSource::connect(&url,"testnet-10").await.unwrap();
         let (output,_)=current_fixture(8);
         let mut body=tn12_indexer_core::RestTransaction {
