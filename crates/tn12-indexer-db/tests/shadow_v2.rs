@@ -577,7 +577,7 @@ async fn repaired_parent_allows_descendant_replay_without_new_funding_proofs(poo
     let mut root = identity_body(2, Some(1));
     root.inputs[0].previous_outpoint_script = None;
     let descendant = identity_body(3, Some(2));
-    let (epoch, plan) = identity_plan(&pool, &[parent, root.clone(), descendant.clone()]).await;
+    let (epoch, plan) = identity_plan(&pool, &[root.clone(), descendant.clone(), parent]).await;
     let writer = PgPersister::new(pool.clone());
     for ordinal in 0..3 {
         writer
@@ -722,7 +722,7 @@ async fn repair_interpretation_failure_preserves_pending_and_allows_next_live_pl
         previous_outpoint_index: "0".into(),
         ..Default::default()
     });
-    let (epoch, plan) = identity_plan(&pool, &[parent.clone(), funding, child.clone()]).await;
+    let (epoch, plan) = identity_plan(&pool, &[parent.clone(), child.clone(), funding]).await;
     let writer = PgPersister::new(pool.clone());
     for cursor in 0..3 {
         writer.apply_shadow_step(epoch, plan, cursor).await.unwrap();
@@ -810,7 +810,7 @@ async fn bounded_repair_scan_skips_missing_roots_and_waits_for_maturity(pool: Pg
     let mut repairable = identity_body(3, Some(1));
     repairable.inputs[0].previous_outpoint_script = None;
     let (epoch, plan) =
-        identity_plan(&pool, &[unresolved.clone(), funding, repairable.clone()]).await;
+        identity_plan(&pool, &[unresolved.clone(), repairable.clone(), funding]).await;
     let writer = PgPersister::new(pool.clone());
     for ordinal in 0..3 {
         writer
