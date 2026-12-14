@@ -257,7 +257,10 @@ async fn audit(conn: &mut sqlx::PgConnection, body: &RestTransaction, start: i64
                     );
                 }
             }
-            "covenant_action_summaries" | "covenant_summaries" | "kcc20_holders" => {
+            "covenant_action_summaries"
+            | "covenant_summaries"
+            | "kcc20_holders"
+            | "covenant_participants" => {
                 for row in values {
                     anyhow::ensure!(
                         families.contains(row["covenant_id"].as_str().unwrap_or("")),
@@ -418,4 +421,99 @@ async fn metadata_preserved(
         return Ok(expected == *after);
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn native_first_interpretation_requires_genesis_and_matching_claim(pool: PgPool) {
+        let state = json!({"amount":"100","owner":"11".repeat(32),"ownerScheme":0,"borrowScheme":0,"borrowGuard":"00".repeat(32),"extensionCommitment":"22".repeat(32)});
+        let reveal = kcc20_standard::script_for_state_value(&state).unwrap();
+        let registry = default_registry();
+        let constructor = registry
+            .find_for_reveal(&reveal)
+            .unwrap()
+            .decode_constructor(&reveal)
+            .unwrap();
+        let hash = blake2b_256(&reveal);
+        let script = hex::decode(format!("aa20{}87", hex::encode(hash))).unwrap();
+        sqlx::query("INSERT INTO blocks(hash,blue_score,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,1,1,true,1)").bind(vec![1u8;32]).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO covenants(covenant_id,address,script_version,script_hash,genesis_txid,genesis_vout,genesis_block,created_at_ms,claimed_template,claimed_args) VALUES($1,'fixture',0,$2,$3,0,$4,1,'KCC20',$5)")
+            .bind(vec![0x66u8;32]).bind(hash.to_vec()).bind(vec![2u8;32]).bind(vec![1u8;32])
+            .bind(json!({"tmpl":"KCC20","args":[{"name":"creator","type":"bytes","value":"99".repeat(32)}]})).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO covenant_utxos(txid,vout,covenant_id,address,amount_sompi,script_pubkey,created_block,status) VALUES($1,0,$2,'fixture',1,$3,$4,'active')")
+            .bind(vec![2u8;32]).bind(vec![0x66u8;32]).bind(script).bind(vec![1u8;32]).execute(&pool).await.unwrap();
+        let before: Value =
+            sqlx::query_scalar("SELECT to_jsonb(c) FROM covenants c WHERE covenant_id=$1")
+                .bind(vec![0x66u8; 32])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut after = before.clone();
+        after["template_name"] = json!("KCC20");
+        after["constructor_args"] = constructor;
+        after["classification_kind"] = json!("covenant");
+        after["classification_status"] = json!("matched");
+        let mut signature = vec![0x4d];
+        signature.extend((reveal.len() as u16).to_le_bytes());
+        signature.extend(reveal);
+        let mut body = RestTransaction {
+            transaction_id: hex::encode([3u8; 32]),
+            accepting_block_time: Some(3),
+            inputs: vec![tn12_indexer_core::RestTxInput {
+                previous_outpoint_hash: hex::encode([2u8; 32]),
+                previous_outpoint_index: "0".into(),
+                signature_script: hex::encode(signature),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(metadata_preserved(&mut conn, &before, &after, &body)
+            .await
+            .unwrap());
+        let mut forged = after.clone();
+        forged["claim_verified"] = json!(true);
+        forged["claim_verified_at_ms"] = json!(3);
+        assert!(
+            !metadata_preserved(&mut conn, &before, &forged, &body)
+                .await
+                .unwrap(),
+            "a mismatched unchanged claim must not become verified"
+        );
+        body.inputs[0].previous_outpoint_index = "1".into();
+        assert!(
+            !metadata_preserved(&mut conn, &before, &after, &body)
+                .await
+                .unwrap(),
+            "matching script on a different outpoint is not genesis proof"
+        );
+        body.inputs[0].previous_outpoint_index = "0".into();
+        sqlx::query("UPDATE blocks SET is_chain_block=false")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            !metadata_preserved(&mut conn, &before, &after, &body)
+                .await
+                .unwrap(),
+            "removed genesis cannot classify a family"
+        );
+        let mut older = after.clone();
+        older["constructor_args"]["state"]["owner"] = json!("55".repeat(32));
+        assert!(
+            !metadata_preserved(&mut conn, &after, &older, &body)
+                .await
+                .unwrap(),
+            "older history cannot replace a known constructor"
+        );
+        let mut downgraded = after.clone();
+        downgraded["classification_status"] = json!("unmatched");
+        assert!(!metadata_preserved(&mut conn, &after, &downgraded, &body)
+            .await
+            .unwrap());
+    }
 }

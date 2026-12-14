@@ -1447,12 +1447,19 @@ async fn history_native_kcc20_spender_removal_before_decode_restores_holder(pool
 async fn history_native_transfer_preserves_newer_metadata_and_other_holder(pool: PgPool) {
     history_spent_case(pool,true,None,true,true).await;
 }
+#[sqlx::test(migrations = "./migrations")]
+async fn history_rejects_spender_without_acceptance_receipt(pool:PgPool) {history_spent_case(pool,false,Some("missing_receipt"),false,false).await;}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_rejects_removed_spender_receipt(pool:PgPool) {history_spent_case(pool,false,Some("removed_spender"),false,false).await;}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_rejects_conflicting_canonical_spenders(pool:PgPool) {history_spent_case(pool,false,Some("conflicting"),false,false).await;}
 async fn history_spent_case(pool: PgPool, decode_spender: bool, reject: Option<&str>, native: bool, newer: bool) {
     let (writer,job,descendant)=if native {native_history_fixture(&pool).await} else {
         let (writer,job)=independent_history_fixture(&pool).await;
         (writer,job,identity_body(3,Some(2)))
     };
     let mut steps=vec![json!({"kind":"apply","evidence":descendant})];
+    if reject==Some("conflicting") {steps.push(json!({"kind":"apply","evidence":identity_body(4,Some(2))}));}
     if reject==Some("metadata") {
         let mut unrelated=identity_body(7,None);
         unrelated.outputs[0].script_public_key=format!("aa20{}87","72".repeat(32));
@@ -1465,6 +1472,19 @@ async fn history_spent_case(pool: PgPool, decode_spender: bool, reject: Option<&
     sqlx::query("SELECT shadow_v2.consumer_done($1,$2,'ingestor')").bind(epoch).bind(plan).execute(&pool).await.unwrap();
     sqlx::query("SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))").bind(epoch).bind(plan).execute(&pool).await.unwrap();
     let sequence:i64=sqlx::query_scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE id=$1").bind(job).fetch_one(&pool).await.unwrap();
+    if reject==Some("missing_receipt") {
+        // Deliberately corrupt only this disposable test database's receipt set.
+        sqlx::raw_sql("CREATE TEMP TABLE saved_acceptance AS SELECT * FROM shadow_v2.acceptance_events WHERE txid IS DISTINCT FROM decode(repeat('03',32),'hex'); TRUNCATE shadow_v2.acceptance_events; INSERT INTO shadow_v2.acceptance_events SELECT * FROM saved_acceptance; DROP TABLE saved_acceptance").execute(&pool).await.unwrap();
+    }
+    if reject==Some("removed_spender") {
+        sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,block_hash) VALUES($1,10,'removed',$2)").bind(plan).bind(vec![3u8;32]).execute(&pool).await.unwrap();
+    }
+    if matches!(reject,Some("missing_receipt"|"removed_spender"|"conflicting")) {
+        let before=independent_history_state(&pool).await;
+        let error=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap_err();
+        assert!(format!("{error:#}").contains(if reject==Some("conflicting") {"conflicting"} else {"spender acceptance"}),"{error:#}");
+        assert_eq!(before,independent_history_state(&pool).await);return;
+    }
     let (evidence,affected,source_epoch)=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().unwrap();
     assert_eq!(evidence["evidence"]["spentOutputs"][0]["vout"],0);
     sqlx::query("UPDATE shadow_v2.history_jobs SET evidence=$2,affected=$3,source_epoch=$4 WHERE id=$1").bind(job).bind(evidence).bind(affected).bind(source_epoch).execute(&pool).await.unwrap();
