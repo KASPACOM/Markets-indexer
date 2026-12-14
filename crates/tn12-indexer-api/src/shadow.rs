@@ -757,3 +757,28 @@ async fn identity_read_complete(
     );
     Ok(derived.is_some_and(|x| x.eq_ignore_ascii_case(id)))
 }
+
+#[cfg(test)]
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn evidence_identity_exemption_does_not_read_pending_queue(pool: PgPool) {
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE indexer_deferred_decodes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let mut reader = pool.acquire().await.unwrap();
+    sqlx::query("SET statement_timeout = '50ms'")
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    assert!(
+        identity_read_complete(&mut reader, &["covenants", &"aa".repeat(32), "evidence"], 0)
+            .await
+            .unwrap()
+    );
+    // Ordinary reads still consult the identity gate and hit the held lock.
+    assert!(identity_read_complete(&mut reader, &["kcc20", "tokens"], 0)
+        .await
+        .is_err());
+    blocker.rollback().await.unwrap();
+}
