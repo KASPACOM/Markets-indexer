@@ -1306,3 +1306,35 @@ async fn history_ordinary_change_descendant_does_not_block_token_repair(pool: Pg
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'").fetch_one(&pool).await.unwrap(),1);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1").bind(job).fetch_one(&pool).await.unwrap(),1);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn live_funding_normalizes_retained_plain_output_indexes(pool: PgPool) {
+    let mut parent=identity_body(1,None);
+    parent.version=0;
+    parent.subnetwork_id="0100000000000000000000000000000000000000".into();
+    parent.outputs[0].script_public_key=format!("20{}ac","71".repeat(32));
+    parent.outputs.push(parent.outputs[0].clone()); // REST omitted both indexes.
+    let mut child=identity_body(2,Some(1));
+    child.inputs[0].previous_outpoint_script=None;
+    child.inputs[0].previous_outpoint_index="1".into();
+    let (epoch,plan)=identity_plan(&pool,&[parent,child]).await;
+    let writer=PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    writer.apply_shadow_step(epoch,plan,1).await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'").fetch_one(&pool).await.unwrap(),0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn live_funding_lookup_preserves_existing_normalized_covenant_parent(pool: PgPool) {
+    let mut parent=identity_body(1,None);
+    parent.outputs.push(parent.outputs[0].clone());
+    let mut child=identity_body(2,Some(1));
+    child.inputs[0].previous_outpoint_index="1".into();
+    let (epoch,plan)=identity_plan(&pool,&[parent,child]).await;
+    let writer=PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([1u8;32]),1).await.unwrap());
+    writer.apply_shadow_step(epoch,plan,1).await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+}
