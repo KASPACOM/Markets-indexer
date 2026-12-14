@@ -18,6 +18,7 @@
     "/covenants/by-id/{script_hash}/utxos",
     "/covenants/{script_hash}",
     "/covenants/{script_hash}/actions",
+    "/covenants/{script_hash}/evidence",
     "/covenants/{script_hash}/utxos",
     "/docs",
     "/events",
@@ -77,7 +78,7 @@
     "/tx/{txid}/sync",
     "/utxos"
   ],
-  "coverage_policy_sha256": "a305c438bb0a0124cf6d87461f2d52755c7646fd1eb0e2ae1f116b7e536479c5",
+  "coverage_policy_sha256": "d8a67d7a1eceaff982279d1a14bad214be117191a09256f457b0c837716a0ea7",
   "extra_evidence": {
     "shadow_v2.acceptance_events": "all acceptance coverage",
     "shadow_v2.steps": "only retained genesis bodies referenced by covenants"
