@@ -287,6 +287,13 @@ impl PgPersister {
         sqlx::query("SAVEPOINT shadow_repair_decode")
             .execute(&mut **conn)
             .await?;
+        // A historical transfer decodes its authenticated reveal locally. It
+        // must not replace an already-known family's newer constructor view.
+        let metadata_policy: Option<String> = if witnessed.is_some() {
+            let previous: Option<String> = sqlx::query_scalar("SELECT current_setting('shadow_v2.history_metadata_preserve',true)").fetch_one(&mut **conn).await?;
+            sqlx::query("SELECT set_config('shadow_v2.history_metadata_preserve','on',true)").execute(&mut **conn).await?;
+            Some(previous.unwrap_or_default())
+        } else {None};
         match self.persist_tx_effects(conn, &body, None, true, None).await {
             Err(error)
                 if error
@@ -315,6 +322,9 @@ impl PgPersister {
             other => {
                 other?;
             }
+        }
+        if let Some(previous)=metadata_policy {
+            sqlx::query("SELECT set_config('shadow_v2.history_metadata_preserve',$1,true)").bind(previous).execute(&mut **conn).await?;
         }
         sqlx::query("RELEASE SAVEPOINT shadow_repair_decode")
             .execute(&mut **conn)

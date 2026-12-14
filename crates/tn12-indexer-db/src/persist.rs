@@ -1313,6 +1313,8 @@ impl PgPersister {
                        WHERE covenant_id = $4
                          AND (template_name IS NULL OR template_name = $1)
                          AND claim_source IS DISTINCT FROM 'verified-current-utxo'
+                         AND NOT (coalesce(current_setting('shadow_v2.history_metadata_preserve',true),'')='on'
+                                  AND $1='KCC20' AND template_name='KCC20' AND constructor_args IS NOT NULL)
                        FOR UPDATE SKIP LOCKED
                    )
                    UPDATE covenants c

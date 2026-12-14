@@ -293,7 +293,14 @@ async fn audit(conn: &mut sqlx::PgConnection, body: &RestTransaction, start: i64
             );
         }
         anyhow::ensure!(
-            before.is_none() || before == after,
+            before.is_none()
+                || metadata_preserved(
+                    conn,
+                    before.as_ref().unwrap(),
+                    after.as_ref().context("history metadata removed")?,
+                    body
+                )
+                .await?,
             "history unsupported: existing shared metadata would change"
         );
     }
@@ -316,4 +323,99 @@ pub(super) async fn guard_coverage(conn: &mut sqlx::PgConnection) -> Result<i64>
             .fetch_one(conn)
             .await?,
     )
+}
+
+// Only exact first interpretation is allowed. Existing constructor/state values
+// never gain arbitrary keys or get overwritten by an older transaction.
+async fn metadata_preserved(
+    conn: &mut sqlx::PgConnection,
+    before: &Value,
+    after: &Value,
+    body: &RestTransaction,
+) -> Result<bool> {
+    if before == after {
+        return Ok(true);
+    }
+    let mut unmatched = before.clone();
+    if before["classification_kind"] == "unknown" && before["classification_status"] == "unrevealed"
+    {
+        unmatched["classification_status"] = Value::String("unmatched".into());
+        if unmatched == *after {
+            return Ok(true);
+        }
+    }
+    if before.get("template_name") != Some(&Value::Null)
+        || before.get("constructor_args") != Some(&Value::Null)
+        || before["classification_kind"] != "unknown"
+        || after["template_name"] != "KCC20"
+        || after["classification_kind"] != "covenant"
+        || after["classification_status"] != "matched"
+    {
+        return Ok(false);
+    }
+    let registry = default_registry();
+    for input in &body.inputs {
+        if before["genesis_txid"] != format!("\\x{}", input.previous_outpoint_hash)
+            || before["genesis_vout"].as_i64() != Some(input.previous_outpoint_index.parse()?)
+        {
+            continue;
+        }
+        let signature = hex::decode(&input.signature_script)?;
+        let Some(reveal) = extract_last_push(&signature) else {
+            continue;
+        };
+        if before["script_hash"] != format!("\\x{}", hex::encode(blake2b_256(&reveal))) {
+            continue;
+        }
+        let retained:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM covenant_utxos u JOIN blocks b ON b.hash=u.created_block AND b.is_chain_block WHERE u.txid=$1 AND u.vout=$2 AND u.created_block=$3 AND u.covenant_id=$4 AND u.script_pubkey=$5)")
+            .bind(hex::decode(&input.previous_outpoint_hash)?).bind(input.previous_outpoint_index.parse::<i32>()?)
+            .bind(hex::decode(before["genesis_block"].as_str().context("history genesis block missing")?.trim_start_matches("\\x"))?)
+            .bind(hex::decode(before["covenant_id"].as_str().context("history family missing")?.trim_start_matches("\\x"))?)
+            .bind(hex::decode(format!("aa20{}87",hex::encode(blake2b_256(&reveal))))?).fetch_one(&mut *conn).await?;
+        if !retained {
+            continue;
+        }
+        let Some(decoder) = registry.find_for_reveal(&reveal) else {
+            continue;
+        };
+        if decoder.name() != "KCC20" {
+            continue;
+        }
+        let constructor = decoder.decode_constructor(&reveal)?;
+        if after["constructor_args"] != constructor {
+            continue;
+        }
+        let mut expected = before.clone();
+        for field in [
+            "template_name",
+            "constructor_args",
+            "classification_kind",
+            "classification_status",
+        ] {
+            expected[field] = after[field].clone();
+        }
+        if before["claim_verified"] == false && after["claim_verified"] == true {
+            if before["claimed_template"] != "KCC20"
+                || before.get("claim_verified_at_ms") != Some(&Value::Null)
+            {
+                return Ok(false);
+            }
+            let mut claim = before["claimed_args"].clone();
+            let Some(object) = claim.as_object_mut() else {
+                return Ok(false);
+            };
+            object.insert("v".into(), Value::from(1));
+            let Ok(claim) = serde_json::from_value::<claim::ClaimedDeployment>(claim) else {
+                return Ok(false);
+            };
+            if !claim_matches_decoded_for_template(&claim, "KCC20", &constructor) {
+                return Ok(false);
+            }
+            expected["claim_verified"] = Value::Bool(true);
+            expected["claim_verified_at_ms"] =
+                Value::from(body.accepting_block_time.unwrap_or(body.block_time as u64));
+        }
+        return Ok(expected == *after);
+    }
+    Ok(false)
 }
