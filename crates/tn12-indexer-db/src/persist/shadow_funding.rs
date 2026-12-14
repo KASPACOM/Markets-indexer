@@ -35,7 +35,8 @@ pub(super) async fn hydrate_live(
         let Some(parent) = parent else { continue };
         bytes = bytes.saturating_add(serde_json::to_vec(&parent)?.len());
         if bytes > 2 * 1024 * 1024 { break; }
-        let proof: RestTransaction = serde_json::from_value(parent)?;
+        let mut proof: RestTransaction = serde_json::from_value(parent)?;
+        proof.normalize_missing_output_indexes();
         anyhow::ensure!(proof.is_accepted && proof.transaction_id.eq_ignore_ascii_case(&input.previous_outpoint_hash),
             "funding parent identity mismatch");
         let index = input.previous_outpoint_index.parse::<u64>()?;
@@ -85,7 +86,8 @@ pub(super) async fn hydrate(
         }
         let parent = retained_parent(&mut *conn, &input.previous_outpoint_hash).await?;
         let Some(parent) = parent else { continue };
-        let proof: RestTransaction = serde_json::from_value(parent.clone())?;
+        let mut proof: RestTransaction = serde_json::from_value(parent.clone())?;
+        proof.normalize_missing_output_indexes();
         anyhow::ensure!(
             proof.is_accepted
                 && proof
