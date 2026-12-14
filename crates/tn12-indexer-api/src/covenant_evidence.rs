@@ -95,18 +95,19 @@ pub(crate) async fn lookup(
     let next = match cursor {
         Cursor::Active { score, txid, vout } => {
             // Existing family/order index permits an early five-row stop.
-            let rows=sqlx::query("SELECT encode(txid,'hex') AS txid,blue_score,vout FROM covenant_active_output_order WHERE covenant_id=$1 AND (blue_score,txid,vout)<($2,$3,$4) ORDER BY blue_score DESC,txid DESC,vout DESC LIMIT 5")
+            let rows=sqlx::query("SELECT encode(txid,'hex') AS txid,blue_score,vout FROM covenant_active_output_order AS outputs WHERE covenant_id=$1 AND (blue_score,outputs.txid,vout)<($2,$3,$4) ORDER BY blue_score DESC,outputs.txid DESC,vout DESC LIMIT 5")
                 .bind(&id).bind(score).bind(parse_id(&txid)?).bind(vout).fetch_all(&mut *tx).await.map_err(super::internal)?;
             let more = rows.len() == 5;
             let mut last = None;
             for row in rows.into_iter().take(4) {
                 let txid: String = row.try_get("txid").map_err(super::internal)?;
                 let score: i64 = row.try_get("blue_score").map_err(super::internal)?;
-                let vout: i32 = row.try_get("vout").map_err(super::internal)?;
                 last = Some(Cursor::Active {
                     score,
                     txid: txid.clone(),
-                    vout,
+                    // Recovery consumes the whole transaction. Skip all remaining
+                    // outputs of the last emitted transaction on the next page.
+                    vout: 0,
                 });
                 if !candidates.iter().any(|c: &Candidate| c.txid == txid) {
                     candidates.push(Candidate {

@@ -682,11 +682,6 @@ async fn identity_read_complete(
     parts: &[&str],
     start_score: i64,
 ) -> anyhow::Result<bool> {
-    let last: Option<i64> = sqlx::query_scalar("SELECT max(blue_score) FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%'")
-        .fetch_one(&mut *conn).await?;
-    let Some(last) = last else {
-        return Ok(true);
-    };
     // These routes report evidence/diagnostics or static schema, not current balances.
     if matches!(
         parts,
@@ -701,6 +696,11 @@ async fn identity_read_complete(
     ) {
         return Ok(true);
     }
+    let last: Option<i64> = sqlx::query_scalar("SELECT max(blue_score) FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%'")
+        .fetch_one(&mut *conn).await?;
+    let Some(last) = last else {
+        return Ok(true);
+    };
     let id = match parts {
         ["covenants", id] | ["covenants", id, "utxos" | "actions"] => *id,
         ["covenants", "by-id", id] | ["covenants", "by-id", id, "utxos" | "actions"] => *id,
