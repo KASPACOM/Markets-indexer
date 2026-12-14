@@ -1421,40 +1421,40 @@ async fn history_renewed_acceptance_after_removal_can_repair(pool: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn history_replays_creator_without_resurrecting_retained_spent_output(pool: PgPool) {
-    history_spent_case(pool,false,None,false,false).await;
+    history_spent_case(pool,false,None,false,false, "").await;
 }
 #[sqlx::test(migrations = "./migrations")]
 async fn history_replays_spender_once_and_reorg_restores_creator(pool: PgPool) {
-    history_spent_case(pool,true,None,false,false).await;
+    history_spent_case(pool,true,None,false,false, "").await;
 }
 #[sqlx::test(migrations = "./migrations")]
 async fn history_spent_repair_rolls_back_unexpected_template_table(pool: PgPool) {
-    history_spent_case(pool,false,Some("table"),false,false).await;
+    history_spent_case(pool,false,Some("table"),false,false, "").await;
 }
 #[sqlx::test(migrations = "./migrations")]
 async fn history_spent_repair_preserves_existing_shared_metadata(pool: PgPool) {
-    history_spent_case(pool,false,Some("metadata"),false,false).await;
+    history_spent_case(pool,false,Some("metadata"),false,false, "").await;
 }
 #[sqlx::test(migrations = "./migrations")]
 async fn history_native_kcc20_preserves_balances_through_spent_repair_and_reorg(pool: PgPool) {
-    history_spent_case(pool,true,None,true,false).await;
+    history_spent_case(pool,true,None,true,false, "").await;
 }
 #[sqlx::test(migrations = "./migrations")]
 async fn history_native_kcc20_spender_removal_before_decode_restores_holder(pool: PgPool) {
-    history_spent_case(pool,false,None,true,false).await;
+    history_spent_case(pool,false,None,true,false, "").await;
 }
 #[sqlx::test(migrations = "./migrations")]
 async fn history_native_transfer_preserves_newer_metadata_and_other_holder(pool: PgPool) {
-    history_spent_case(pool,true,None,true,true).await;
+    history_spent_case(pool,true,None,true,true, "").await;
 }
 #[sqlx::test(migrations = "./migrations")]
-async fn history_rejects_spender_without_acceptance_receipt(pool:PgPool) {history_spent_case(pool,false,Some("missing_receipt"),false,false).await;}
+async fn history_rejects_spender_without_acceptance_receipt(pool:PgPool) {history_spent_case(pool,false,Some("missing_receipt"),false,false, "").await;}
 #[sqlx::test(migrations = "./migrations")]
-async fn history_rejects_removed_spender_receipt(pool:PgPool) {history_spent_case(pool,false,Some("removed_spender"),false,false).await;}
+async fn history_rejects_removed_spender_receipt(pool:PgPool) {history_spent_case(pool,false,Some("removed_spender"),false,false, "").await;}
 #[sqlx::test(migrations = "./migrations")]
-async fn history_rejects_conflicting_canonical_spenders(pool:PgPool) {history_spent_case(pool,false,Some("conflicting"),false,false).await;}
-async fn history_spent_case(pool: PgPool, decode_spender: bool, reject: Option<&str>, native: bool, newer: bool) {
-    let (writer,job,descendant)=if native {native_history_fixture(&pool).await} else {
+async fn history_rejects_conflicting_canonical_spenders(pool:PgPool) {history_spent_case(pool,false,Some("conflicting"),false,false, "").await;}
+async fn history_spent_case(pool: PgPool, decode_spender: bool, reject: Option<&str>, native: bool, newer: bool, variant: &str) {
+    let (writer,job,descendant)=if native {native_history_fixture(&pool,variant).await} else {
         let (writer,job)=independent_history_fixture(&pool).await;
         (writer,job,identity_body(3,Some(2)))
     };
@@ -1546,8 +1546,8 @@ async fn history_spent_case(pool: PgPool, decode_spender: bool, reject: Option<&
         let state_before=independent_history_state(&pool).await;
         let mut retry=pool.begin().await.unwrap();assert!(writer.apply_history_job_in(&mut retry,next,"writer").await.unwrap().is_none());retry.commit().await.unwrap();
         assert_eq!(state_before,independent_history_state(&pool).await);
-        assert!(writer.has_utxo(&hex::encode([3u8;32]),0).await.unwrap());
-        if native {assert_eq!(native_history_balance(&pool,0x11).await,"0");assert_eq!(native_history_balance(&pool,0x44).await,"100");}
+        assert_eq!(writer.has_utxo(&hex::encode([3u8;32]),0).await.unwrap(),variant!="burn");
+        if native {assert_eq!(native_history_balance(&pool,0x11).await,"0");assert_eq!(native_history_balance(&pool,0x44).await,if variant=="burn" {"0"} else {"100"});}
     }
     let epoch:i64=sqlx::query_scalar("SELECT shadow_v2.acquire('remove')").fetch_one(&pool).await.unwrap();
     let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,checkpoint_hash,checkpoint_hash,checkpoint_score,$2) FROM shadow_v2.control")
@@ -1576,7 +1576,7 @@ async fn native_history_balance(pool:&PgPool,owner:u8)->String {
         .bind(vec![0x66u8;32]).bind(vec![owner;32]).fetch_one(pool).await.unwrap()
 }
 
-async fn native_history_fixture(pool:&PgPool)->(PgPersister,i64,RestTransaction) {
+async fn native_history_fixture(pool:&PgPool,variant:&str)->(PgPersister,i64,RestTransaction) {
     use tn12_indexer_decoder::kcc20_standard;
     let fields=json!({"creator":"11".repeat(32),"ticker":"HISTORY","name":"History fixture","displayScale":"1","maxSupply":"100","premintSupply":"100","mintLaneCount":1,"mintPolicy":0,"mintPriceSompi":"0","treasury":"22".repeat(32),"protocolFeeRecipient":"33".repeat(32),"protocolFeeBps":"200"});
     let args:Vec<Value>=fields.as_object().unwrap().iter().map(|(name,value)|json!({"name":name,"type":"string","value":value})).collect();
@@ -1587,6 +1587,7 @@ async fn native_history_fixture(pool:&PgPool)->(PgPersister,i64,RestTransaction)
     root.payload=Some(hex::encode(json!({"tn10":{"v":1,"tmpl":"KCC20","args":args}}).to_string()));
     root.outputs[0].script_public_key=format!("aa20{}87",hex::encode(tn12_indexer_core::blake2b_256(&reveal)));
     root.outputs[0].covenant_id=Some("66".repeat(32));
+    if variant=="null_state" {root.payload=None;}
     let mut funding=identity_body(1,None);funding.version=0;funding.subnetwork_id="0100000000000000000000000000000000000000".into();
     // The creator consumes a missing P2SH input, a real identity dependency
     // even though its newly deployed native token has an explicit covenant ID.
@@ -1600,11 +1601,17 @@ async fn native_history_fixture(pool:&PgPool)->(PgPersister,i64,RestTransaction)
     let successor=kcc20_standard::script_for_state_value(&next).unwrap();
     let mut signature=Vec::new();
     fn push(out:&mut Vec<u8>,bytes:&[u8]) { match bytes.len() {0..=75=>out.push(bytes.len() as u8),76..=255=>out.extend([0x4c,bytes.len() as u8]),_=>{out.push(0x4d);out.extend((bytes.len() as u16).to_le_bytes());}} out.extend(bytes); }
+    if variant=="burn" {
+        for _ in 0..6 {push(&mut signature,&[]);}
+        push(&mut signature,&100i64.to_le_bytes());push(&mut signature,&[0;66]);push(&mut signature,&kcc20_standard::BURN_TAG);push(&mut signature,&reveal);
+    } else {
     push(&mut signature,&100i64.to_le_bytes());push(&mut signature,&[0x44;32]);push(&mut signature,&[0]);push(&mut signature,&[0]);push(&mut signature,&[0;32]);
     push(&mut signature,&hex::decode(state["extensionCommitment"].as_str().unwrap()).unwrap());push(&mut signature,&kcc20_standard::TRANSFER_TAG);push(&mut signature,&reveal);
+    }
     let mut child=identity_body(3,Some(2));child.inputs[0].previous_outpoint_script=Some(root.outputs[0].script_public_key.clone());child.inputs[0].previous_outpoint_amount=Some(1);child.inputs[0].signature_script=hex::encode(signature);
     child.outputs[0].script_public_key=format!("aa20{}87",hex::encode(tn12_indexer_core::blake2b_256(&successor)));
     child.outputs[0].covenant_id=Some("66".repeat(32));child.outputs[0].covenant=Some(tn12_indexer_core::RestCovenantBinding{covenant_id:Some("66".repeat(32)),authorizing_input:Some(0)});
+    if variant=="burn" {child.outputs.clear();}
     (writer,job,child)
 }
 
@@ -1670,4 +1677,13 @@ async fn history_public_snapshot(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>)->
         result.push((table,rows));
     }
     result
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_native_full_burn_preserves_scope_and_reorg_balance(pool:PgPool) {
+    history_spent_case(pool,true,None,true,true,"burn").await;
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn history_native_first_spend_initializes_only_authenticated_state(pool:PgPool) {
+    history_spent_case(pool,true,None,true,false,"null_state").await;
 }

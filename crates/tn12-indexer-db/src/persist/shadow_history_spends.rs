@@ -98,11 +98,7 @@ pub(super) async fn finish(
     for family in families {
         // Replay may already have refreshed holders with its older timestamp.
         // Preserve the maximum pre-repair timestamp from this step's undo.
-        let time:i64=sqlx::query_scalar(
-            "SELECT greatest(coalesce(max((before_row->>'last_change_ms')::bigint),0),$2) \
-             FROM shadow_v2.undo WHERE id>$1 AND table_name='kcc20_holders' AND before_row->>'covenant_id'=$3")
-            .bind(undo_start).bind(body.accepting_block_time.unwrap_or(0) as i64)
-            .bind(format!("\\x{}",hex::encode(&family))).fetch_one(&mut **conn).await?;
+        let time = holder_refresh_time(conn, &family, undo_start, body.accepting_block_time.unwrap_or(0) as i64).await?;
         refresh_kcc20_holders(conn, &family, time).await?;
         sqlx::query("SELECT finalize_deferred_covenant_summary($1)")
             .bind(&family)
@@ -119,6 +115,25 @@ pub(super) async fn finish(
         .await?;
     }
     audit(conn, body, undo_start).await
+}
+
+async fn holder_refresh_time(conn:&mut sqlx::PgConnection,family:&[u8],start:i64,time:i64)->Result<i64> {
+    Ok(sqlx::query_scalar("SELECT greatest(coalesce((SELECT max((before_row->>'last_change_ms')::bigint) FROM shadow_v2.undo WHERE id>$1 AND table_name='kcc20_holders' AND before_row->>'covenant_id'=$3),0),coalesce((SELECT max(last_change_ms) FROM kcc20_holders WHERE covenant_id=$4),0),$2)")
+        .bind(start).bind(time).bind(format!("\\x{}",hex::encode(family))).bind(family).fetch_one(conn).await?)
+}
+
+fn native_state_initialized(before:&Value,after:&Value,body:&RestTransaction)->Result<bool> {
+    if before.get("state")!=Some(&Value::Null) || !after["state"].is_object() {return Ok(false);}
+    for input in &body.inputs {
+        if before["txid"]!=format!("\\x{}",input.previous_outpoint_hash) || before["vout"].as_i64()!=Some(input.previous_outpoint_index.parse()?) {continue;}
+        let signature=hex::decode(&input.signature_script)?;
+        let Some(reveal)=extract_last_push(&signature) else {continue;};
+        if before["script_pubkey"]!=format!("\\xaa20{}87",hex::encode(blake2b_256(&reveal))) {continue;}
+        let registry=default_registry();
+        if registry.find_for_reveal(&reveal).is_none_or(|d| d.name()!="KCC20") {continue;}
+        return Ok(after["state"]==serde_json::to_value(kcc20_standard::decode_reveal_state(&reveal)?)?);
+    }
+    Ok(false)
 }
 
 /// Fail closed on shared metadata or template-state mutations. Use the actual
@@ -142,6 +157,13 @@ async fn audit(conn: &mut sqlx::PgConnection, body: &RestTransaction, start: i64
         keys.insert((id.clone(), i64::try_from(output.index)?));
     }
     let mut families = HashSet::new();
+    // An already-spent input may not produce an output mutation (full burns).
+    // Its retained identity still bounds the action and derived write scope.
+    for input in &body.inputs {
+        let family:Option<Vec<u8>>=sqlx::query_scalar("SELECT covenant_id FROM covenant_utxos WHERE txid=$1 AND vout=$2")
+            .bind(hex::decode(&input.previous_outpoint_hash)?).bind(input.previous_outpoint_index.parse::<i32>()?).fetch_optional(&mut *conn).await?;
+        if let Some(family)=family {families.insert(format!("\\x{}",hex::encode(family)));}
+    }
     let mut output_families = HashSet::new();
     for (table, before, after) in &rows {
         if table != "covenant_utxos" {
@@ -186,6 +208,10 @@ async fn audit(conn: &mut sqlx::PgConnection, body: &RestTransaction, start: i64
             for field in ["status", "spent_by_txid", "spent_block"] {
                 left.as_object_mut().unwrap().remove(field);
                 right.as_object_mut().unwrap().remove(field);
+            }
+            if native_state_initialized(before,after,body)? {
+                left.as_object_mut().unwrap().remove("state");
+                right.as_object_mut().unwrap().remove("state");
             }
             anyhow::ensure!(
                 left == right,
@@ -454,6 +480,9 @@ mod tests {
             .bind(json!({"tmpl":"KCC20","args":[{"name":"creator","type":"bytes","value":"99".repeat(32)}]})).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO covenant_utxos(txid,vout,covenant_id,address,amount_sompi,script_pubkey,created_block,status) VALUES($1,0,$2,'fixture',1,$3,$4,'active')")
             .bind(vec![2u8;32]).bind(vec![0x66u8;32]).bind(script).bind(vec![1u8;32]).execute(&pool).await.unwrap();
+        sqlx::raw_sql(crate::shadow::MIGRATION).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO kcc20_holders(covenant_id,owner_identifier,identifier_type,amount_total,utxo_count,is_minter,last_change_ms) VALUES($1,$2,0,100,1,false,9000)").bind(vec![0x66u8;32]).bind(vec![0x11u8;32]).execute(&pool).await.unwrap();
+        assert_eq!(holder_refresh_time(&mut *pool.acquire().await.unwrap(),&[0x66u8;32],0,3).await.unwrap(),9000,"current holder time must survive even without a holder undo preimage");
         let before: Value =
             sqlx::query_scalar("SELECT to_jsonb(c) FROM covenants c WHERE covenant_id=$1")
                 .bind(vec![0x66u8; 32])
@@ -479,6 +508,16 @@ mod tests {
             }],
             ..Default::default()
         };
+        let input:Value=sqlx::query_scalar("SELECT to_jsonb(u) FROM covenant_utxos u WHERE txid=$1 AND vout=0").bind(vec![2u8;32]).fetch_one(&pool).await.unwrap();
+        let mut initialized=input.clone();
+        let signature=hex::decode(&body.inputs[0].signature_script).unwrap();
+        initialized["state"]=serde_json::to_value(kcc20_standard::decode_reveal_state(&extract_last_push(&signature).unwrap()).unwrap()).unwrap();
+        assert!(native_state_initialized(&input,&initialized,&body).unwrap());
+        let mut forged=initialized.clone();forged["state"]["amount"]=json!("999");
+        assert!(!native_state_initialized(&input,&forged,&body).unwrap());
+        assert!(!native_state_initialized(&initialized,&forged,&body).unwrap(),"known state cannot be overwritten");
+        let mut wrong_script=input.clone();wrong_script["script_pubkey"]=json!("\\xaa20bad87");
+        assert!(!native_state_initialized(&wrong_script,&initialized,&body).unwrap());
         let mut conn = pool.acquire().await.unwrap();
         assert!(metadata_preserved(&mut conn, &before, &after, &body)
             .await
