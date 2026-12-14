@@ -10424,5 +10424,6 @@ mod tests {
     }
 
     include!("sync_queue_tests.rs");
+    include!("covenant_evidence_tests.rs");
 
 }
