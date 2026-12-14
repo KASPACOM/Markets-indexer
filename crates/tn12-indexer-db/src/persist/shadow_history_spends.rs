@@ -385,7 +385,14 @@ async fn metadata_preserved(
         if decoder.name() != "KCC20" {
             continue;
         }
-        let constructor = decoder.decode_constructor(&reveal)?;
+        // The normal native classifier combines the authenticated opening with
+        // this accepted transaction's decoded action. Reproduce that exact
+        // interpretation rather than comparing against the opening alone.
+        let mut interpreted = Some(decoder.decode_constructor(&reveal)?);
+        if let Some(action) = kcc20_standard::decode_action_args_for_reveal(&signature, &reveal)? {
+            merge_json_object(&mut interpreted, action);
+        }
+        let constructor = interpreted.context("history native interpretation missing")?;
         if after["constructor_args"] != constructor {
             continue;
         }
