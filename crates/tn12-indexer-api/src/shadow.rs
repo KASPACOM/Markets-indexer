@@ -263,7 +263,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
         ["utxos"]
             | ["covenant-templates"]
             | ["addresses", _, "utxos"]
-            | ["covenants", _, "utxos"]
+            | ["covenants", _, "utxos" | "evidence"]
             | ["covenants", "by-id", _, "utxos"]
             | ["kcc20", _, "utxos"]
     );
@@ -397,7 +397,7 @@ fn fresh_dev_read_route(parts: &[&str]) -> bool {
             | ["api-docs", "openapi.json"]
             | ["explorer", "summary" | "search"]
             | ["covenants", _]
-            | ["covenants", _, "actions" | "utxos"]
+            | ["covenants", _, "actions" | "utxos" | "evidence"]
             | ["covenants", "by-id", _]
             | ["covenants", "by-id", _, "actions" | "utxos"]
             | ["addresses", _, "covenants" | "events" | "utxos"]
@@ -682,11 +682,6 @@ async fn identity_read_complete(
     parts: &[&str],
     start_score: i64,
 ) -> anyhow::Result<bool> {
-    let last: Option<i64> = sqlx::query_scalar("SELECT max(blue_score) FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%'")
-        .fetch_one(&mut *conn).await?;
-    let Some(last) = last else {
-        return Ok(true);
-    };
     // These routes report evidence/diagnostics or static schema, not current balances.
     if matches!(
         parts,
@@ -694,12 +689,18 @@ async fn identity_read_complete(
             | ["kcc20", "freshness"]
             | ["tx", _, "sync"]
             | ["covenant-templates"]
+            | ["covenants", _, "evidence"]
             | ["docs" | "swagger"]
             | ["swagger-ui", ..]
             | ["api-docs", "openapi.json"]
     ) {
         return Ok(true);
     }
+    let last: Option<i64> = sqlx::query_scalar("SELECT max(blue_score) FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%'")
+        .fetch_one(&mut *conn).await?;
+    let Some(last) = last else {
+        return Ok(true);
+    };
     let id = match parts {
         ["covenants", id] | ["covenants", id, "utxos" | "actions"] => *id,
         ["covenants", "by-id", id] | ["covenants", "by-id", id, "utxos" | "actions"] => *id,
@@ -755,4 +756,29 @@ async fn identity_read_complete(
         &indexes,
     );
     Ok(derived.is_some_and(|x| x.eq_ignore_ascii_case(id)))
+}
+
+#[cfg(test)]
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn evidence_identity_exemption_does_not_read_pending_queue(pool: PgPool) {
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE indexer_deferred_decodes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let mut reader = pool.acquire().await.unwrap();
+    sqlx::query("SET statement_timeout = '50ms'")
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    assert!(
+        identity_read_complete(&mut reader, &["covenants", &"aa".repeat(32), "evidence"], 0)
+            .await
+            .unwrap()
+    );
+    // Ordinary reads still consult the identity gate and hit the held lock.
+    assert!(identity_read_complete(&mut reader, &["kcc20", "tokens"], 0)
+        .await
+        .is_err());
+    blocker.rollback().await.unwrap();
 }
