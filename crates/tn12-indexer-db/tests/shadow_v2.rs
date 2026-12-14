@@ -1469,7 +1469,7 @@ async fn history_spent_case(pool: PgPool, decode_spender: bool, reject: Option<&
             sqlx::raw_sql("CREATE TABLE history_test_state(id int PRIMARY KEY,value int); INSERT INTO history_test_state VALUES(1,0)").execute(&pool).await.unwrap();
             "UPDATE history_test_state SET value=value+1;"
         } else { "UPDATE covenants SET constructor_args='{\"changed\":true}' WHERE genesis_txid=decode(repeat('07',32),'hex');" };
-        sqlx::raw_sql(&format!("CREATE FUNCTION history_test_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} RETURN NULL; END $$; CREATE TRIGGER history_test_mutation AFTER INSERT ON covenant_utxos FOR EACH ROW WHEN(NEW.txid=decode(repeat('02',32),'hex')) EXECUTE FUNCTION history_test_mutation()"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION history_test_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} RETURN NULL; END $$; CREATE TRIGGER history_test_mutation AFTER INSERT ON covenant_utxos FOR EACH ROW WHEN(NEW.txid=decode(repeat('02',32),'hex')) EXECUTE FUNCTION history_test_mutation()")))
             .execute(&pool).await.unwrap();
         sqlx::query("SELECT shadow_v2.install_guards()").execute(&pool).await.unwrap();
     }
@@ -1533,14 +1533,17 @@ async fn native_history_fixture(pool:&PgPool)->(PgPersister,i64,RestTransaction)
     let states=kcc20_standard::deploy_output_states_from_claimed_args(&json!({"args":args})).unwrap();
     let state=states[0].state.clone();
     let reveal=kcc20_standard::script_for_state_value(&state).unwrap();
-    let mut root=identity_body(2,Some(1));root.inputs[0].previous_outpoint_script=None;
+    let mut root=identity_body(2,Some(1));
     root.payload=Some(hex::encode(json!({"tn10":{"v":1,"tmpl":"KCC20","args":args}}).to_string()));
     root.outputs[0].script_public_key=format!("aa20{}87",hex::encode(tn12_indexer_core::blake2b_256(&reveal)));
     root.outputs[0].covenant_id=Some("66".repeat(32));
     let mut funding=identity_body(1,None);funding.version=0;funding.subnetwork_id="0100000000000000000000000000000000000000".into();
-    funding.outputs[0].script_public_key=format!("20{}ac","71".repeat(32));
+    // The creator consumes a missing P2SH input, a real identity dependency
+    // even though its newly deployed native token has an explicit covenant ID.
     let (epoch,plan)=identity_plan(pool,&[root.clone(),funding]).await;
-    let writer=PgPersister::new(pool.clone());writer.apply_shadow_step(epoch,plan,0).await.unwrap();writer.apply_shadow_step(epoch,plan,1).await.unwrap();
+    let writer=PgPersister::new(pool.clone());writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM indexer_deferred_decodes WHERE txid=$1").bind(vec![2u8;32]).fetch_one(pool).await.unwrap(),"pending");
+    writer.apply_shadow_step(epoch,plan,1).await.unwrap();
     finish_repair_fixture(pool,epoch,plan).await;
     let (writer,job)=prepare_history_fixture(pool,&root).await;
     let mut next=state.clone();next["owner"]=json!("44".repeat(32));
