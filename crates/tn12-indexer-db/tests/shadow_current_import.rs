@@ -681,3 +681,89 @@ fn current_fee_role_states_keep_exact_decoder_shape() {
         assert_eq!(decoded[0].state,expected);
     }
 }
+
+fn argent_holder() -> CurrentOutput {
+    let artifact: Value = serde_json::from_str(include_str!(
+        "../../../wallet-lab/vendor/token-profiles/ArgentKCC20.reference.json"
+    ))
+    .unwrap();
+    let mut script: Vec<u8> = serde_json::from_value(artifact["bytecode"].clone()).unwrap();
+    // The authenticated external profile uses the standard state at offset 34.
+    script[35..43].copy_from_slice(&100i64.to_le_bytes());
+    script[44..76].copy_from_slice(&[0x44; 32]);
+    output_for_script(script, 0x36, 0x46)
+}
+
+#[test]
+fn external_current_import_uses_profile_without_inventing_native_metadata() {
+    use tn12_indexer_db::persist::current_import::decode_outputs;
+    let output = argent_holder();
+    let decoded = decode_outputs(&[output.clone()]).unwrap();
+    assert_eq!(decoded[0].template, "KCC20");
+    assert_eq!(decoded[0].state["amount"], "100");
+    assert_eq!(decoded[0].state["owner"], "44".repeat(32));
+    assert_eq!(
+        decoded[0].constructor["profileId"],
+        "argent-reference-kcc20-v1"
+    );
+    assert_eq!(decoded[0].constructor["decimals"], 0);
+    assert_eq!(decoded[0].constructor["state"], decoded[0].state);
+    assert!(decoded[0].constructor.get("name").is_none());
+    assert!(decoded[0]
+        .constructor
+        .get("mintAuthorityExtension")
+        .is_none());
+    let mut fabricated = output;
+    fabricated.extension = Some(native_holder().0.extension.unwrap());
+    assert!(decode_outputs(&[fabricated])
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("does not support native extensions"));
+}
+
+#[test]
+fn native_current_import_still_requires_authenticated_extension() {
+    use tn12_indexer_db::persist::current_import::decode_outputs;
+    let (mut output, _) = native_holder();
+    assert!(decode_outputs(&[output.clone()]).is_ok());
+    output.extension = None;
+    assert!(decode_outputs(&[output])
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("needs its extension opening"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn external_current_import_preserves_profile_holders_and_unknown_history(pool: PgPool) {
+    initialize(&pool).await;
+    let output = argent_holder();
+    let (writer, epoch, plan) = begin(&pool, vec![output.clone()], anchor()).await;
+    assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
+    let row: (Value, String) =
+        sqlx::query_as("SELECT constructor_args, claim_source FROM covenants WHERE covenant_id=$1")
+            .bind(hex::decode(&output.covenant_id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row.0["profileId"], "argent-reference-kcc20-v1");
+    assert_eq!(row.0["currentStateBootstrap"]["historyComplete"], false);
+    assert_eq!(row.0["currentStateBootstrap"]["genesisKnown"], false);
+    assert_eq!(row.1, "verified-current-utxo");
+    let state: Value =
+        sqlx::query_scalar("SELECT state FROM covenant_utxos WHERE txid=$1 AND vout=0")
+            .bind(hex::decode(&output.txid).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state["amount"], "100");
+    assert_eq!(state["owner"], "44".repeat(32));
+    let holders: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM kcc20_holders WHERE covenant_id=$1")
+            .bind(hex::decode(&output.covenant_id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(holders, 1);
+}
