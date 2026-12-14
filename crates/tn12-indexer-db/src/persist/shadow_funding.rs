@@ -33,10 +33,12 @@ pub(super) async fn dependent_outpoints(
         .fetch_one(&mut *conn).await?;
     if !any { return Ok((ids, vouts)); }
     let rows: Vec<Value> = sqlx::query_scalar(
-        "SELECT d.raw_transaction FROM indexer_deferred_decodes d \
-         JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block \
-         WHERE d.txid=ANY($1) AND d.status='pending' \
-         AND pg_column_size(d.raw_transaction)<=2097152 ORDER BY d.sequence LIMIT 32",
+        "WITH candidates AS MATERIALIZED (SELECT d.sequence,d.raw_transaction \
+         FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block \
+         WHERE d.txid=ANY($1) AND d.status='pending' ORDER BY d.sequence LIMIT 32), \
+         bounded AS (SELECT raw_transaction,sequence, \
+         sum(octet_length(raw_transaction::text)) OVER (ORDER BY sequence) AS bytes FROM candidates) \
+         SELECT raw_transaction FROM bounded WHERE bytes<=2097152 ORDER BY sequence",
     ).bind(&ids).fetch_all(&mut *conn).await?;
     let mut outputs = Vec::new();
     let mut bytes=0usize;

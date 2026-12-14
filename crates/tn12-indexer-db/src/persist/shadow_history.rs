@@ -12,10 +12,11 @@ async fn affected(conn: &mut sqlx::PgConnection, raw: &Value) -> Result<Value> {
     );
     // Only spends of semantic outputs require coordinated replay. A later
     // transaction spending ordinary change does not depend on this decode.
-    for output in &body.outputs {
-        if shadow_funding::plain(output) { continue; }
-        let descendant: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block WHERE d.status='pending' AND EXISTS(SELECT 1 FROM jsonb_array_elements(d.raw_transaction->'inputs') i WHERE lower(i->>'previous_outpoint_hash')=$1 AND i->>'previous_outpoint_index'=$2))")
-            .bind(body.transaction_id.to_ascii_lowercase()).bind(output.index.to_string()).fetch_one(&mut *conn).await?;
+    let semantic_outputs: Vec<i64> = body.outputs.iter().filter(|o| !shadow_funding::plain(o))
+        .map(|o| i64::try_from(o.index)).collect::<std::result::Result<_, _>>()?;
+    if !semantic_outputs.is_empty() {
+        let descendant: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block WHERE d.status='pending' AND EXISTS(SELECT 1 FROM jsonb_array_elements(d.raw_transaction->'inputs') i WHERE lower(i->>'previous_outpoint_hash')=$1 AND (i->>'previous_outpoint_index')::bigint=ANY($2)))")
+            .bind(body.transaction_id.to_ascii_lowercase()).bind(semantic_outputs).fetch_one(&mut *conn).await?;
         anyhow::ensure!(!descendant,
             "history integrity: retained descendant requires coordinated repair");
     }

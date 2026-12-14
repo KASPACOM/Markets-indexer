@@ -1050,10 +1050,20 @@ async fn independent_history_reorg_rejects_without_global_plan(pool: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn independent_history_new_retained_descendant_blocks_resurrection(pool: PgPool) {
+    history_retained_descendant_blocks_resurrection(pool,"0").await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_zero_padded_descendant_index_still_blocks_resurrection(pool: PgPool) {
+    history_retained_descendant_blocks_resurrection(pool,"00").await;
+}
+
+async fn history_retained_descendant_blocks_resurrection(pool: PgPool,index: &str) {
     let (writer,job)=independent_history_fixture(&pool).await;
     // Preparation has already observed an absent child output. A later source
     // window now retains its spender, without creating any covenant UTXO row.
-    let descendant=identity_body(3,Some(2));
+    let mut descendant=identity_body(3,Some(2));
+    descendant.inputs[0].previous_outpoint_index=index.into();
     let epoch:i64=sqlx::query_scalar("SELECT shadow_v2.acquire('source')").fetch_one(&pool).await.unwrap();
     let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,checkpoint_hash,checkpoint_hash,checkpoint_score,$2) FROM shadow_v2.control")
         .bind(epoch).bind(json!([{"kind":"apply","evidence":descendant}])).fetch_one(&pool).await.unwrap();
