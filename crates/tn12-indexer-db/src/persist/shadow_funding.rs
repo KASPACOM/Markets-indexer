@@ -1,7 +1,7 @@
 //! Funding metadata comes from retained canonical bodies, never an inferred UTXO.
 use super::*;
 
-fn plain(output: &RestTxOutput) -> bool {
+pub(super) fn plain(output: &RestTxOutput) -> bool {
     if output.canonical_covenant_id().is_some() || output.covenant_authorizing_input().is_some() {
         return false;
     }
@@ -15,6 +15,57 @@ fn plain(output: &RestTxOutput) -> bool {
 async fn retained_parent(conn: &mut sqlx::PgConnection, id: &str) -> Result<Option<Value>> {
     Ok(sqlx::query_scalar("SELECT s.evidence FROM shadow_v2.acceptance_events a JOIN shadow_v2.steps s ON s.plan_id=a.plan_id AND s.ordinal=a.cursor JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block WHERE a.txid=$1 AND a.kind='accepted' AND s.kind='apply' ORDER BY a.plan_id DESC,a.cursor DESC LIMIT 1")
         .bind(hex::decode(id)?).fetch_optional(conn).await?)
+}
+
+/// A pending transaction's ordinary change output is not a semantic dependency.
+/// Authenticate the exact output from its canonical retained body. Missing or
+/// unsupported evidence remains a dependency, and conflicting metadata is fatal.
+pub(super) async fn dependent_outpoints(
+    conn: &mut sqlx::PgConnection,
+    bodies: &[RestTransaction],
+) -> Result<(Vec<Vec<u8>>, Vec<i32>)> {
+    let inputs: Vec<_> = bodies.iter().flat_map(|b| &b.inputs).collect();
+    let ids: Vec<Vec<u8>> = inputs.iter().map(|i| hex::decode(&i.previous_outpoint_hash))
+        .collect::<std::result::Result<_, _>>()?;
+    let vouts: Vec<i32> = inputs.iter().map(|i| i.previous_outpoint_index.parse())
+        .collect::<std::result::Result<_, _>>()?;
+    let any: bool = sqlx::query_scalar("SELECT pending_count>0 FROM indexer_deferred_decode_capacity WHERE singleton")
+        .fetch_one(&mut *conn).await?;
+    if !any { return Ok((ids, vouts)); }
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT d.raw_transaction FROM indexer_deferred_decodes d \
+         JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block \
+         WHERE d.txid=ANY($1) AND d.status='pending' \
+         AND pg_column_size(d.raw_transaction)<=2097152 ORDER BY d.sequence LIMIT 32",
+    ).bind(&ids).fetch_all(&mut *conn).await?;
+    let mut outputs = Vec::new();
+    let mut bytes=0usize;
+    for raw in rows {
+        bytes=bytes.saturating_add(serde_json::to_vec(&raw)?.len());
+        if bytes>2*1024*1024 { break; }
+        let mut body: RestTransaction=serde_json::from_value(raw)?;
+        anyhow::ensure!(body.is_accepted,"pending funding parent is not accepted");
+        body.normalize_missing_output_indexes();
+        let id=hex::decode(&body.transaction_id)?;
+        for output in body.outputs { outputs.push((id.clone(),i32::try_from(output.index)?,output)); }
+    }
+    let mut dependent_ids = Vec::new();
+    let mut dependent_vouts = Vec::new();
+    for ((input, id), vout) in inputs.into_iter().zip(ids).zip(vouts) {
+        let output = outputs.iter().find(|(txid, index, _)| txid == &id && *index == vout);
+        let ordinary = if let Some((_, _, output)) = output {
+            if plain(output) {
+                // Reuse the same conflict checks as canonical funding hydration.
+                hydrate_input(&mut (*input).clone(), output)?;
+                true
+            } else { false }
+        } else { false };
+        if !ordinary {
+            dependent_ids.push(id);
+            dependent_vouts.push(vout);
+        }
+    }
+    Ok((dependent_ids, dependent_vouts))
 }
 
 /// Live hydration is optional preparation. Exhausting its read/byte budget
@@ -35,7 +86,8 @@ pub(super) async fn hydrate_live(
         let Some(parent) = parent else { continue };
         bytes = bytes.saturating_add(serde_json::to_vec(&parent)?.len());
         if bytes > 2 * 1024 * 1024 { break; }
-        let proof: RestTransaction = serde_json::from_value(parent)?;
+        let mut proof: RestTransaction = serde_json::from_value(parent)?;
+        proof.normalize_missing_output_indexes();
         anyhow::ensure!(proof.is_accepted && proof.transaction_id.eq_ignore_ascii_case(&input.previous_outpoint_hash),
             "funding parent identity mismatch");
         let index = input.previous_outpoint_index.parse::<u64>()?;
@@ -85,7 +137,8 @@ pub(super) async fn hydrate(
         }
         let parent = retained_parent(&mut *conn, &input.previous_outpoint_hash).await?;
         let Some(parent) = parent else { continue };
-        let proof: RestTransaction = serde_json::from_value(parent.clone())?;
+        let mut proof: RestTransaction = serde_json::from_value(parent.clone())?;
+        proof.normalize_missing_output_indexes();
         anyhow::ensure!(
             proof.is_accepted
                 && proof

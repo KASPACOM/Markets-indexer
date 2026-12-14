@@ -4,19 +4,21 @@ use super::*;
 /// Snapshot only the bounded read/write set, not the global checkpoint revision.
 /// A newer spend is a conflict even when preparation already observed it.
 async fn affected(conn: &mut sqlx::PgConnection, raw: &Value) -> Result<Value> {
-    let body: RestTransaction = serde_json::from_value(raw.clone())?;
+    let mut body: RestTransaction = serde_json::from_value(raw.clone())?;
+    body.normalize_missing_output_indexes();
     anyhow::ensure!(
         body.inputs.len() + body.outputs.len() <= 32,
         "history oversized: more than 32 outpoints"
     );
-    // A later undecoded spender may not have a UTXO row yet. Its canonical
-    // retained body is still a conflict, regardless of reason or sequence.
-    let descendant: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block WHERE d.status='pending' AND lower((d.raw_transaction->'inputs')::text)::jsonb @> $1)")
-        .bind(serde_json::json!([{"previous_outpoint_hash":body.transaction_id.to_ascii_lowercase()}])).fetch_one(&mut *conn).await?;
-    anyhow::ensure!(
-        !descendant,
-        "history integrity: retained descendant requires coordinated repair"
-    );
+    // Only spends of semantic outputs require coordinated replay. A later
+    // transaction spending ordinary change does not depend on this decode.
+    for output in &body.outputs {
+        if shadow_funding::plain(output) { continue; }
+        let descendant: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block WHERE d.status='pending' AND EXISTS(SELECT 1 FROM jsonb_array_elements(d.raw_transaction->'inputs') i WHERE lower(i->>'previous_outpoint_hash')=$1 AND i->>'previous_outpoint_index'=$2))")
+            .bind(body.transaction_id.to_ascii_lowercase()).bind(output.index.to_string()).fetch_one(&mut *conn).await?;
+        anyhow::ensure!(!descendant,
+            "history integrity: retained descendant requires coordinated repair");
+    }
     let mut keys = std::collections::BTreeSet::new();
     for input in &body.inputs {
         keys.insert((

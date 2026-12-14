@@ -429,6 +429,9 @@ async fn pending_plain_funding(pool: &PgPool) -> (RestTransaction, Value) {
     parent.outputs[0].script_public_key = format!("20{}ac", "71".repeat(32));
     let mut child = identity_body(2, Some(1));
     child.inputs[0].previous_outpoint_script = None;
+    let mut change=parent.outputs[0].clone();
+    change.index=1;
+    child.outputs.push(change);
     // Simulate retained evidence arriving after the child, so this fixture
     // remains a real repair obligation even with live funding hydration enabled.
     let (epoch, plan) = identity_plan(pool, &[child.clone(), parent]).await;
@@ -1240,4 +1243,66 @@ async fn live_plain_many_inputs_do_not_inherit_repair_limits(pool: PgPool) {
     let (epoch,plan)=identity_plan(&pool,&[body]).await;
     assert!(PgPersister::new(pool.clone()).apply_shadow_step(epoch,plan,0).await.unwrap());
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'").fetch_one(&pool).await.unwrap(),0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pending_token_decode_does_not_block_ordinary_change_spend(pool: PgPool) {
+    let mut parent=identity_body(2,Some(99));
+    let mut change=parent.outputs[0].clone();
+    change.index=1;
+    change.script_public_key=format!("20{}ac","72".repeat(32));
+    parent.outputs.push(change);
+    let mut child=identity_body(3,Some(2));
+    child.inputs[0].previous_outpoint_index="1".into();
+    child.inputs[0].previous_outpoint_script=None;
+    let (epoch,plan)=identity_plan(&pool,&[parent,child]).await;
+    let writer=PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    writer.apply_shadow_step(epoch,plan,1).await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([3u8;32]),0).await.unwrap());
+    assert!(!writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'").fetch_one(&pool).await.unwrap(),1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pending_funding_exclusion_rejects_conflicting_metadata(pool: PgPool) {
+    let mut parent=identity_body(2,Some(99));
+    let mut change=parent.outputs[0].clone();
+    change.index=1;
+    change.script_public_key=format!("20{}ac","72".repeat(32));
+    parent.outputs.push(change);
+    let mut child=identity_body(3,Some(2));
+    child.version=0; // No live hydration; the dependency proof must catch this.
+    child.inputs[0].previous_outpoint_index="1".into();
+    child.inputs[0].previous_outpoint_script=Some(format!("20{}ac","73".repeat(32)));
+    child.outputs[0].script_public_key=format!("20{}ac","74".repeat(32));
+    let (epoch,plan)=identity_plan(&pool,&[parent,child]).await;
+    let writer=PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    let error=writer.apply_shadow_step(epoch,plan,1).await.unwrap_err();
+    assert!(format!("{error:#}").contains("script conflicts"));
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT cursor FROM shadow_v2.plans WHERE id=$1").bind(plan).fetch_one(&pool).await.unwrap(),1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_ordinary_change_descendant_does_not_block_token_repair(pool: PgPool) {
+    let (writer,job)=independent_history_fixture(&pool).await;
+    let mut descendant=identity_body(3,Some(2));
+    descendant.inputs[0].previous_outpoint_index="1".into();
+    descendant.inputs[0].previous_outpoint_script=None;
+    descendant.inputs.push(identity_body(4,Some(99)).inputs.remove(0));
+    let epoch:i64=sqlx::query_scalar("SELECT shadow_v2.acquire('source')").fetch_one(&pool).await.unwrap();
+    let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,checkpoint_hash,checkpoint_hash,checkpoint_score,$2) FROM shadow_v2.control")
+        .bind(epoch).bind(json!([{"kind":"apply","evidence":descendant}])).fetch_one(&pool).await.unwrap();
+    writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    sqlx::query("SELECT shadow_v2.consumer_done($1,$2,'ingestor')").bind(epoch).bind(plan).execute(&pool).await.unwrap();
+    sqlx::query("SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))").bind(epoch).bind(plan).execute(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let (epoch,plan)=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().unwrap();
+    writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+    assert!(!writer.has_utxo(&hex::encode([3u8;32]),0).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'").fetch_one(&pool).await.unwrap(),1);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1").bind(job).fetch_one(&pool).await.unwrap(),1);
 }
