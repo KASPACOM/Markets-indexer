@@ -1,0 +1,297 @@
+use super::*;
+use borsh::{BorshDeserialize, BorshSerialize};
+use futures::{SinkExt, StreamExt};
+use kaspa_rpc_core::api::ops::RpcApiOps;
+use kaspa_wrpc_client::prelude::*;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+use tn12_indexer_core::{RestTransaction, RestTxInput, RestTxOutput};
+use tn12_indexer_db::Persister;
+use tokio_tungstenite::tungstenite::Message;
+use workflow_rpc::messages::borsh::{BorshReqHeader, BorshServerMessageHeader, ServerMessageKind};
+use workflow_serializer::prelude::Serializable;
+
+fn response<R: BorshSerialize>(
+    id: u64,
+    op: RpcApiOps,
+    body: std::result::Result<R, workflow_rpc::error::ServerError>,
+) -> Vec<u8> {
+    let mut bytes = borsh::to_vec(&BorshServerMessageHeader::new(
+        Some(id),
+        ServerMessageKind::Success,
+        Some(op),
+    ))
+    .unwrap();
+    bytes.extend(borsh::to_vec(&body).unwrap());
+    bytes
+}
+
+async fn pruned_node(
+    mismatch: bool,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let headers = Arc::new(AtomicUsize::new(0));
+    let outputs = Arc::new(AtomicUsize::new(0));
+    let h = headers.clone();
+    let o = outputs.clone();
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Binary(bytes))) = socket.next().await {
+            let mut wire = bytes.as_slice();
+            let header = BorshReqHeader::<RpcApiOps, u64>::deserialize(&mut wire).unwrap();
+            let id = header.id.unwrap();
+            let op = header.op;
+            let bytes = match op {
+                RpcApiOps::GetServerInfo => response(
+                    id,
+                    op,
+                    Ok(Serializable(GetServerInfoResponse {
+                        rpc_api_version: 1,
+                        rpc_api_revision: 0,
+                        server_version: "history-fixture".into(),
+                        network_id: "testnet-10".parse().unwrap(),
+                        has_utxo_index: true,
+                        is_synced: true,
+                        virtual_daa_score: 2000,
+                    })),
+                ),
+                RpcApiOps::GetBlock => {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    response::<Serializable<GetBlockResponse>>(
+                        id,
+                        op,
+                        Err(workflow_rpc::error::ServerError::Text(
+                            "cannot find header: pruned".into(),
+                        )),
+                    )
+                }
+                RpcApiOps::GetUtxosByAddresses => {
+                    o.fetch_add(1, Ordering::SeqCst);
+                    let script = hex::decode(format!("aa20{}87", "71".repeat(32))).unwrap();
+                    response(
+                        id,
+                        op,
+                        Ok(Serializable(GetUtxosByAddressesResponse::new(vec![
+                            RpcUtxosByAddressesEntry {
+                                address: None,
+                                outpoint: RpcTransactionOutpoint {
+                                    transaction_id: hex::encode([2u8; 32]).parse().unwrap(),
+                                    index: 0,
+                                },
+                                utxo_entry: RpcUtxoEntry::new(
+                                    if mismatch { 2 } else { 1 },
+                                    kaspa_consensus_core::tx::ScriptPublicKey::from_vec(0, script),
+                                    0,
+                                    false,
+                                    None,
+                                ),
+                            },
+                        ]))),
+                    )
+                }
+                _ => panic!("unexpected history source operation {op:?}"),
+            };
+            socket.send(Message::Binary(bytes)).await.unwrap();
+        }
+    });
+    (url, headers, outputs, task)
+}
+
+async fn prepared_fixture(pool: &PgPool) -> (PgPersister, i64) {
+    sqlx::raw_sql(shadow::MIGRATION)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_hash=$1,history_start_hash=$1,source_validated=true")
+        .bind(vec![0u8;32]).execute(pool).await.unwrap();
+    sqlx::query("SELECT shadow_v2.install_guards()")
+        .execute(pool)
+        .await
+        .unwrap();
+    let parent = RestTransaction {
+        transaction_id: hex::encode([1u8; 32]),
+        version: 0,
+        is_accepted: true,
+        subnetwork_id: "0100000000000000000000000000000000000000".into(),
+        accepting_block_hash: Some(hex::encode([1u8; 32])),
+        accepting_block_blue_score: Some(1),
+        accepting_block_time: Some(1001),
+        outputs: vec![RestTxOutput {
+            index: 0,
+            amount: 1,
+            script_public_key: format!("20{}ac", "71".repeat(32)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let child = RestTransaction {
+        transaction_id: hex::encode([2u8; 32]),
+        version: 1,
+        is_accepted: true,
+        accepting_block_hash: Some(hex::encode([2u8; 32])),
+        accepting_block_blue_score: Some(2),
+        accepting_block_time: Some(1002),
+        inputs: vec![RestTxInput {
+            previous_outpoint_hash: parent.transaction_id.clone(),
+            previous_outpoint_index: "0".into(),
+            ..Default::default()
+        }],
+        outputs: vec![RestTxOutput {
+            index: 0,
+            amount: 1,
+            script_public_key: format!("aa20{}87", "71".repeat(32)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('fixture')")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,20,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control")
+        .bind(epoch).bind(vec![20u8;32]).bind(serde_json::json!([{"kind":"apply","evidence":child},{"kind":"apply","evidence":parent}])).fetch_one(pool).await.unwrap();
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    writer.apply_shadow_step(epoch, plan, 1).await.unwrap();
+    for consumer in ["ingestor", "projection"] {
+        sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
+            .bind(epoch)
+            .bind(plan)
+            .bind(consumer)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SELECT shadow_v2.publish($1,$2,(SELECT revision FROM shadow_v2.control))")
+        .bind(epoch)
+        .bind(plan)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT shadow_v2.release($1,$2)")
+        .bind(epoch)
+        .bind(plan)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001')").execute(pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET seed_manifest='{\"decoder_revision\":\"fixture\"}'")
+        .execute(pool)
+        .await
+        .unwrap();
+    for migration in [
+        include_str!("../../tn12-indexer-db/shadow-migrations/003_worker_split.sql"),
+        include_str!("../../tn12-indexer-db/shadow-migrations/003_tx_sync.sql"),
+        include_str!("../../tn12-indexer-db/shadow-migrations/008_split_direct.sql"),
+        include_str!("../../tn12-indexer-db/shadow-migrations/012_independent_history.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(pool).await.unwrap();
+    }
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=2000,direct_sync_verified=true,direct_verified_epoch=0,direct_verified_at=clock_timestamp(),source_checked_at=clock_timestamp()").execute(pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.history_control SET mode='apply',decoder_revision=$1")
+        .bind(shadow::repair_decoder_revision())
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT shadow_v2.history_discover($1,16)")
+        .bind(shadow::repair_decoder_revision())
+        .execute(pool)
+        .await
+        .unwrap();
+    let (job, lease, sequence): (i64, i64, i64) = sqlx::query_as(
+        "SELECT id,lease_epoch,obligation_sequence FROM shadow_v2.history_claim('fixture',1)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let (evidence, affected, epoch) = writer
+        .prepare_history_job(sequence, shadow::repair_decoder_revision())
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("SELECT shadow_v2.history_prepared($1,$2,'fixture',$3,$4,$5)")
+        .bind(job)
+        .bind(lease)
+        .bind(evidence)
+        .bind(affected)
+        .bind(epoch)
+        .execute(pool)
+        .await
+        .unwrap();
+    (writer, job)
+}
+
+async fn admission_case(pool: PgPool, mismatch: bool) {
+    let (writer, job) = prepared_fixture(&pool).await;
+    let (url, headers, outputs, task) = pruned_node(mismatch).await;
+    let mut admission = Admission::default();
+    let mut committed = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            committed |= apply_one(
+                &pool,
+                &writer,
+                "history-test",
+                "testnet-10",
+                &url,
+                &mut admission,
+            )
+            .await
+            .unwrap();
+            let state: String =
+                sqlx::query_scalar("SELECT state FROM shadow_v2.history_jobs WHERE id=$1")
+                    .bind(job)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if state != "prepared" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(committed, !mismatch);
+    assert_eq!(
+        writer.has_utxo(&hex::encode([2u8; 32]), 0).await.unwrap(),
+        !mismatch
+    );
+    let receipts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1")
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(receipts, if mismatch { 0 } else { 1 });
+    assert_eq!(
+        headers.load(Ordering::SeqCst),
+        0,
+        "pruned headers are not the historical acceptance authority"
+    );
+    assert_eq!(
+        outputs.load(Ordering::SeqCst),
+        1,
+        "fresh current outputs must be checked"
+    );
+    drop(admission);
+    task.await.unwrap();
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn admission_commits_retained_history_after_header_pruning(pool: PgPool) {
+    admission_case(pool, false).await;
+}
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn admission_rejects_mismatched_current_output_after_header_pruning(pool: PgPool) {
+    admission_case(pool, true).await;
+}

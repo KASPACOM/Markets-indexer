@@ -32,3 +32,13 @@ tn12-indexer-db = { workspace = true }
 [[bin]]
 name = "tn10-shadow-indexer"
 path = "src/shadow_main.rs"
+
+[dev-dependencies]
+borsh = { workspace = true }
+futures = { workspace = true }
+kaspa-consensus-core = { workspace = true }
+kaspa-rpc-core = { workspace = true }
+kaspa-wrpc-client = { workspace = true }
+tokio-tungstenite = { workspace = true }
+workflow-rpc = { workspace = true }
+workflow-serializer = { workspace = true }

@@ -1,6 +1,21 @@
 //! Independent preparation, with corrections admitted only by the canonical owner.
 use super::*;
 
+/// Retained canonical ingestion is the historical acceptance proof. Old node
+/// headers may be pruned. A later removal retires the receipt until reacceptance.
+async fn retained_acceptance(conn: &mut sqlx::PgConnection, body: &RestTransaction) -> Result<bool> {
+    let id=hex::decode(&body.transaction_id)?;
+    let block=hex::decode(body.accepting_block_hash.as_deref().context("history acceptance hash missing")?)?;
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events a \
+         JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block \
+         WHERE a.txid=$1 AND a.block_hash=$2 AND a.kind='accepted' \
+         AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events r \
+         WHERE r.block_hash=a.block_hash AND r.kind='removed' \
+         AND (r.plan_id,r.cursor)>(a.plan_id,a.cursor)))",
+    ).bind(id).bind(block).fetch_one(conn).await?)
+}
+
 /// Snapshot only the bounded read/write set, not the global checkpoint revision.
 /// A newer spend is a conflict even when preparation already observed it.
 async fn affected(conn: &mut sqlx::PgConnection, raw: &Value) -> Result<Value> {
@@ -100,6 +115,9 @@ impl PgPersister {
         let Some((id, raw)) = candidate else {
             return Ok(None);
         };
+        if !retained_acceptance(&mut tx, &serde_json::from_value(raw.clone())?).await? {
+            return Ok(None);
+        }
         // Bound before looking up parents or running decoder classification.
         let snapshot = affected(&mut tx, &raw).await?;
         let evidence = self.preview_shadow_identity_repair_in(&mut tx, &id).await?;
@@ -208,6 +226,10 @@ impl PgPersister {
         anyhow::ensure!(
             raw.as_ref() == Some(&evidence["evidence"]["body"]),
             "history evidence changed: retained acceptance"
+        );
+        anyhow::ensure!(
+            retained_acceptance(&mut **tx, &serde_json::from_value(evidence["evidence"]["body"].clone())?).await?,
+            "history evidence changed: canonical acceptance receipt missing or removed"
         );
         anyhow::ensure!(
             affected(&mut **tx, &evidence["evidence"]["body"]).await? == snapshot,

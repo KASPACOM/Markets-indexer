@@ -168,19 +168,10 @@ pub async fn apply_one(
                 let mut source = ShadowSource::connect(&endpoint, &network)
                     .await
                     .context("history source_unavailable")?;
-                ensure!(
-                    source
-                        .direct_block_is_canonical(
-                            body.accepting_block_hash
-                                .as_deref()
-                                .context("missing acceptance hash")?,
-                            body.accepting_block_blue_score
-                                .context("missing acceptance score")?
-                        )
-                        .await
-                        .context("history source_unavailable")?,
-                    "history evidence changed: source acceptance"
-                );
+                // Historical acceptance is proven by the immutable ingestion
+                // receipt and canonical block, rechecked under writer ownership.
+                // Requiring old headers here deadlocks repair after node pruning.
+                // Current outputs still require fresh independent node evidence.
                 source
                     .verify_history_outputs(&body)
                     .await
@@ -242,3 +233,7 @@ pub async fn apply_one(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "independent_history_tests.rs"]
+mod admission_tests;

@@ -1530,4 +1530,27 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn retained_history_with_pruned_header_still_verifies_current_outputs() {
+        let (url, task)=node_with_options("testnet-10",false,true).await;
+        let mut source=ShadowSource::connect(&url,"testnet-10").await.unwrap();
+        let (output,_)=current_fixture(8);
+        let mut body=tn12_indexer_core::RestTransaction {
+            transaction_id:output.txid,
+            is_accepted:true,
+            // The mock has no header 42 and panics if it is requested.
+            accepting_block_hash:Some(hash(42).to_string()),
+            accepting_block_blue_score:Some(1),
+            outputs:vec![tn12_indexer_core::RestTxOutput {
+                index:0, amount:output.amount, script_public_key:output.script_public_key,
+                covenant_id:Some(output.covenant_id), ..Default::default()
+            }], ..Default::default()
+        };
+        source.verify_history_outputs(&body).await.unwrap();
+        body.outputs[0].amount+=1;
+        assert!(source.verify_history_outputs(&body).await.is_err(),"current output verification remains mandatory");
+        drop(source);
+        task.await.unwrap();
+    }
+
 }

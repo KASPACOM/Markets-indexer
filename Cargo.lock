@@ -4741,8 +4741,13 @@ name = "tn12-indexer-cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "borsh",
  "clap",
+ "futures",
  "hex",
+ "kaspa-consensus-core",
+ "kaspa-rpc-core",
+ "kaspa-wrpc-client",
  "serde",
  "serde_json",
  "sqlx",
@@ -4751,8 +4756,11 @@ dependencies = [
  "tn12-indexer-crawl",
  "tn12-indexer-db",
  "tokio",
+ "tokio-tungstenite 0.23.1",
  "tracing",
  "tracing-subscriber",
+ "workflow-rpc",
+ "workflow-serializer",
 ]
 
 [[package]]
