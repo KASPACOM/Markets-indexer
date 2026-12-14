@@ -104,7 +104,11 @@ pub fn decode_outputs(outputs: &[CurrentOutput]) -> Result<Vec<DecodedCurrentOut
             } else {
                 constructor.clone()
             };
-            if template == "KCC20" {
+            let needs_native_extension = template == "KCC20"
+                && tn12_indexer_decoder::token_profiles::profile_for_reveal(&reveal)
+                    .context("unknown current KCC20 profile")?
+                    .native_extensions;
+            if needs_native_extension {
                 let extension = output
                     .extension
                     .as_ref()
@@ -125,7 +129,7 @@ pub fn decode_outputs(outputs: &[CurrentOutput]) -> Result<Vec<DecodedCurrentOut
             } else {
                 anyhow::ensure!(
                     output.extension.is_none(),
-                    "extension supplied for a non-native contract"
+                    "current contract profile does not support native extensions"
                 );
             }
             // Fee spends compare this state with the exact authenticated reveal.
