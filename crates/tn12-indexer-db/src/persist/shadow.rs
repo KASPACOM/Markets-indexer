@@ -49,7 +49,7 @@ impl PgPersister {
         match step.get::<String, _>("kind").as_str() {
             "apply" => {
                 let direct = evidence["_direct_sync"] == true;
-                let body: RestTransaction = serde_json::from_value(evidence)?;
+                let mut body: RestTransaction = serde_json::from_value(evidence)?;
                 anyhow::ensure!(
                     body.is_accepted
                         && body.accepting_block_hash.is_some()
@@ -58,6 +58,10 @@ impl PgPersister {
                 );
                 let repeated = Self::shadow_direct_repeat(conn, &body).await?;
                 if !repeated {
+                    // Funding outputs are deliberately absent from covenant_utxos.
+                    // Use their retained canonical bodies before deciding an input
+                    // is missing; this does not create parent semantic state.
+                    shadow_funding::hydrate_live(&mut **conn, &mut body).await?;
                     let missing = shadow_identity::missing_parent(conn, &body).await?;
                     if missing.is_some()
                         || shadow_identity::pending_raw_dependency(conn, &body).await?

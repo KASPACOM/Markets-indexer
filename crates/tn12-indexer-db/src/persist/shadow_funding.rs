@@ -17,6 +17,51 @@ async fn retained_parent(conn: &mut sqlx::PgConnection, id: &str) -> Result<Opti
         .bind(hex::decode(id)?).fetch_optional(conn).await?)
 }
 
+/// Live hydration is optional preparation. Exhausting its read/byte budget
+/// leaves the remaining metadata unknown for the existing deferral path.
+/// It never imports repair-only size failures into the canonical cursor.
+pub(super) async fn hydrate_live(
+    conn: &mut sqlx::PgConnection,
+    body: &mut RestTransaction,
+) -> Result<()> {
+    let needs: Vec<bool> = body.inputs.iter().map(|i| body.needs_input_identity(i)).collect();
+    let mut reads = 0usize;
+    let mut bytes = 0usize;
+    for (input, needed) in body.inputs.iter_mut().zip(needs) {
+        if !needed { continue; }
+        if reads >= 32 { break; }
+        reads += 1;
+        let parent = retained_parent(&mut *conn, &input.previous_outpoint_hash).await?;
+        let Some(parent) = parent else { continue };
+        bytes = bytes.saturating_add(serde_json::to_vec(&parent)?.len());
+        if bytes > 2 * 1024 * 1024 { break; }
+        let proof: RestTransaction = serde_json::from_value(parent)?;
+        anyhow::ensure!(proof.is_accepted && proof.transaction_id.eq_ignore_ascii_case(&input.previous_outpoint_hash),
+            "funding parent identity mismatch");
+        let index = input.previous_outpoint_index.parse::<u64>()?;
+        let output = proof.outputs.iter().find(|o| o.index == index)
+            .context("funding output index is absent")?;
+        if plain(output) { hydrate_input(input, output)?; }
+    }
+    Ok(())
+}
+
+fn hydrate_input(input: &mut tn12_indexer_core::RestTxInput, output: &RestTxOutput) -> Result<()> {
+    if let Some(script) = input.previous_outpoint_script.as_deref() {
+        anyhow::ensure!(hex::decode(script.strip_prefix("0000").unwrap_or(script))?
+            == hex::decode(&output.script_public_key)?, "funding input script conflicts with canonical parent");
+    }
+    anyhow::ensure!(input.previous_outpoint_amount.is_none_or(|a| a == output.amount),
+        "funding input amount conflicts with canonical parent");
+    if let (Some(a), Some(b)) = (&input.previous_outpoint_address, &output.script_public_key_address) {
+        anyhow::ensure!(a == b, "funding input address conflicts with canonical parent");
+    }
+    input.previous_outpoint_script = Some(output.script_public_key.clone());
+    input.previous_outpoint_amount = Some(output.amount);
+    input.previous_outpoint_address = output.script_public_key_address.clone();
+    Ok(())
+}
+
 /// The proof retains the whole accepted parent body even if unrelated transport
 /// retention later retires its original step. No parent output becomes state.
 pub(super) async fn hydrate(
@@ -64,31 +109,7 @@ pub(super) async fn hydrate(
                 "funding proof changed since admission"
             );
         }
-        if let Some(script) = input.previous_outpoint_script.as_deref() {
-            anyhow::ensure!(
-                hex::decode(script.strip_prefix("0000").unwrap_or(script))?
-                    == hex::decode(&output.script_public_key)?,
-                "funding input script conflicts with canonical parent"
-            );
-        }
-        anyhow::ensure!(
-            input
-                .previous_outpoint_amount
-                .is_none_or(|a| a == output.amount),
-            "funding input amount conflicts with canonical parent"
-        );
-        if let (Some(a), Some(b)) = (
-            &input.previous_outpoint_address,
-            &output.script_public_key_address,
-        ) {
-            anyhow::ensure!(
-                a == b,
-                "funding input address conflicts with canonical parent"
-            );
-        }
-        input.previous_outpoint_script = Some(output.script_public_key.clone());
-        input.previous_outpoint_amount = Some(output.amount);
-        input.previous_outpoint_address = output.script_public_key_address.clone();
+        hydrate_input(input, output)?;
         if !proofs.contains(&parent) {
             proofs.push(parent);
         }
