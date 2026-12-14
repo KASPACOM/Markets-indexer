@@ -42,3 +42,21 @@ The requested external token
 `7efa96af757d56d75e371daa53520b431e96ca53e7a4c4ce93ea758d47071072`
 has not been recovered or proven compatible. This locator does not complete its
 funded import/market lifecycle on its own.
+
+## December 14 review corrections
+
+The active-output query now orders by the indexed BYTEA column, and its
+continuation skips every remaining output of the last returned transaction.
+Evidence routes bypass the pending-identity aggregate before executing it;
+ordinary balance and token reads keep their identity fence.
+
+PASS locally: three locator PostgreSQL integration tests plus the locked-queue
+exemption test. Pagination must reach a terminal page. Coverage includes six
+outputs of one transaction, same-score ordering ties, continuation into deferred
+observations, and a 10,000-row indexed query plan without Sort.
+
+The original supplied identifier was later verified as a transfer transaction.
+The token is Orange Cat, covenant
+`0fd11e84e1fddc94a45b45462ec441f0f1b362a28654dcb6c7c950c2ed568707`.
+Discovery and authenticated current-output evidence do not yet establish local
+indexer recovery or a funded end-to-end import.
