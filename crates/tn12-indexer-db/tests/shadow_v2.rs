@@ -1364,12 +1364,22 @@ async fn history_missing_acceptance_receipt_cannot_repair(pool: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn history_wrong_transaction_receipt_cannot_repair(pool: PgPool) {
+    history_wrong_receipt_cannot_repair(pool,false).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_wrong_block_receipt_cannot_repair(pool: PgPool) {
+    history_wrong_receipt_cannot_repair(pool,true).await;
+}
+
+async fn history_wrong_receipt_cannot_repair(pool: PgPool,wrong_block: bool) {
     let (writer,job)=independent_history_fixture(&pool).await;
     let (plan,cursor,block):(i64,i64,Vec<u8>)=sqlx::query_as("SELECT plan_id,cursor,block_hash FROM shadow_v2.acceptance_events WHERE txid=$1")
         .bind(vec![2u8;32]).fetch_one(&pool).await.unwrap();
     sqlx::query("TRUNCATE shadow_v2.acceptance_events").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) VALUES($1,$2,'accepted',$3,$4)")
-        .bind(plan).bind(cursor).bind(vec![99u8;32]).bind(block).execute(&pool).await.unwrap();
+        .bind(plan).bind(cursor).bind(if wrong_block {vec![2u8;32]} else {vec![99u8;32]})
+        .bind(if wrong_block {vec![99u8;32]} else {block}).execute(&pool).await.unwrap();
     let mut tx=pool.begin().await.unwrap();
     let error=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap_err();
     assert!(error.to_string().contains("acceptance receipt"),"{error:#}");
