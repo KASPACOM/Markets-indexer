@@ -429,7 +429,9 @@ async fn pending_plain_funding(pool: &PgPool) -> (RestTransaction, Value) {
     parent.outputs[0].script_public_key = format!("20{}ac", "71".repeat(32));
     let mut child = identity_body(2, Some(1));
     child.inputs[0].previous_outpoint_script = None;
-    let (epoch, plan) = identity_plan(pool, &[parent, child.clone()]).await;
+    // Simulate retained evidence arriving after the child, so this fixture
+    // remains a real repair obligation even with live funding hydration enabled.
+    let (epoch, plan) = identity_plan(pool, &[child.clone(), parent]).await;
     let writer = PgPersister::new(pool.clone());
     writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
     writer.apply_shadow_step(epoch, plan, 1).await.unwrap();
@@ -575,7 +577,7 @@ async fn repaired_parent_allows_descendant_replay_without_new_funding_proofs(poo
     let mut root = identity_body(2, Some(1));
     root.inputs[0].previous_outpoint_script = None;
     let descendant = identity_body(3, Some(2));
-    let (epoch, plan) = identity_plan(&pool, &[parent, root.clone(), descendant.clone()]).await;
+    let (epoch, plan) = identity_plan(&pool, &[root.clone(), descendant.clone(), parent]).await;
     let writer = PgPersister::new(pool.clone());
     for ordinal in 0..3 {
         writer
@@ -720,7 +722,7 @@ async fn repair_interpretation_failure_preserves_pending_and_allows_next_live_pl
         previous_outpoint_index: "0".into(),
         ..Default::default()
     });
-    let (epoch, plan) = identity_plan(&pool, &[parent.clone(), funding, child.clone()]).await;
+    let (epoch, plan) = identity_plan(&pool, &[parent.clone(), child.clone(), funding]).await;
     let writer = PgPersister::new(pool.clone());
     for cursor in 0..3 {
         writer.apply_shadow_step(epoch, plan, cursor).await.unwrap();
@@ -808,7 +810,7 @@ async fn bounded_repair_scan_skips_missing_roots_and_waits_for_maturity(pool: Pg
     let mut repairable = identity_body(3, Some(1));
     repairable.inputs[0].previous_outpoint_script = None;
     let (epoch, plan) =
-        identity_plan(&pool, &[unresolved.clone(), funding, repairable.clone()]).await;
+        identity_plan(&pool, &[unresolved.clone(), repairable.clone(), funding]).await;
     let writer = PgPersister::new(pool.clone());
     for ordinal in 0..3 {
         writer
@@ -907,11 +909,11 @@ async fn parent_retired_before_admission_does_not_create_active_repair(pool: PgP
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM shadow_v2.undo WHERE cursor=0 AND table_name='blocks'")
+    sqlx::query("DELETE FROM shadow_v2.undo WHERE cursor=1 AND table_name='blocks'")
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM shadow_v2.steps WHERE ordinal=0")
+    sqlx::query("DELETE FROM shadow_v2.steps WHERE ordinal=1")
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -1188,4 +1190,86 @@ async fn independent_history_progresses_without_perfect_serving_samples(pool: Pg
     assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1")
         .bind(job).fetch_one(&pool).await.unwrap(),1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn live_retained_plain_funding_does_not_create_history_obligation(pool: PgPool) {
+    let mut parent = identity_body(1, None);
+    parent.version = 0;
+    parent.subnetwork_id = "0100000000000000000000000000000000000000".into();
+    parent.outputs[0].script_public_key = format!("20{}ac", "71".repeat(32));
+    let mut child = identity_body(2, Some(1));
+    child.inputs[0].previous_outpoint_script = None;
+    let (epoch, plan) = identity_plan(&pool, &[parent, child]).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    writer.apply_shadow_step(epoch, plan, 1).await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+    assert!(!writer.has_utxo(&hex::encode([1u8;32]),0).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'").fetch_one(&pool).await.unwrap(),0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn live_funding_budget_defers_instead_of_stalling(pool: PgPool) {
+    let mut parent = identity_body(1, None);
+    parent.version = 0;
+    parent.subnetwork_id = "0100000000000000000000000000000000000000".into();
+    parent.outputs[0].script_public_key = format!("20{}ac", "71".repeat(32));
+    let output = parent.outputs[0].clone();
+    parent.outputs = (0..33).map(|index| { let mut o=output.clone();o.index=index;o }).collect();
+    let mut child = identity_body(2, Some(1));
+    child.inputs[0].previous_outpoint_script=None;
+    let input=child.inputs[0].clone();
+    child.inputs=(0..33).map(|index|{let mut i=input.clone();i.previous_outpoint_index=index.to_string();i}).collect();
+    let (epoch,plan)=identity_plan(&pool,&[parent,child]).await;
+    let writer=PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    assert!(writer.apply_shadow_step(epoch,plan,1).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'").fetch_one(&pool).await.unwrap(),1);
+    assert!(!writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn live_plain_many_inputs_do_not_inherit_repair_limits(pool: PgPool) {
+    let mut body=identity_body(2,Some(1));
+    body.version=0;
+    body.outputs[0].script_public_key=format!("20{}ac","71".repeat(32));
+    body.inputs[0].previous_outpoint_script=Some(format!("20{}ac","71".repeat(32)));
+    let input=body.inputs[0].clone();
+    body.inputs=(0..257).map(|index|{let mut i=input.clone();i.previous_outpoint_index=index.to_string();i}).collect();
+    let (epoch,plan)=identity_plan(&pool,&[body]).await;
+    assert!(PgPersister::new(pool.clone()).apply_shadow_step(epoch,plan,0).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'").fetch_one(&pool).await.unwrap(),0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn live_funding_normalizes_retained_plain_output_indexes(pool: PgPool) {
+    let mut parent=identity_body(1,None);
+    parent.version=0;
+    parent.subnetwork_id="0100000000000000000000000000000000000000".into();
+    parent.outputs[0].script_public_key=format!("20{}ac","71".repeat(32));
+    parent.outputs.push(parent.outputs[0].clone()); // REST omitted both indexes.
+    let mut child=identity_body(2,Some(1));
+    child.inputs[0].previous_outpoint_script=None;
+    child.inputs[0].previous_outpoint_index="1".into();
+    let (epoch,plan)=identity_plan(&pool,&[parent,child]).await;
+    let writer=PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    writer.apply_shadow_step(epoch,plan,1).await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'").fetch_one(&pool).await.unwrap(),0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn live_funding_lookup_preserves_existing_normalized_covenant_parent(pool: PgPool) {
+    let mut parent=identity_body(1,None);
+    parent.outputs.push(parent.outputs[0].clone());
+    let mut child=identity_body(2,Some(1));
+    child.inputs[0].previous_outpoint_index="1".into();
+    let (epoch,plan)=identity_plan(&pool,&[parent,child]).await;
+    let writer=PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([1u8;32]),1).await.unwrap());
+    writer.apply_shadow_step(epoch,plan,1).await.unwrap();
+    assert!(writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
 }
