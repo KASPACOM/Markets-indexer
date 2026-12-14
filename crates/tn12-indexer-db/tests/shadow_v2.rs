@@ -1508,6 +1508,7 @@ async fn history_spent_case(pool: PgPool, decode_spender: bool, reject: Option<&
     let (epoch,plan)=result.unwrap().unwrap();
     writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();
     tx.commit().await.unwrap();
+    verify_history_serving_delta(&pool,plan).await;
     let output:(String,Vec<u8>,Vec<u8>)=sqlx::query_as("SELECT status,spent_by_txid,spent_block FROM covenant_utxos WHERE txid=$1 AND vout=0").bind(vec![2u8;32]).fetch_one(&pool).await.unwrap();
     assert_eq!(output,("spent".into(),vec![3u8;32],vec![3u8;32]));
     assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM indexer_deferred_decodes WHERE txid=$1").bind(vec![3u8;32]).fetch_one(&pool).await.unwrap(),"pending");
@@ -1536,6 +1537,7 @@ async fn history_spent_case(pool: PgPool, decode_spender: bool, reject: Option<&
         let policy:Option<String>=sqlx::query_scalar("SELECT current_setting('shadow_v2.history_metadata_preserve',true)").fetch_one(&mut *tx).await.unwrap();
         assert_ne!(policy.as_deref(),Some("on"),"history policy must not escape its step");
         tx.commit().await.unwrap();
+        verify_history_serving_delta(&pool,plan).await;
         if let Some(expected)=&newer_constructor {
             let actual:Value=sqlx::query_scalar("SELECT constructor_args FROM covenants WHERE covenant_id=$1").bind(vec![0x66u8;32]).fetch_one(&pool).await.unwrap();
             assert_eq!(&actual,expected);assert_eq!(native_history_balance(&pool,0x55).await,"17");
@@ -1631,4 +1633,41 @@ async fn seed_newer_native_history_state(pool:&PgPool)->Value {
     sqlx::query("SELECT shadow_v2.consumer_done($1,$2,'ingestor')").bind(epoch).bind(plan).execute(&mut *tx).await.unwrap();
     sqlx::query("SELECT shadow_v2.complete_canonical($1,$2,(SELECT revision FROM shadow_v2.control))").bind(epoch).bind(plan).execute(&mut *tx).await.unwrap();tx.commit().await.unwrap();
     constructor
+}
+
+// Exercise the real serving replay functions with the actual history write set.
+// A rollback-only transaction temporarily replaces coordination with a serving
+// bank, reverses this completion to its preimage, then replays its ordered pages.
+async fn verify_history_serving_delta(pool:&PgPool,plan:i64) {
+    let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(u) FROM shadow_v2.undo u WHERE plan_id=$1 ORDER BY id").bind(plan).fetch_all(pool).await.unwrap();
+    assert!(!rows.is_empty());
+    let mut tx=pool.begin().await.unwrap();
+    let snapshot=history_public_snapshot(&mut tx).await;
+    sqlx::raw_sql("ALTER SCHEMA shadow_v2 RENAME TO history_test_source").execute(&mut *tx).await.unwrap();
+    for migration in [include_str!("../shadow-migrations/004_serving_bank.sql"),include_str!("../shadow-migrations/005_serving_pages.sql"),include_str!("../shadow-migrations/008_serving_replay_role.sql")] {
+        sqlx::raw_sql(migration).execute(&mut *tx).await.unwrap();
+    }
+    sqlx::query("INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash,build_epoch) VALUES('a','00000000-0000-0000-0000-000000000001','testnet-10','fixture',$1,1)").bind(vec![0u8;32]).execute(&mut *tx).await.unwrap();
+    sqlx::query("SELECT set_config('serving_v2.epoch','1',true)").execute(&mut *tx).await.unwrap();
+    for row in rows.iter().rev() {
+        sqlx::query("SELECT serving_v2.apply_row($1,nullif($2::jsonb,'null'),nullif($3::jsonb,'null'))")
+            .bind(row["table_name"].as_str().unwrap()).bind(&row["after_row"]).bind(&row["before_row"]).execute(&mut *tx).await.unwrap();
+    }
+    for page in rows.chunks(128) {
+        sqlx::query("SELECT serving_v2.apply_page($1)").bind(json!(page)).execute(&mut *tx).await.unwrap();
+    }
+    assert_eq!(snapshot,history_public_snapshot(&mut tx).await,"serving must reproduce every history mutation exactly");
+    let cursor:i64=sqlx::query_scalar("SELECT delta_cursor FROM serving_v2.bank").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(Some(cursor),rows.last().unwrap()["id"].as_i64());
+    tx.rollback().await.unwrap();
+}
+async fn history_public_snapshot(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>)->Vec<(String,Value)> {
+    let tables:Vec<String>=sqlx::query_scalar("SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename<>'_sqlx_migrations' ORDER BY tablename").fetch_all(&mut **tx).await.unwrap();
+    let mut result=Vec::new();
+    for table in tables {
+        let quoted=table.replace('"',"\"\"");
+        let rows:Value=sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text),'[]') FROM public.\"{quoted}\" t"))).fetch_one(&mut **tx).await.unwrap();
+        result.push((table,rows));
+    }
+    result
 }
