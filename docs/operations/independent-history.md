@@ -47,6 +47,12 @@ choose arbitrary decoder identities or expand its limits.
 Each job references one retained obligation and decoder revision. A job may
 prepare at most 32 outpoints, 32 parent bodies and 2 MiB of evidence. The queue
 allows two active preparation leases, 10,000 jobs and 1 GiB of prepared evidence.
+Preparation keeps at most two active leases. After a successful full pair of
+attempts it waits 500 ms before claiming again; empty, partial, or failed passes
+wait two seconds. Each job still respects its own retry date. This reduces the
+fixed delay while sweeping a large blocked queue; it does not guarantee a 3x
+increase in completed repairs when source evidence is missing or commits are slow.
+
 The canonical writer admits at most one correction per second, after ten source
 windows or at source idle. Direct sync has priority.
 
