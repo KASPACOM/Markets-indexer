@@ -202,6 +202,8 @@ mod direct_tests {
         // This historical block deliberately has no RPC fixture. Asking the
         // node to replay it would fail, as it does outside the retention root.
         parent["accepting_block_hash"] = serde_json::json!("aa".repeat(32));
+        parent["accepting_block_blue_score"] = serde_json::json!(1);
+        parent["accepting_block_time"] = serde_json::json!(1000);
         let id = parent["transaction_id"].as_str().unwrap().to_owned();
         let (url, rest, txid, node, http) =
             fixtures_with_parent(true, true, Some(id), 200, Some(parent)).await;
