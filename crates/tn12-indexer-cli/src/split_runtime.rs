@@ -1,5 +1,8 @@
 //! Opt-in format-2 canonical worker. Serving is a separate consumer.
 use super::*;
+
+#[path = "history_turns.rs"]
+mod history_turns;
 use tn12_indexer_crawl::shadow_pipeline::PreparedWindows;
 
 pub async fn run(
@@ -72,7 +75,7 @@ pub async fn run(
                     direct_turn = true;
                     history_windows = history_windows.saturating_add(1);
                     let idle = source.as_ref().is_some_and(|s|s.is_idle());
-                    if independent_history && (history_windows>=10 || idle) {
+                    if independent_history && history_turns::due(history_windows, idle) {
                         match super::independent_history::apply_one(pool,&writer,&owner,network,endpoint,&mut history_admission).await {
                             Ok(true) => { source=None; history_windows=0; },
                             Ok(false) => {},

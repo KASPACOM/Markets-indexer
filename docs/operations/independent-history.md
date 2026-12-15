@@ -61,8 +61,10 @@ wait two seconds. Each job still respects its own retry date. This reduces the
 fixed delay while sweeping a large blocked queue; it does not guarantee a 3x
 increase in completed repairs when source evidence is missing or commits are slow.
 
-The canonical writer admits at most one correction per second, after ten source
-windows or at source idle. Direct sync has priority.
+The canonical writer admits at most one correction per second, after five source
+windows or at source idle. Direct sync has priority. A preparation timeout does
+not count as a completed live window. The counter resets only when a repair
+commits, and the database still enforces the one-second minimum between commits.
 
 Automatic correction uses retained canonical funding evidence. Unavailable
 parents remain retryable and unverified. External-parent hydration is not enabled
