@@ -193,6 +193,7 @@ async fn prepared_fixture(pool: &PgPool) -> (PgPersister, i64) {
         include_str!("../../tn12-indexer-db/shadow-migrations/003_tx_sync.sql"),
         include_str!("../../tn12-indexer-db/shadow-migrations/008_split_direct.sql"),
         include_str!("../../tn12-indexer-db/shadow-migrations/012_independent_history.sql"),
+        include_str!("../../tn12-indexer-db/shadow-migrations/014_history_ready_claim.sql"),
     ] {
         sqlx::raw_sql(migration).execute(pool).await.unwrap();
     }
@@ -294,4 +295,47 @@ async fn admission_commits_retained_history_after_header_pruning(pool: PgPool) {
 #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
 async fn admission_rejects_mismatched_current_output_after_header_pruning(pool: PgPool) {
     admission_case(pool, true).await;
+}
+
+async fn claim_preparation_fixture(pool: &PgPool) -> (PgPersister, (i64, i64, i64, String)) {
+    let (writer, id) = prepared_fixture(pool).await;
+    sqlx::query("UPDATE shadow_v2.history_jobs SET state='pending',evidence=NULL,affected=NULL,lease_owner=NULL,lease_until=NULL WHERE id=$1")
+        .bind(id).execute(pool).await.unwrap();
+    let job = sqlx::query_as("SELECT id,lease_epoch,obligation_sequence,decoder_revision FROM shadow_v2.history_claim('pace',1)")
+        .fetch_one(pool).await.unwrap();
+    (writer, job)
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn preparation_success_is_counted_for_fast_pacing(pool: PgPool) {
+    let (writer, job) = claim_preparation_fixture(&pool).await;
+    assert!(prepare_one(&pool, &writer, "pace", Some(&job)).await.unwrap());
+    let state: String = sqlx::query_scalar("SELECT state FROM shadow_v2.history_jobs WHERE id=$1")
+        .bind(job.0).fetch_one(&pool).await.unwrap();
+    assert_eq!(state, "prepared");
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn unavailable_preparation_is_not_counted_as_success(pool: PgPool) {
+    let (writer, job) = claim_preparation_fixture(&pool).await;
+    // The retained obligation is no longer mature enough for preparation.
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=0").execute(&pool).await.unwrap();
+    assert!(!prepare_one(&pool, &writer, "pace", Some(&job)).await.unwrap());
+    let state: String = sqlx::query_scalar("SELECT state FROM shadow_v2.history_jobs WHERE id=$1")
+        .bind(job.0).fetch_one(&pool).await.unwrap();
+    assert_eq!(state, "retry");
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn preparation_error_and_lost_lease_are_not_counted_as_success(pool: PgPool) {
+    let (writer, mut job) = claim_preparation_fixture(&pool).await;
+    sqlx::query("UPDATE shadow_v2.history_jobs SET lease_epoch=lease_epoch+1 WHERE id=$1")
+        .bind(job.0).execute(&pool).await.unwrap();
+    assert!(!prepare_one(&pool, &writer, "pace", Some(&job)).await.unwrap());
+    job.1 += 1;
+    job.3 = "unapproved-decoder".into();
+    assert!(!prepare_one(&pool, &writer, "pace", Some(&job)).await.unwrap());
+    let state: String = sqlx::query_scalar("SELECT state FROM shadow_v2.history_jobs WHERE id=$1")
+        .bind(job.0).fetch_one(&pool).await.unwrap();
+    assert_eq!(state, "needs_review");
 }

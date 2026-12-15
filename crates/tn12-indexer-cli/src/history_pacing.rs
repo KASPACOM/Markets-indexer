@@ -1,9 +1,9 @@
 //! Pace preparation without increasing database concurrency or retry frequency.
 use std::time::Duration;
 
-pub(super) fn delay(claimed: Option<usize>) -> Duration {
-    match claimed {
-        // A full claim means more due work may be queued. Keep the existing
+pub(super) fn delay(prepared: Option<usize>) -> Duration {
+    match prepared {
+        // A full prepared pair means useful work is flowing. Keep the existing
         // two leases and all per-job retry dates, but visit the queue sooner.
         Some(2) => Duration::from_millis(500),
         _ => Duration::from_secs(2),
@@ -30,8 +30,8 @@ mod tests {
 
     #[test]
     fn idle_partial_and_error_passes_keep_backoff() {
-        for claimed in [None, Some(0), Some(1)] {
-            assert_eq!(delay(claimed), Duration::from_secs(2));
+        for prepared in [None, Some(0), Some(1)] {
+            assert_eq!(delay(prepared), Duration::from_secs(2));
         }
     }
 

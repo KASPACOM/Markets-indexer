@@ -55,8 +55,8 @@ Unknown families still pass through full preparation and canonical validation.
 Install the migration before the faster preparation worker. A rollback can restore
 the previous `history_claim` function without changing jobs or canonical records.
 
-Preparation keeps at most two active leases. After a successful full pair of
-attempts it waits 500 ms before claiming again; empty, partial, or failed passes
+Preparation keeps at most two active leases. After successfully preparing a full pair of
+jobs it waits 500 ms before claiming again; empty, partial, or failed passes
 wait two seconds. Each job still respects its own retry date. This reduces the
 fixed delay while sweeping a large blocked queue; it does not guarantee a 3x
 increase in completed repairs when source evidence is missing or commits are slow.
