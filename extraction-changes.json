@@ -29,6 +29,5 @@
   "scripts/shadow-v2/test_coordination.py": "16f8001f578605a3aed3ef764d1761199bff854091a18e725f65dc05e5d6f935",
   "scripts/shadow-v2/test_snapshot.py": "1924f046fca4d093be0a54a7618477f4bb8b9d8dc52bea1d9545d20dd23aa394",
   "crates/tn12-indexer-db/src/persist/deferred_decode.rs": "2217ec38e97637ef3f6a3cd80fe853be20db75538f80d10efa0eba50bb5c10d1",
-  "crates/tn12-indexer-cli/Cargo.toml": "6e8e5f2847d7259709bb507aead697785405579f6acb32c120f5f11a832b7863",
-  "crates/tn12-indexer-db/src/persist/shadow_identity.rs": "9e555169438694076059718846c08a3d828f7595fba263372a8d2f4289fa55b4"
+  "crates/tn12-indexer-cli/Cargo.toml": "6e8e5f2847d7259709bb507aead697785405579f6acb32c120f5f11a832b7863"
 }
