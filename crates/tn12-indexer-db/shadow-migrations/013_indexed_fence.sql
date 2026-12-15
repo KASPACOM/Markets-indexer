@@ -17,4 +17,3 @@ BEGIN
     UPDATE shadow_v2.control SET heartbeat_at = clock_timestamp() WHERE singleton;
     RETURN p;
 END $$;
-
