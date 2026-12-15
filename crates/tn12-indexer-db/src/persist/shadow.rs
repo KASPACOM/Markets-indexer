@@ -20,6 +20,55 @@ impl PgPersister {
         Ok(result)
     }
 
+    /// Commit a bounded group through the unchanged scalar validation path.
+    /// A failed group rolls back all effects, undo and cursor progress together.
+    /// The caller can retry one step to preserve progress before a bad step.
+    pub async fn apply_shadow_step_batch(
+        &self,
+        epoch: i64,
+        plan: i64,
+        cursor: i64,
+        max_steps: usize,
+    ) -> Result<i64> {
+        anyhow::ensure!(
+            (1..=4).contains(&max_steps),
+            "scalar batch steps must be 1..4"
+        );
+        let mut conn = self.pool.begin().await?;
+        let started = std::time::Instant::now();
+        let count: i64 = sqlx::query_scalar("SELECT step_count FROM shadow_v2.plans WHERE id=$1")
+            .bind(plan)
+            .fetch_one(&mut *conn)
+            .await?;
+        let mut applied = 0;
+        // Always execute the first step, including its fence and replay check.
+        for _ in 0..max_steps {
+            let next = cursor
+                .checked_add(applied)
+                .context("shadow cursor overflow")?;
+            if applied > 0 && (next >= count || started.elapsed() >= Duration::from_millis(50)) {
+                break;
+            }
+            match self
+                .apply_shadow_step_in(&mut conn, epoch, plan, next)
+                .await
+            {
+                Ok(true) => applied += 1,
+                Ok(false) => break,
+                Err(error) => {
+                    conn.rollback().await?;
+                    return Err(error);
+                }
+            }
+        }
+        if applied == 0 {
+            conn.rollback().await?;
+        } else {
+            conn.commit().await?;
+        }
+        Ok(applied)
+    }
+
     pub(super) async fn apply_shadow_step_in(
         &self,
         conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,

@@ -288,6 +288,10 @@ pub(super) async fn apply_with_mode(
     plan: i64,
     direct_enabled: Option<bool>,
 ) -> Result<()> {
+    // Opt in independently of source-window size; 1 retains scalar commits.
+    let scalar_batch_steps: usize = std::env::var("SHADOW_SCALAR_BATCH_STEPS")
+        .unwrap_or_else(|_| "1".into()).parse().context("invalid SHADOW_SCALAR_BATCH_STEPS")?;
+    ensure!((1..=4).contains(&scalar_batch_steps), "SHADOW_SCALAR_BATCH_STEPS must be 1..4");
     let (mut cursor, count): (i64, i64) =
         sqlx::query_as("SELECT cursor,step_count FROM shadow_v2.plans WHERE id=$1")
             .bind(plan)
@@ -296,8 +300,19 @@ pub(super) async fn apply_with_mode(
     while cursor < count {
         let plain = writer.apply_shadow_plain_batch(epoch, plan, cursor).await?;
         if plain == 0 {
-            writer.apply_shadow_step(epoch, plan, cursor).await?;
-            cursor += 1;
+            let applied = if scalar_batch_steps == 1 {
+                i64::from(writer.apply_shadow_step(epoch, plan, cursor).await?)
+            } else {
+                match writer.apply_shadow_step_batch(epoch, plan, cursor, scalar_batch_steps).await {
+                    Ok(applied) => applied,
+                    Err(error) => {
+                        tracing::warn!(plan,cursor,error=%error,"group rolled back; retrying scalar step");
+                        i64::from(writer.apply_shadow_step(epoch, plan, cursor).await?)
+                    }
+                }
+            };
+            ensure!(applied > 0, "canonical cursor changed during application");
+            cursor += applied;
         } else {
             cursor += plain;
         }
