@@ -146,7 +146,7 @@ impl Drop for Admission {
     }
 }
 
-/// Called after direct-sync priority, at an idle boundary or every ten completed
+/// Called after direct-sync priority, at an idle boundary or every five completed
 /// source windows. All failures are confined to this job and rolled back first.
 pub async fn apply_one(
     pool: &PgPool,
