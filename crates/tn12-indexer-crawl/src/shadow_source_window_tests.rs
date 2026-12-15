@@ -8,6 +8,8 @@ mod adaptive {
         WrongLink,
         MissingBody,
         Oversized,
+        BodyBudget,
+        SingleBodyBudget,
     }
 
     async fn busy_node(case: Case) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
@@ -66,8 +68,19 @@ mod adaptive {
                     RpcApiOps::GetBlock => {
                         let request =
                             Serializable::<GetBlockRequest>::try_from_slice(wire).unwrap();
-                        let n = (0..=23).find(|n| hash(*n) == request.0.hash).unwrap();
-                        let mut b = block(n);
+                        let n = (0..=23).find(|n| hash(*n) == request.0.hash);
+                        let mut b = block(n.unwrap_or(20));
+                        b.header.hash = request.0.hash;
+                        b.verbose_data.as_mut().unwrap().hash = request.0.hash;
+                        let n = n.unwrap_or(20);
+                        if matches!(case, Case::BodyBudget) && (n == 2 || n == 3) {
+                            b.verbose_data.as_mut().unwrap().merge_set_blues_hashes =
+                                (0..130).map(|i| body_hash(u16::from(n) * 1000 + i)).collect();
+                        }
+                        if matches!(case, Case::SingleBodyBudget) && n == 2 {
+                            b.verbose_data.as_mut().unwrap().merge_set_blues_hashes =
+                                (0..256).map(body_hash).collect();
+                        }
                         if (matches!(case, Case::Reorg) && n == 3)
                             || (matches!(case, Case::WrongLink) && n == 2)
                         {
@@ -87,6 +100,42 @@ mod adaptive {
             anchors
         });
         (url, task)
+    }
+
+    fn body_hash(n: u16) -> RpcHash {
+        let mut bytes = [0xa5; 32];
+        bytes[..2].copy_from_slice(&n.to_le_bytes());
+        hex::encode(bytes).parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn body_budget_shrinks_without_skipping_the_next_canonical_block() {
+        let (url, server) = busy_node(Case::BodyBudget).await;
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        let (first, used) = source
+            .prepare_sized_with_cache_budget(&anchor(1), 0, 16, JOIN_CACHE_BYTES)
+            .await.unwrap();
+        let first = first.unwrap();
+        assert_eq!(used, 1);
+        assert_eq!(first.target, anchor(2));
+        assert_eq!(first.steps.as_array().unwrap().len(), 1);
+        let second = source.prepare_with_cache_budget(&first.target, 0, 1, JOIN_CACHE_BYTES)
+            .await.unwrap().unwrap();
+        assert_eq!(second.target, anchor(3));
+        assert_eq!(second.steps.as_array().unwrap().len(), 1);
+        drop(source);
+        assert_eq!(server.await.unwrap(), vec![1, 1, 1, 1, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn one_block_body_overflow_remains_bounded_and_does_not_skip() {
+        let (url, server) = busy_node(Case::SingleBodyBudget).await;
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        let error = source.prepare_with_cache_budget(&anchor(1), 0, 16, JOIN_CACHE_BYTES)
+            .await.err().expect("oversized single block must fail closed");
+        assert!(error.to_string().contains("body hydration block budget exceeded"));
+        drop(source);
+        assert_eq!(server.await.unwrap(), vec![1, 1, 1, 1, 1]);
     }
 
     fn anchor(n: u8) -> ChainAnchor {
