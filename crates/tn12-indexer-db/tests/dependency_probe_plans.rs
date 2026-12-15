@@ -107,6 +107,16 @@ async fn dependency_probes_preserve_status_reason_parent_family_and_sequence(poo
 }
 
 fn assert_indexed_pending_access(value: &Value) {
+    let rendered = value.to_string();
+    assert!(
+        rendered.contains("indexer_deferred_pending_families"),
+        "family lookup must use its index: {value}"
+    );
+    assert!(
+        rendered.contains("indexer_deferred_decodes_pkey"),
+        "transaction lookup must use its index: {value}"
+    );
+
     fn walk(v: &Value, accesses: &mut usize) {
         match v {
             Value::Object(o) => {
@@ -152,14 +162,16 @@ async fn generic_dependency_probes_use_indexes_with_eight_thousand_pending_rows(
     assert!(!raw(&mut c, 0, &[1], &[2]).await);
     assert!(!general(&mut c, 0, &[1], &[2], None).await);
     // PREPARE/EXECUTE ensures EXPLAIN observes the generic plan used in service.
-    sqlx::query(&format!(
-        "PREPARE raw_probe(bytea,bytea[],bytea[]) AS {RAW}"
+    sqlx::query(concat!(
+        "PREPARE raw_probe(bytea,bytea[],bytea[]) AS ",
+        include_str!("../src/persist/queries/pending_raw_dependency.sql")
     ))
     .execute(&mut *c)
     .await
     .unwrap();
-    sqlx::query(&format!(
-        "PREPARE general_probe(bytea[],bytea[],bytea[],bigint,int[]) AS {GENERAL}"
+    sqlx::query(concat!(
+        "PREPARE general_probe(bytea[],bytea[],bytea[],bigint,int[]) AS ",
+        include_str!("../src/persist/queries/pending_dependency.sql")
     ))
     .execute(&mut *c)
     .await
