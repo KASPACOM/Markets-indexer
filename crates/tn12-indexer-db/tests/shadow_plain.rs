@@ -379,3 +379,77 @@ async fn bulk_progress_suppressed_cursor_update_rolls_back_control_and_events(po
         .unwrap();
     assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 8);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn noncandidate_probe_does_not_acquire_mutation_fence(pool: PgPool) {
+    block(&pool).await;
+    let mut noncandidate = body(1);
+    noncandidate.version = 1;
+    let (writer, e, p) = setup(&pool, &[noncandidate]).await;
+    let before: serde_json::Value =
+        sqlx::query_scalar("SELECT to_jsonb(c) FROM shadow_v2.control c")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT epoch FROM shadow_v2.control FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    // The optimization probe performs no mutation and must not wait for this
+    // lock. Scalar fallback still performs its own authoritative fence.
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        writer.apply_shadow_plain_batch(e, p, 0),
+    )
+    .await;
+    held.rollback().await.unwrap();
+    assert_eq!(
+        result
+            .expect("read-only batch probe waited for writer lock")
+            .unwrap(),
+        0
+    );
+    let after: serde_json::Value =
+        sqlx::query_scalar("SELECT to_jsonb(c) FROM shadow_v2.control c")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(before, after);
+    assert_eq!(progress(&pool, p).await, (0, 0, 0));
+    assert_eq!(
+        writer.apply_shadow_plain_batch(e + 1, p, 0).await.unwrap(),
+        0
+    );
+    assert!(writer.apply_shadow_step(e + 1, p, 0).await.is_err());
+    let after_stale: serde_json::Value =
+        sqlx::query_scalar("SELECT to_jsonb(c) FROM shadow_v2.control c")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(before, after_stale);
+    assert_eq!(progress(&pool, p).await, (0, 0, 0));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn eligible_probe_still_requires_authoritative_fence(pool: PgPool) {
+    block(&pool).await;
+    let (writer, e, p) = setup(&pool, &[body(1)]).await;
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT epoch FROM shadow_v2.control FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        writer.apply_shadow_plain_batch(e, p, 0),
+    )
+    .await;
+    held.rollback().await.unwrap();
+    assert!(
+        result.is_err() || result.unwrap().is_err(),
+        "eligible batch bypassed locked fence"
+    );
+    assert_eq!(progress(&pool, p).await, (0, 0, 0));
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 1);
+}

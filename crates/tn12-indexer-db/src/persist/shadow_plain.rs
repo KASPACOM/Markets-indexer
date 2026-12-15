@@ -64,6 +64,17 @@ impl PgPersister {
         let end = cursor
             .checked_add(MAX_STEPS)
             .context("shadow cursor overflow")?;
+        // A speculative rejection only chooses scalar fallback; it grants no
+        // mutation authority. Avoid a fence/heartbeat/rollback transaction for
+        // anchors, covenant bodies and oversized evidence that cannot use this
+        // fast path. Eligible work is read and validated again under the fence.
+        if let Some(first) = sqlx::query("SELECT kind,CASE WHEN octet_length(evidence::text)<=$3 THEN evidence ELSE NULL END AS evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=$2")
+            .bind(plan).bind(cursor).bind(MAX_BODY_BYTES).fetch_optional(&self.pool).await? {
+            if first.get::<String,_>("kind") != "apply" { return Ok(0); }
+            let Some(evidence) = first.get::<Option<Value>,_>("evidence") else { return Ok(0); };
+            let body: RestTransaction = serde_json::from_value(evidence)?;
+            if !candidate(&body,&self.decoders) { return Ok(0); }
+        }
         let mut tx = self.pool.begin().await?;
         Self::set_persist_query_limits(&mut tx).await?;
         let stored: i64 = sqlx::query_scalar("SELECT cursor FROM shadow_v2.fence($1,$2)")
