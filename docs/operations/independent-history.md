@@ -47,6 +47,20 @@ choose arbitrary decoder identities or expand its limits.
 Each job references one retained obligation and decoder revision. A job may
 prepare at most 32 outpoints, 32 parent bodies and 2 MiB of evidence. The queue
 allows two active preparation leases, 10,000 jobs and 1 GiB of prepared evidence.
+`migrate-history` also installs `014_history_ready_claim.sql`. It avoids leasing
+children while an earlier pending obligation in a known token family remains.
+Those children retain their status, attempts, and retry dates. They become
+eligible through the normal claim query after the earlier obligation resolves.
+Unknown families still pass through full preparation and canonical validation.
+Install the migration before the faster preparation worker. A rollback can restore
+the previous `history_claim` function without changing jobs or canonical records.
+
+Preparation keeps at most two active leases. After successfully preparing a full pair of
+jobs it waits 500 ms before claiming again; empty, partial, or failed passes
+wait two seconds. Each job still respects its own retry date. This reduces the
+fixed delay while sweeping a large blocked queue; it does not guarantee a 3x
+increase in completed repairs when source evidence is missing or commits are slow.
+
 The canonical writer admits at most one correction per second, after ten source
 windows or at source idle. Direct sync has priority.
 

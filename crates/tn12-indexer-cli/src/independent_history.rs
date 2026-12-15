@@ -1,6 +1,9 @@
 //! Independent history preparation. Only the canonical loop calls apply_one.
 use super::*;
 
+#[path = "history_pacing.rs"]
+mod pacing;
+
 pub async fn installed(pool: &PgPool) -> Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL")
@@ -24,20 +27,20 @@ pub async fn prepare(pool: &PgPool, network: &str, once: bool) -> Result<()> {
     );
     let writer = PgPersister::for_wrpc(pool.clone(), network.to_owned())?;
     loop {
-        let result: Result<()> = async {
+        let result: Result<usize> = async {
             sqlx::query("SELECT shadow_v2.history_discover($1,16)").bind(shadow::repair_decoder_revision()).execute(pool).await?;
             let jobs: Vec<(i64,i64,i64,String)> = sqlx::query_as("SELECT id,lease_epoch,obligation_sequence,decoder_revision FROM shadow_v2.history_claim($1,2)").bind(&owner).fetch_all(pool).await?;
             let (a,b) = tokio::join!(prepare_one(pool,&writer,&owner,jobs.first()),prepare_one(pool,&writer,&owner,jobs.get(1)));
-            a?; b?;
-            Ok(())
+            Ok(usize::from(a?) + usize::from(b?))
         }.await;
         if once {
-            return result;
+            return result.map(|_| ());
         }
+        let delay = pacing::delay(result.as_ref().ok().copied());
         if let Err(error) = result {
             tracing::warn!(error=%format!("{error:#}"),"history preparation failed; canonical ingestion independent");
         }
-        tokio::select! { _=tokio::time::sleep(Duration::from_secs(2))=>{}, _=tokio::signal::ctrl_c()=>return Ok(()) }
+        tokio::select! { _=tokio::time::sleep(delay)=>{}, _=tokio::signal::ctrl_c()=>return Ok(()) }
     }
 }
 
@@ -78,25 +81,25 @@ async fn prepare_one(
     writer: &PgPersister,
     owner: &str,
     job: Option<&(i64, i64, i64, String)>,
-) -> Result<()> {
+) -> Result<bool> {
     let Some((id, epoch, sequence, decoder)) = job else {
-        return Ok(());
+        return Ok(false);
     };
     let result = writer.prepare_history_job(*sequence, decoder).await;
     let (kind, error) = match result {
         Ok(Some((evidence, affected, source_epoch))) => {
             // A lease lost to another worker cannot publish this preparation.
-            let result = sqlx::query("SELECT shadow_v2.history_prepared($1,$2,$3,$4,$5,$6)")
+            let result: std::result::Result<bool, sqlx::Error> = sqlx::query_scalar("SELECT shadow_v2.history_prepared($1,$2,$3,$4,$5,$6)")
                 .bind(id)
                 .bind(epoch)
                 .bind(owner)
                 .bind(evidence)
                 .bind(affected)
                 .bind(source_epoch)
-                .execute(pool)
+                .fetch_one(pool)
                 .await;
             match result {
-                Ok(_) => return Ok(()),
+                Ok(prepared) => return Ok(prepared),
                 Err(error) => ("database", error.to_string()),
             }
         }
@@ -118,7 +121,7 @@ async fn prepare_one(
         .bind(error)
         .execute(pool)
         .await?;
-    Ok(())
+    Ok(false)
 }
 
 /// The freshness proxy is deliberately conservative, and is not reported as

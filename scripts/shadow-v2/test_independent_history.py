@@ -11,8 +11,9 @@ class History(WorkerSplit):
         super().setUp()
         self.c.execute("CREATE TABLE blocks(hash bytea PRIMARY KEY,blue_score bigint,timestamp_ms bigint,is_chain_block boolean)")
         self.c.execute("INSERT INTO blocks VALUES(%s,10,(extract(epoch from clock_timestamp())*1000)::bigint,true)",(H0,))
-        self.c.execute("CREATE TABLE indexer_deferred_decodes(sequence bigint PRIMARY KEY,txid bytea,block_hash bytea,blue_score bigint,status text,reason text,raw_transaction jsonb,attempts integer DEFAULT 0,next_retry_at_ms bigint DEFAULT 0,last_error text,decoded_at_ms bigint)")
+        self.c.execute("CREATE TABLE indexer_deferred_decodes(sequence bigint PRIMARY KEY,txid bytea,block_hash bytea,blue_score bigint,status text,reason text,raw_transaction jsonb,covenant_ids bytea[] NOT NULL DEFAULT '{}',attempts integer DEFAULT 0,next_retry_at_ms bigint DEFAULT 0,last_error text,decoded_at_ms bigint)")
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/012_independent_history.sql').read_text())
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/014_history_ready_claim.sql').read_text())
         self.c.execute("UPDATE shadow_v2.history_control SET mode='prepare',decoder_revision='fixture'")
 
     def enqueue(self,n=1):
@@ -21,6 +22,34 @@ class History(WorkerSplit):
 
     def claim(self,owner='worker'):
         return self.c.execute("SELECT id,lease_epoch FROM shadow_v2.history_claim(%s,2)",(owner,)).fetchall()
+
+    def test_claim_does_not_spend_leases_on_blocked_family_children(self):
+        for n in range(1, 103):
+            self.enqueue(n)
+        family = bytes([7]) * 32
+        self.c.execute("UPDATE indexer_deferred_decodes SET covenant_ids=ARRAY[%s] WHERE sequence<=101", (family,))
+        # Put 100 blocked children before their root in the retry queue.
+        self.c.execute("UPDATE shadow_v2.history_jobs SET next_attempt_at=clock_timestamp()-interval '1 hour' WHERE obligation_sequence BETWEEN 2 AND 101")
+        claimed = self.claim()
+        selected = self.c.execute("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing' ORDER BY obligation_sequence").fetchall()
+        self.assertEqual(selected, [(1,), (102,)])
+        self.assertEqual(len(claimed), 2)
+        self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_jobs WHERE obligation_sequence BETWEEN 2 AND 101 AND state='pending' AND attempts=2"), 100)
+        # Resolve the root as a canonical commit would. The next child can now
+        # acquire a lease, without rewriting the remaining jobs or retry dates.
+        self.c.execute("UPDATE indexer_deferred_decodes SET status='resolved' WHERE sequence=1")
+        self.c.execute("UPDATE shadow_v2.history_jobs SET state='complete',lease_until=NULL WHERE obligation_sequence IN (1,102)")
+        self.assertEqual(len(self.claim()), 1)
+        self.assertEqual(self.scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing'"), 2)
+
+    def test_family_filter_preserves_retry_dates_and_unknown_families(self):
+        self.enqueue(1); self.enqueue(2); self.enqueue(3)
+        family = bytes([9]) * 32
+        self.c.execute("UPDATE indexer_deferred_decodes SET covenant_ids=ARRAY[%s] WHERE sequence IN (1,2)", (family,))
+        self.c.execute("UPDATE shadow_v2.history_jobs SET state='retry',next_attempt_at=clock_timestamp()+interval '1 hour' WHERE obligation_sequence=1")
+        self.assertEqual(len(self.claim()), 1)
+        self.assertEqual(self.scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing'"), 3)
+        self.assertEqual(self.scalar("SELECT state FROM shadow_v2.history_jobs WHERE obligation_sequence=2"), 'pending')
 
     def test_preparation_runs_despite_stale_live_pressure(self):
         self.enqueue()

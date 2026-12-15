@@ -209,6 +209,7 @@ async fn main() -> Result<()> {
             ensure!(valid,"history dependency index is invalid; inspect failed concurrent build before rollout");
             let mut tx=pool.begin().await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/012_independent_history.sql")).execute(&mut *tx).await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/014_history_ready_claim.sql")).execute(&mut *tx).await?;
             sqlx::query("SELECT shadow_v2.history_set_decoder($1)")
                 .bind(shadow::repair_decoder_revision()).execute(&mut *tx).await?;
             tx.commit().await?;
