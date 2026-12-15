@@ -80,6 +80,10 @@ mod split_budget_tests {
 #[derive(Debug, thiserror::Error)]
 #[error("shadow window evicted required evidence from the bounded join cache")]
 struct WindowCacheEvicted;
+
+#[derive(Debug, thiserror::Error)]
+#[error("shadow body hydration block budget exceeded")]
+struct WindowBodyBudgetExceeded;
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn validate_current_floor(block: &RpcBlock, anchor: &ChainAnchor) -> Result<()> {
@@ -161,10 +165,9 @@ fn schedule_body(
     hash: RpcHash,
 ) -> Result<()> {
     if !scheduled.contains(&hash) {
-        ensure!(
-            scheduled.len() < FETCH_BLOCKS,
-            "shadow body hydration block budget exceeded"
-        );
+        if scheduled.len() >= FETCH_BLOCKS {
+            return Err(WindowBodyBudgetExceeded.into());
+        }
         scheduled.insert(hash);
         queue.push_back(hash);
     }
@@ -696,12 +699,17 @@ impl ShadowSource {
                 .prepare_prefix(anchor, confirmations, prefix, cache_bytes)
                 .await
             {
-                Err(error) if error.is::<WindowCacheEvicted>() && prefix > 1 => {
+                Err(error)
+                    if (error.is::<WindowCacheEvicted>()
+                        || error.is::<WindowBodyBudgetExceeded>())
+                        && prefix > 1 =>
+                {
                     let smaller = prefix / 2;
                     tracing::warn!(
                         batch_blocks = prefix,
                         retry_blocks = smaller,
-                        "shadow join cache evicted evidence; retrying smaller canonical prefix"
+                        reason = %error,
+                        "shadow source budget reached; retrying smaller canonical prefix"
                     );
                     prefix = smaller;
                 }
