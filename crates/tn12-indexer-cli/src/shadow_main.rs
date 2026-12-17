@@ -1,6 +1,7 @@
 //! Isolated V2 runtime. No source URL or database defaults can target V1.
 mod split_runtime;
 mod staged_steps;
+mod archive_stream;
 mod direct_sync;
 mod split_repair;
 mod independent_history;
@@ -53,6 +54,8 @@ enum Command {
     MigrateSplitDirectSync,
     /// Explicit offline format migration. Requires an idle, verified dataset.
     MigrateSplit,
+    /// Upgrade format-1 or format-2 canonical admission for bounded disk preparation.
+    MigratePagedPreparation,
     /// Format-2 canonical ingestion; serving is advanced by a separate worker.
     RunSplit {
         #[arg(long, env = "SHADOW_SYNC_REST_URL")]
@@ -186,7 +189,7 @@ async fn main() -> Result<()> {
         projector.close().await;
         return Ok(());
     }
-    if matches!(cli.command, Command::Status | Command::HistoryStatus) {
+    if matches!(cli.command, Command::Status | Command::HistoryStatus | Command::MigratePagedPreparation) {
         let format: i32 = sqlx::query_scalar("SELECT format_version FROM shadow_v2.identity").fetch_one(&pool).await?;
         ensure!(matches!(format,1|2), "status requires canonical format 1 or 2");
         shadow::verify_format(&pool,&cli.network,&cli.instance_id,format).await?;
@@ -247,6 +250,15 @@ async fn main() -> Result<()> {
                 independent_history::prepare(&pool,&cli.network,once).await?;
             } else { split_repair::prepare(&pool,&cli.network,once).await?; }
         },
+        Command::MigratePagedPreparation => {
+            let mut tx=pool.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout='5s'").execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL statement_timeout='5min'").execute(&mut *tx).await?;
+            let owner:bool=sqlx::query_scalar("SELECT pg_get_userbyid(relowner)=current_user FROM pg_class WHERE oid='shadow_v2.control'::regclass").fetch_one(&mut *tx).await?;
+            ensure!(owner,"paged preparation migration requires canonical owner");
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/017_paged_preparation.sql")).execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
         Command::MigrateSplit => {
             let mut tx = pool.begin().await?;
             sqlx::query("SELECT 1 FROM shadow_v2.control FOR UPDATE").execute(&mut *tx).await?;
@@ -259,6 +271,7 @@ async fn main() -> Result<()> {
                 .execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/003_worker_split.sql"))
                 .execute(&mut *tx).await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/017_paged_preparation.sql")).execute(&mut *tx).await?;
             tx.commit().await?;
         }
         Command::RunSplit { sync_rest_url, wrpc_url, confirmations, batch_blocks, once } => {
@@ -279,17 +292,7 @@ async fn main() -> Result<()> {
                 activated,
                 "replay requires a seed activated by live source validation"
             );
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            std::fs::File::open(plan)?
-                .take(64 * 1024 * 1024 + 1)
-                .read_to_end(&mut bytes)?;
-            ensure!(
-                bytes.len() <= 64 * 1024 * 1024,
-                "archive plan exceeds byte budget"
-            );
-            let archive: Value = serde_json::from_slice(&bytes)?;
-            reject_current_replay(&archive)?;
+            let (archive, prepared_archive, archive_digest)=archive_stream::load(&plan)?;
             let revision = option_env!("SHADOW_DECODER_REVISION")
                 .context("replay requires a binary built with SHADOW_DECODER_REVISION")?;
             ensure!(
@@ -299,7 +302,6 @@ async fn main() -> Result<()> {
                     && archive["decoder_revision"] == revision,
                 "archive format, network or decoder mismatch"
             );
-            let archive_digest = tn12_indexer_core::blake2b_256(&bytes).to_vec();
             let already_complete:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.plans WHERE archive_digest=$1 AND status='completed')")
                 .bind(&archive_digest).fetch_one(&pool).await?;
             if already_complete {
@@ -328,21 +330,19 @@ async fn main() -> Result<()> {
                     .fetch_one(&mut *tx)
                     .await?;
             let plan = if let Some(plan) = existing {
-                let matches:bool=sqlx::query_scalar("SELECT base_hash=$2 AND target_hash=$3 AND target_score=$4 AND (SELECT COALESCE(jsonb_agg(jsonb_build_object('kind',kind,'evidence',evidence) ORDER BY ordinal),'[]'::jsonb) FROM shadow_v2.steps WHERE plan_id=$1)=$5 FROM shadow_v2.plans WHERE id=$1")
-                    .bind(plan).bind(&base).bind(&target).bind(score).bind(&archive["steps"]).fetch_one(&mut *tx).await?;
-                ensure!(matches, "active recovery differs from archive plan");
+                let matches:bool=sqlx::query_scalar("SELECT base_hash=$2 AND target_hash=$3 AND target_score=$4 AND step_count=$5 AND (archive_digest IS NULL OR archive_digest=$6) FROM shadow_v2.plans WHERE id=$1")
+                    .bind(plan).bind(&base).bind(&target).bind(score).bind(i64::try_from(prepared_archive.step_count())?).bind(&archive_digest).fetch_one(&mut *tx).await?;
+                ensure!(matches,"active recovery differs from archive plan");
+                let mut ordinal=0i64;
+                for page in prepared_archive.spooled.as_ref().context("missing archive staging")?.pages() {
+                    let page=page?;let expected=page.as_array().context("missing archive page")?;
+                    let rows:Vec<(String,Value)>=sqlx::query_as("SELECT kind,evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal>=$2 ORDER BY ordinal LIMIT $3").bind(plan).bind(ordinal).bind(i64::try_from(expected.len())?).fetch_all(&mut *tx).await?;
+                    ensure!(rows.len()==expected.len() && rows.iter().zip(expected).all(|((kind,evidence),step)| step["kind"]==*kind && step["evidence"]==*evidence),"active recovery differs from archive steps");
+                    ordinal+=i64::try_from(expected.len())?;
+                }
                 plan
             } else {
-                sqlx::query_scalar(
-                    "SELECT shadow_v2.begin_plan($1,$2,$3,$4,ARRAY['ingestor','projection'],$5)",
-                )
-                .bind(epoch)
-                .bind(base)
-                .bind(target)
-                .bind(score)
-                .bind(&archive["steps"])
-                .fetch_one(&mut *tx)
-                .await?
+                staged_steps::begin(&mut tx,epoch,&base,&prepared_archive,None,false).await?
             };
             sqlx::query("UPDATE shadow_v2.plans SET archive_digest=$2 WHERE id=$1 AND (archive_digest IS NULL OR archive_digest=$2)")
                 .bind(plan).bind(archive_digest).execute(&mut *tx).await?;

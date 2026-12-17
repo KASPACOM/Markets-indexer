@@ -138,7 +138,8 @@ retained bytes fit the old budget. Never delete evidence to force rollback.
 
 ## Dense canonical preparation
 
-Apply `deploy/hetzner/paged-preparation.sql` as the coordination schema owner
+Run `tn10-shadow-indexer migrate-paged-preparation` as the coordination schema owner
+(or apply the equivalent `deploy/hetzner/paged-preparation.sql` psql wrapper)
 before deploying a writer with disk-backed preparation. This explicit upgrade
 adds `begin_paged` and removes aggregate per-plan ceilings. It preserves immutable
 plan identity, the 8 MiB per-evidence-row constraint and the retained-evidence

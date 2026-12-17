@@ -15,6 +15,7 @@ name = "covenant-tools"
 path = "src/main.rs"
 
 [dependencies]
+blake2 = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 hex = { workspace = true }

@@ -8,7 +8,9 @@ pub const MIGRATION: &str = concat!(
     "\n",
     include_str!("../shadow-migrations/003_tx_sync.sql"),
     "\n",
-    include_str!("../shadow-migrations/004_direct_sync.sql")
+    include_str!("../shadow-migrations/004_direct_sync.sql"),
+    "\n",
+    include_str!("../shadow-migrations/017_paged_preparation.sql")
 );
 
 /// A serving bank never carries canonical write authority or full journal data.
