@@ -1054,7 +1054,11 @@ mod tests {
         let mut queue = VecDeque::new();
         let mut scheduled = BTreeSet::new();
         for n in 0..FETCH_BLOCKS {
-            schedule_body(&mut queue, &mut scheduled, hash(n as u8)).unwrap();
+            schedule_body(
+                &mut queue,
+                &mut scheduled,
+                format!("{n:064x}").parse().unwrap(),
+            ).unwrap();
         }
         // Duplicates consume no additional capacity, including after dequeue.
         queue.pop_front();
