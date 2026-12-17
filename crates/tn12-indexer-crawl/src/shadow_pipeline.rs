@@ -27,6 +27,13 @@ pub struct PreparedWindow {
     _slot: OwnedSemaphorePermit,
 }
 
+impl PreparedWindow {
+    /// Call only after admission commits; keep the slot until application ends.
+    pub fn release_committed_spool(&mut self) {
+        self.plan.spooled.take();
+    }
+}
+
 pub struct PreparedWindows {
     receiver: mpsc::Receiver<Result<PreparedWindow>>,
     task: JoinHandle<()>,

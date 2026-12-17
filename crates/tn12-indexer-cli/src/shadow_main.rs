@@ -355,6 +355,7 @@ async fn main() -> Result<()> {
             };
             sqlx::query("UPDATE shadow_v2.plans SET archive_digest=$2 WHERE id=$1 AND (archive_digest IS NULL OR archive_digest=$2)")
                 .bind(plan).bind(archive_digest).execute(&mut *tx).await?;
+            staged_steps::renew_lease(&mut tx,epoch,plan).await?;
             tx.commit().await?;
             apply_plan(&cli.database_url, &pool, &cli.network, epoch, plan, None).await?;
         }

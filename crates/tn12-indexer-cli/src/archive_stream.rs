@@ -16,30 +16,37 @@ use tn12_indexer_crawl::{
     shadow_source::ShadowPlan,
 };
 const ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+// Hash bytes when the buffered reader refills, not on each parser byte.
+struct Hashed<R> {
+    inner: R,
+    bytes: u64,
+    digest: Blake2b<U32>,
+    #[cfg(test)]
+    updates: usize,
+}
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n=self.inner.read(out)?;
+        self.bytes+=n as u64;
+        if self.bytes>ARCHIVE_BYTES {return Err(std::io::Error::other("archive exceeds disk preparation quota"));}
+        if n>0 {
+            self.digest.update(&out[..n]);
+            #[cfg(test)] {self.updates+=1;}
+        }
+        Ok(n)
+    }
+}
 struct Input<R> {
     inner: R,
     remaining: Rc<Cell<usize>>,
-    bytes: u64,
-    digest: Blake2b<U32>,
 }
 impl<R: Read> Read for Input<R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if out.is_empty() { return Ok(0); }
-        let allowed = out.len().min(self.remaining.get());
-        if allowed == 0 {
-            return Err(std::io::Error::other(
-                "archive field or step exceeds byte budget",
-            ));
-        }
-        let n = self.inner.read(&mut out[..allowed])?;
-        self.bytes += n as u64;
-        if self.bytes > ARCHIVE_BYTES {
-            return Err(std::io::Error::other(
-                "archive exceeds disk preparation quota",
-            ));
-        }
-        self.remaining.set(self.remaining.get() - n);
-        self.digest.update(&out[..n]);
+        if out.is_empty() {return Ok(0);}
+        let allowed=out.len().min(self.remaining.get());
+        if allowed==0 {return Err(std::io::Error::other("archive field or step exceeds byte budget"));}
+        let n=self.inner.read(&mut out[..allowed])?;
+        self.remaining.set(self.remaining.get()-n);
         Ok(n)
     }
 }
@@ -139,10 +146,11 @@ pub fn load(path: &Path) -> Result<(Value, ShadowPlan, Vec<u8>)> {
     );
     let remaining = Rc::new(Cell::new(65536));
     let mut input = Input {
-        inner: BufReader::new(file),
+        inner: BufReader::with_capacity(65536,Hashed {
+            inner:file,bytes:0,digest:Blake2b::<U32>::new(),
+            #[cfg(test)] updates:0,
+        }),
         remaining: remaining.clone(),
-        bytes: 0,
-        digest: Blake2b::<U32>::new(),
     };
     let mut spool = StepSpool::new()?;
     let metadata = {
@@ -174,7 +182,7 @@ pub fn load(path: &Path) -> Result<(Value, ShadowPlan, Vec<u8>)> {
         steps: serde_json::json!([]),
         spooled: Some(spool),
     };
-    Ok((metadata, plan, input.digest.finalize().to_vec()))
+    Ok((metadata, plan, input.inner.into_inner().digest.finalize().to_vec()))
 }
 
 #[cfg(test)]
