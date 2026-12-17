@@ -43,7 +43,7 @@ pub struct DurableJoin {
     spilled: BTreeMap<String, crate::preparation_spool::Record>,
     spool: Option<crate::preparation_spool::Records>,
     #[cfg(test)]
-    spool_parent_loads: std::cell::Cell<usize>,
+    spool_parent_loads: std::sync::atomic::AtomicUsize,
 }
 
 // Parent decoding is shared across accepted children, but cannot grow with the
@@ -116,7 +116,7 @@ impl DurableJoin {
             spilled: BTreeMap::new(),
             spool: None,
             #[cfg(test)]
-            spool_parent_loads: std::cell::Cell::new(0),
+            spool_parent_loads: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -138,7 +138,7 @@ impl DurableJoin {
             .context("missing disk preparation store")?;
         let mut parents = SpoolParents::default();
         #[cfg(test)]
-        self.spool_parent_loads.set(0);
+        self.spool_parent_loads.store(0, std::sync::atomic::Ordering::Relaxed);
         for group in groups {
             let hash = group.accepting_block_hash.to_string();
             let block = self
@@ -184,7 +184,7 @@ impl DurableJoin {
                             crate::cached_prevout::hydrate(input, output);
                         }
                         #[cfg(test)]
-                        self.spool_parent_loads.set(self.spool_parent_loads.get() + parents.loads - before_loads);
+                        self.spool_parent_loads.fetch_add(parents.loads - before_loads, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
                 emit(tx)?;
@@ -601,7 +601,7 @@ mod tests {
             count+=1;Ok(())
         }).unwrap();
         assert_eq!(count,2);
-        assert_eq!(disk.spool_parent_loads.get(),1);
+        assert_eq!(disk.spool_parent_loads.load(std::sync::atomic::Ordering::Relaxed),1);
         child.transaction_id=tx(4).transaction_id;
         child.inputs=vec![child.inputs[0].clone(); JOIN_EFFECT_BYTES / (1024 * 1024) + 1];
         disk.remember_transaction(child.clone()).unwrap();
