@@ -121,7 +121,7 @@ budget. The writer fixes total count and byte charge before inserting all pages
 in one transaction; failed admission leaves no visible partial plan.
 
 Install the updated `markets-writer.service`. Its private bind mount at
-`/var/lib/markets-indexer/preparation` holds unlinked temporary files, bounded to
+`/var/lib/markets-indexer/preparation` is owned by container UID 10001 with mode 0700 and holds unlinked temporary files, bounded to
 2 GiB across the writer process. Existing physical disk reserves and the
 container memory ceiling remain enforced. The image root stays read-only.
 The schema owner can call the new function; deployments with a separate trusted
