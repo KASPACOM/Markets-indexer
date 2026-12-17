@@ -44,8 +44,8 @@ static SHADOW_DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_ne
 #[derive(Debug, thiserror::Error)]
 #[error("shadow source window byte budget exceeded")]
 struct WindowFetchBudgetExceeded;
-struct WireCharge<'a>(&'a AtomicUsize, usize);
-impl Drop for WireCharge<'_> {
+struct WireCharge(Arc<AtomicUsize>, usize);
+impl Drop for WireCharge {
     fn drop(&mut self) {
         self.0.fetch_sub(self.1, Ordering::Relaxed);
     }
@@ -326,8 +326,12 @@ impl Hydration {
             source: &mut ShadowSource,
             hash: RpcHash,
             ordinal: usize,
-        ) -> (&mut ShadowSource, usize, Result<RpcBlock>) {
-            let result = source.block(&hash.to_string()).await;
+        ) -> (
+            &mut ShadowSource,
+            usize,
+            Result<(RpcBlock, Option<WireCharge>)>,
+        ) {
+            let result = source.block_reserved(&hash.to_string()).await;
             (source, ordinal, result)
         }
         let ahead_limit = idle.len() * 2;
@@ -356,7 +360,7 @@ impl Hydration {
             // plus in-flight replies, all inside the shared window byte cap.
             while let Some(block) = ready.remove(&remembered) {
                 remembered += 1;
-                let result = block.and_then(|block| self.remember(block, event, prefix));
+                let result = block.and_then(|(block, _charge)| self.remember(block, event, prefix));
                 if let Err(mut error) = result {
                     // Cache shrinking reuses these sockets. Drain every issued
                     // reply before retrying, including ones behind the bad row.
@@ -580,6 +584,15 @@ impl ShadowSource {
         op: RpcApiOps,
         request: Q,
     ) -> Result<R> {
+        let (reply, _charge) = self.call_reserved(op, request).await?;
+        Ok(reply)
+    }
+
+    async fn call_reserved<Q: BorshSerialize, R: BorshDeserialize + Send + 'static>(
+        &mut self,
+        op: RpcApiOps,
+        request: Q,
+    ) -> Result<(R, Option<WireCharge>)> {
         self.id = self.id.checked_add(1).context("RPC id exhausted")?;
         let id = self.id;
         let mut request_bytes = borsh::to_vec(&BorshReqHeader::new(Some(id), op))?;
@@ -606,7 +619,7 @@ impl ShadowSource {
                 charge_window(&self.budget, bytes.len())?;
                 // Spilled preparation retains bounded replies, not the entire
                 // wire history. The rolling fetch queue bounds decoded bodies.
-                let _wire_charge = self.spooling.then(|| WireCharge(&self.budget, bytes.len()));
+                let wire_charge = self.spooling.then(|| WireCharge(self.budget.clone(), bytes.len()));
                 self.bytes = self
                     .bytes
                     .checked_add(bytes.len())
@@ -632,7 +645,7 @@ impl ShadowSource {
                 let result = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     crate::bounded_notification::validate_shadow_response(op, &payload)?;
-                    Ok(std::result::Result::<R, workflow_rpc::error::ServerError>::try_from_slice(&payload)??)
+                    Ok((std::result::Result::<R, workflow_rpc::error::ServerError>::try_from_slice(&payload)??,wire_charge))
                 }).await?;
                 tracing::debug!(?op, wire_bytes, rpc_wait_us, decode_queue_us,
                     decode_us = decode_started.elapsed().as_micros() as u64,
@@ -646,8 +659,13 @@ impl ShadowSource {
     }
 
     async fn block(&mut self, hash: &str) -> Result<RpcBlock> {
-        let reply: Serializable<GetBlockResponse> = self
-            .call(
+        let (block, _charge) = self.block_reserved(hash).await?;
+        Ok(block)
+    }
+
+    async fn block_reserved(&mut self, hash: &str) -> Result<(RpcBlock, Option<WireCharge>)> {
+        let (reply, charge): (Serializable<GetBlockResponse>, _) = self
+            .call_reserved(
                 RpcApiOps::GetBlock,
                 Serializable(GetBlockRequest::new(hash.parse()?, true)),
             )
@@ -656,7 +674,7 @@ impl ShadowSource {
             reply.0.block.header.hash.to_string() == hash,
             "node returned another block"
         );
-        Ok(reply.0.block)
+        Ok((reply.0.block, charge))
     }
 
     /// Verify an operator-selected anchor for an explicitly incomplete DEV reset.
@@ -1167,7 +1185,8 @@ mod tests {
                 &mut queue,
                 &mut scheduled,
                 format!("{n:064x}").parse().unwrap(),
-            ).unwrap();
+            )
+            .unwrap();
         }
         // Duplicates consume no additional capacity, including after dequeue.
         queue.pop_front();

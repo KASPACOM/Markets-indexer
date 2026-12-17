@@ -72,8 +72,13 @@ pub async fn begin(
         let page = page?;
         let rows = page.as_array().context("missing staged rows")?;
         ensure!(
-            rows.iter().all(|s| s["kind"] == "apply"),
-            "staged page must contain only apply steps"
+            rows.iter().all(|s| s["kind"] == "apply"
+                || (!split
+                    && matches!(
+                        s["kind"].as_str(),
+                        Some("remove" | "anchor" | "funding_repair")
+                    ))),
+            "invalid staged step kind"
         );
         sqlx::query("INSERT INTO shadow_v2.steps(plan_id,ordinal,kind,evidence) SELECT $1,$2+ord-1,item->>'kind',item->'evidence' FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS s(item,ord)")
             .bind(plan).bind(ordinal).bind(&page).execute(&mut **tx).await?;

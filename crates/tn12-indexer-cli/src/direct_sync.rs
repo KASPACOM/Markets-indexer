@@ -357,6 +357,7 @@ pub async fn reconcile_prepared(
         .into_iter()
         .map(|(txid, parent, vout)| ((parent, vout), txid))
         .collect();
+    if tracked.is_empty() && owners.is_empty() { return Ok(()); }
     let mut conflict = false;
     plan.visit_steps(|s| {
         conflict |= s["kind"] == "apply"

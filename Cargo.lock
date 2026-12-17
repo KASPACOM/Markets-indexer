@@ -4741,6 +4741,7 @@ name = "tn12-indexer-cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "blake2",
  "borsh",
  "clap",
  "futures",
