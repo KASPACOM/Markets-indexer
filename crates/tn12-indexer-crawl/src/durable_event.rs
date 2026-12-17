@@ -21,54 +21,62 @@ impl DurableEventPlan {
     }
 }
 
+pub(super) fn validate_change(
+    event: &VirtualChainChangedNotification,
+    metadata_limit: usize,
+) -> Result<()> {
+    // Cover strings, set/map nodes and the ordered removal list. Body and
+    // hydration allocations retain their separate 16-MiB prepared limit.
+    let hashes = event
+        .removed_chain_block_hashes
+        .len()
+        .checked_add(event.added_chain_block_hashes.len())
+        .context("event metadata count overflow")?;
+    let accepted = event
+        .accepted_transaction_ids
+        .iter()
+        .try_fold(0usize, |n, g| {
+            n.checked_add(g.accepted_transaction_ids.len())
+                .context("accepted count overflow")
+        })?;
+    let charge = hashes
+        .checked_mul(512)
+        .and_then(|n| accepted.checked_mul(128).and_then(|m| n.checked_add(m)))
+        .context("event metadata charge overflow")?;
+    ensure!(
+        charge <= metadata_limit,
+        "event metadata exceeds preparation budget; retain receipt"
+    );
+    let added: BTreeSet<_> = event.added_chain_block_hashes.iter().copied().collect();
+    let removed: BTreeSet<_> = event.removed_chain_block_hashes.iter().copied().collect();
+    ensure!(
+        added.len() == event.added_chain_block_hashes.len()
+            && removed.len() == event.removed_chain_block_hashes.len()
+            && added.is_disjoint(&removed),
+        "duplicate or overlapping chain changes"
+    );
+    let mut accepted_ids = BTreeSet::new();
+    for group in event.accepted_transaction_ids.iter() {
+        ensure!(
+            added.contains(&group.accepting_block_hash),
+            "acceptance is outside added chain blocks"
+        );
+        for id in &group.accepted_transaction_ids {
+            ensure!(
+                accepted_ids.insert(*id),
+                "duplicate accepted transaction in notification"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl DurableJoin {
     pub fn prepare_change(
         &self,
         event: &VirtualChainChangedNotification,
     ) -> Result<Option<DurableEventPlan>> {
-        // Cover strings, set/map nodes and the ordered removal list. Body and
-        // hydration allocations retain their separate 16-MiB prepared limit.
-        let hashes = event
-            .removed_chain_block_hashes
-            .len()
-            .checked_add(event.added_chain_block_hashes.len())
-            .context("event metadata count overflow")?;
-        let accepted = event
-            .accepted_transaction_ids
-            .iter()
-            .try_fold(0usize, |n, g| {
-                n.checked_add(g.accepted_transaction_ids.len())
-                    .context("accepted count overflow")
-            })?;
-        let charge = hashes
-            .checked_mul(512)
-            .and_then(|n| accepted.checked_mul(128).and_then(|m| n.checked_add(m)))
-            .context("event metadata charge overflow")?;
-        ensure!(
-            charge <= 2 * 1024 * 1024,
-            "event metadata exceeds preparation budget; retain receipt"
-        );
-        let added: BTreeSet<_> = event.added_chain_block_hashes.iter().copied().collect();
-        let removed: BTreeSet<_> = event.removed_chain_block_hashes.iter().copied().collect();
-        ensure!(
-            added.len() == event.added_chain_block_hashes.len()
-                && removed.len() == event.removed_chain_block_hashes.len()
-                && added.is_disjoint(&removed),
-            "duplicate or overlapping chain changes"
-        );
-        let mut accepted_ids = BTreeSet::new();
-        for group in event.accepted_transaction_ids.iter() {
-            ensure!(
-                added.contains(&group.accepting_block_hash),
-                "acceptance is outside added chain blocks"
-            );
-            for id in &group.accepted_transaction_ids {
-                ensure!(
-                    accepted_ids.insert(*id),
-                    "duplicate accepted transaction in notification"
-                );
-            }
-        }
+        validate_change(event, 2 * 1024 * 1024)?;
         let mut observed: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
         for hash in event
             .removed_chain_block_hashes

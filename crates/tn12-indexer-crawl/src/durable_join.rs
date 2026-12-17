@@ -39,6 +39,8 @@ pub struct DurableJoin {
     used: usize,
     limit: usize,
     evicted: bool,
+    spilled: BTreeMap<String, crate::preparation_spool::Record>,
+    spool: Option<crate::preparation_spool::Records>,
 }
 
 impl DurableJoin {
@@ -55,7 +57,64 @@ impl DurableJoin {
             used: 0,
             limit,
             evicted: false,
+            spilled: BTreeMap::new(),
+            spool: None,
         })
+    }
+
+    pub fn new_spooled(limit: usize) -> Result<Self> {
+        let mut cache = Self::new(limit)?;
+        cache.spool = Some(crate::preparation_spool::Records::new()?);
+        Ok(cache)
+    }
+
+    /// Stream one verified acceptance at a time; the caller owns durable staging.
+    pub fn resolve_spooled(
+        &self,
+        groups: &[RpcAcceptedTransactionIds],
+        mut emit: impl FnMut(RestTransaction) -> Result<()>,
+    ) -> Result<()> {
+        let records = self
+            .spool
+            .as_ref()
+            .context("missing disk preparation store")?;
+        for group in groups {
+            let hash = group.accepting_block_hash.to_string();
+            let block = self
+                .blocks
+                .get(&hash)
+                .context("accepting block coordinates missing")?;
+            for id in &group.accepted_transaction_ids {
+                let key = id.to_string();
+                let record = self
+                    .spilled
+                    .get(&key)
+                    .context("accepted transaction body missing")?;
+                let mut tx: RestTransaction = records.read(*record)?;
+                ensure!(
+                    tx.transaction_id == key,
+                    "spooled transaction identity mismatch"
+                );
+                tx.is_accepted = true;
+                tx.accepting_block_hash = Some(hash.clone());
+                tx.accepting_block_blue_score = Some(block.blue_score);
+                tx.accepting_block_time = Some(block.timestamp);
+                for input in &mut tx.inputs {
+                    if let Some(record) = self.spilled.get(&input.previous_outpoint_hash) {
+                        let parent: RestTransaction = records.read(*record)?;
+                        ensure!(
+                            parent.transaction_id == input.previous_outpoint_hash,
+                            "spooled parent identity mismatch"
+                        );
+                        if let Some(output) = crate::cached_prevout::compatible(input, &parent) {
+                            crate::cached_prevout::hydrate(input, output);
+                        }
+                    }
+                }
+                emit(tx)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn charged_bytes(&self) -> usize {
@@ -132,7 +191,18 @@ impl DurableJoin {
     fn remember_transaction(&mut self, tx: RestTransaction) -> Result<()> {
         // A transaction can appear in many DAG blocks. Repeated bodies do not
         // allocate a second FIFO key or let duplicate traffic grow the cache.
-        if self.transactions.contains_key(&tx.transaction_id) {
+        if self.transactions.contains_key(&tx.transaction_id)
+            || self.spilled.contains_key(&tx.transaction_id)
+        {
+            return Ok(());
+        }
+        if self.spool.is_some() {
+            // Fixed-size offset and two owned hash keys; body allocations live on disk.
+            self.reserve(512)?;
+            let record = self.spool.as_mut().unwrap().append(&tx)?;
+            let id = tx.transaction_id;
+            self.spilled.insert(id.clone(), record);
+            self.push_order(Key::Transaction(id))?;
             return Ok(());
         }
         let cost = transaction_bytes(&tx)
@@ -169,11 +239,15 @@ impl DurableJoin {
                 .1
             {
                 Key::Transaction(id) => {
-                    let (_, charge) = self
-                        .transactions
-                        .remove(&id)
-                        .context("missing cached body")?;
-                    self.used -= charge;
+                    if self.spilled.remove(&id).is_some() {
+                        self.used -= 512;
+                    } else {
+                        let (_, charge) = self
+                            .transactions
+                            .remove(&id)
+                            .context("missing cached body")?;
+                        self.used -= charge;
+                    }
                 }
                 Key::Block(hash) => {
                     ensure!(self.blocks.remove(&hash).is_some(), "missing cached block");

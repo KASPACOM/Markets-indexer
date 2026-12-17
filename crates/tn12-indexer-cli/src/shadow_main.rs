@@ -1,5 +1,6 @@
 //! Isolated V2 runtime. No source URL or database defaults can target V1.
 mod split_runtime;
+mod staged_steps;
 mod direct_sync;
 mod split_repair;
 mod independent_history;
@@ -764,6 +765,7 @@ async fn cycle(
         match prepared {
             Some(mut plan) => {direct_sync::reconcile_prepared(pool,&mut plan).await?;Some(plan)},
             None if !ready || advertised != direct_sync_enabled => Some(tn12_indexer_crawl::shadow_source::ShadowPlan {
+                spooled: None,
                 target: ChainAnchor {
                     network: network.into(),
                     block_hash: hex::encode(&hash),
@@ -797,16 +799,18 @@ async fn cycle(
         id
     } else {
         let prepared = prepared.context("missing prepared shadow plan")?;
-        sqlx::query_scalar(
+        let id = sqlx::query_scalar(
             "SELECT shadow_v2.begin_plan($1,$2,$3,$4,ARRAY['ingestor','projection'],$5)",
         )
         .bind(epoch)
         .bind(&hash)
         .bind(hex::decode(&prepared.target.block_hash)?)
         .bind(i64::try_from(prepared.target.blue_score)?)
-        .bind(prepared.steps)
+        .bind(&prepared.steps)
         .fetch_one(&mut *coordination)
-        .await?
+        .await?;
+        staged_steps::append(&mut coordination, epoch, id, &prepared).await?;
+        id
     };
     if active.is_some() {
         let validated: bool = sqlx::query_scalar("SELECT source_validated FROM shadow_v2.control")

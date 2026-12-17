@@ -70,7 +70,7 @@ impl PreparedWindows {
                     };
                     tracing::info!(
                         elapsed_ms = started.elapsed().as_millis() as u64,
-                        steps = plan.steps.as_array().map_or(0, Vec::len),
+                        steps = plan.step_count(),
                         "split source prepared"
                     );
                     if let Some(epoch) = source.observed_reorg_epoch() {

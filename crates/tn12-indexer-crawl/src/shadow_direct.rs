@@ -170,11 +170,16 @@ impl ShadowSource {
             !steps.iter().any(|s| s["kind"] == "remove"),
             "direct proof contains a reorg"
         );
-        let evidence = steps
-            .iter()
-            .find(|s| s["kind"] == "apply" && s["evidence"]["transaction_id"] == txid)
-            .context("requested transaction missing from node acceptance group")?;
-        let body: RestTransaction = serde_json::from_value(evidence["evidence"].clone())?;
+        let mut body = None;
+        plan.visit_steps(|step| {
+            if step["kind"] == "apply" && step["evidence"]["transaction_id"] == txid {
+                body = Some(serde_json::from_value::<RestTransaction>(
+                    step["evidence"].clone(),
+                )?);
+            }
+            Ok(())
+        })?;
+        let body = body.context("requested transaction missing from node acceptance group")?;
         ensure!(
             body.is_accepted && body.accepting_block_hash.as_deref() == Some(hash.as_str()),
             "direct acceptance body mismatch"

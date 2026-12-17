@@ -151,10 +151,43 @@ pub struct ShadowSource {
     budget: Arc<AtomicUsize>,
     serving_coordination: Option<sqlx::PgPool>,
     invalidation_epoch: Option<i64>,
+    spooling: bool,
 }
 pub struct ShadowPlan {
     pub target: ChainAnchor,
     pub steps: Value,
+    pub spooled: Option<crate::preparation_spool::StepSpool>,
+}
+
+impl ShadowPlan {
+    pub fn step_count(&self) -> usize {
+        self.steps.as_array().map_or(0, Vec::len) + self.spooled.as_ref().map_or(0, |s| s.len())
+    }
+    pub fn visit_steps(&self, mut visit: impl FnMut(&Value) -> Result<()>) -> Result<()> {
+        for step in self.steps.as_array().context("missing plan prefix")? {
+            visit(step)?;
+        }
+        if let Some(spool) = &self.spooled {
+            for page in spool.pages() {
+                for step in page?.as_array().context("missing spooled page")? {
+                    visit(step)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn preparation_overflow(error: &anyhow::Error) -> bool {
+    error.is::<WindowCacheEvicted>()
+        || error.is::<WindowBodyBudgetExceeded>()
+        || error.chain().any(|e| {
+            let text = e.to_string();
+            text == "shadow prepared plan exceeds budget"
+                || text.starts_with("joined effect exceeds budget")
+                || text.starts_with("event metadata exceeds preparation budget")
+                || text.contains("live recovery intent exceeds 32 MiB")
+        })
 }
 
 // Count scheduled bodies, not just completed fetches. Admission happens before
@@ -187,8 +220,21 @@ impl Hydration {
         event: &VirtualChainChangedNotification,
         anchor: &RpcBlock,
     ) -> Result<Self> {
+        Self::new_mode(limit, event, anchor, false)
+    }
+
+    fn new_mode(
+        limit: usize,
+        event: &VirtualChainChangedNotification,
+        anchor: &RpcBlock,
+        spool: bool,
+    ) -> Result<Self> {
         let mut state = Self {
-            cache: DurableJoin::new(limit)?,
+            cache: if spool {
+                DurableJoin::new_spooled(limit)?
+            } else {
+                DurableJoin::new(limit)?
+            },
             queue: VecDeque::new(),
             scheduled: BTreeSet::from([anchor.header.hash]),
             headers: BTreeMap::new(),
@@ -427,6 +473,7 @@ impl ShadowSource {
             budget: Arc::new(AtomicUsize::new(0)),
             serving_coordination: None,
             invalidation_epoch: None,
+            spooling: false,
         };
         let info: Serializable<GetServerInfoResponse> = source
             .call(
@@ -438,7 +485,10 @@ impl ShadowSource {
             info.0.network_id.to_string() == network,
             "shadow source network mismatch"
         );
-        ensure!(info.0.is_synced, "shadow source_unavailable: node is unsynced");
+        ensure!(
+            info.0.is_synced,
+            "shadow source_unavailable: node is unsynced"
+        );
         Ok(source)
     }
 
@@ -693,17 +743,14 @@ impl ShadowSource {
             "batch blocks must be 1..16"
         );
         self.invalidation_epoch = None;
+        self.spooling = false;
         let mut prefix = batch_blocks;
         loop {
             match self
                 .prepare_prefix(anchor, confirmations, prefix, cache_bytes)
                 .await
             {
-                Err(error)
-                    if (error.is::<WindowCacheEvicted>()
-                        || error.is::<WindowBodyBudgetExceeded>())
-                        && prefix > 1 =>
-                {
+                Err(error) if preparation_overflow(&error) && prefix > 1 => {
                     let smaller = prefix / 2;
                     tracing::warn!(
                         batch_blocks = prefix,
@@ -712,6 +759,10 @@ impl ShadowSource {
                         "shadow source budget reached; retrying smaller canonical prefix"
                     );
                     prefix = smaller;
+                }
+                Err(error) if preparation_overflow(&error) && !self.spooling => {
+                    tracing::warn!(reason=%error, "single canonical block requires disk-backed preparation");
+                    self.spooling = true;
                 }
                 result => return result.map(|plan| (plan, prefix)),
             }
@@ -850,7 +901,7 @@ impl ShadowSource {
         };
         let prefix: Prefix = self.network.parse::<NetworkId>()?.into();
         let hydration_started = std::time::Instant::now();
-        let mut hydration = Hydration::new(cache_bytes, &event, &anchor_block)?;
+        let mut hydration = Hydration::new_mode(cache_bytes, &event, &anchor_block, self.spooling)?;
         hydration.remember(anchor_block, &event, prefix)?;
         // Returning a socket to the idle pool as soon as its reply is decoded
         // avoids a four-request barrier. All replies still share the predecode
@@ -871,9 +922,12 @@ impl ShadowSource {
             scheduled,
             ..
         } = hydration;
-        let proof = cache
-            .prepare_contiguous_change(&self.network, anchor, &event)?
-            .context("node window lacks continuous selected-parent path or accepted bodies")?;
+        let proof = if self.spooling {
+            cache.prepare_spooled_change(&self.network, anchor, &event)?
+        } else {
+            cache.prepare_contiguous_change(&self.network, anchor, &event)?
+        }
+        .context("node window lacks continuous selected-parent path or accepted bodies")?;
         let target = proof.next_anchor().clone();
         let mut steps = Vec::new();
         for hash in &proof.event().removed {
@@ -888,6 +942,14 @@ impl ShadowSource {
             for tx in &window.transactions {
                 steps.push(json!({"kind":"apply","evidence":tx}));
             }
+        }
+        let mut spooled = None;
+        if self.spooling {
+            let mut store = crate::preparation_spool::StepSpool::new()?;
+            cache.resolve_spooled(&event.accepted_transaction_ids, |tx| {
+                store.push(&json!({"kind":"apply","evidence":tx}))
+            })?;
+            spooled = Some(store);
         }
         let steps = Value::Array(steps);
         ensure!(
@@ -905,7 +967,11 @@ impl ShadowSource {
             blocks = event.added_chain_block_hashes.len(),
             "shadow source preparation phases"
         );
-        Ok(Some(ShadowPlan { target, steps }))
+        Ok(Some(ShadowPlan {
+            target,
+            steps,
+            spooled,
+        }))
     }
 }
 
@@ -1019,30 +1085,41 @@ mod tests {
     }
     #[tokio::test]
     async fn handshake_distinguishes_unsynced_source_from_wrong_network() {
-        for (network,synced,expected) in [
-            ("testnet-10",false,"source_unavailable"),
-            ("mainnet",true,"network mismatch"),
-            ("mainnet",false,"network mismatch"),
+        for (network, synced, expected) in [
+            ("testnet-10", false, "source_unavailable"),
+            ("mainnet", true, "network mismatch"),
+            ("mainnet", false, "network mismatch"),
         ] {
-            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url=format!("ws://{}",listener.local_addr().unwrap());
-            let task=tokio::spawn(async move {
-                let (stream,_)=listener.accept().await.unwrap();
-                let mut socket=tokio_tungstenite::accept_async(stream).await.unwrap();
-                let Message::Binary(bytes)=socket.next().await.unwrap().unwrap() else { panic!("expected RPC request") };
-                let mut wire=bytes.as_slice();
-                let header=BorshReqHeader::<RpcApiOps,u64>::deserialize(&mut wire).unwrap();
-                assert_eq!(header.op,RpcApiOps::GetServerInfo);
-                let mut status=info(network);
-                status.is_synced=synced;
-                socket.send(Message::Binary(response(header.id.unwrap(),header.op,Serializable(status)))).await.unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() else {
+                    panic!("expected RPC request")
+                };
+                let mut wire = bytes.as_slice();
+                let header = BorshReqHeader::<RpcApiOps, u64>::deserialize(&mut wire).unwrap();
+                assert_eq!(header.op, RpcApiOps::GetServerInfo);
+                let mut status = info(network);
+                status.is_synced = synced;
+                socket
+                    .send(Message::Binary(response(
+                        header.id.unwrap(),
+                        header.op,
+                        Serializable(status),
+                    )))
+                    .await
+                    .unwrap();
             });
-            let error=match ShadowSource::connect(&url,"testnet-10").await {
-                Ok(_)=>panic!("invalid source was accepted"),
-                Err(error)=>format!("{error:#}"),
+            let error = match ShadowSource::connect(&url, "testnet-10").await {
+                Ok(_) => panic!("invalid source was accepted"),
+                Err(error) => format!("{error:#}"),
             };
-            assert!(error.contains(expected),"{error}");
-            if network=="testnet-10" { assert!(!error.contains("mismatch")); }
+            assert!(error.contains(expected), "{error}");
+            if network == "testnet-10" {
+                assert!(!error.contains("mismatch"));
+            }
             task.await.unwrap();
         }
     }
@@ -1540,25 +1617,31 @@ mod tests {
     }
     #[tokio::test]
     async fn retained_history_with_pruned_header_still_verifies_current_outputs() {
-        let (url, task)=node_with_options("testnet-10",false,true).await;
-        let mut source=ShadowSource::connect(&url,"testnet-10").await.unwrap();
-        let (output,_)=current_fixture(8);
-        let mut body=tn12_indexer_core::RestTransaction {
-            transaction_id:output.txid,
-            is_accepted:true,
+        let (url, task) = node_with_options("testnet-10", false, true).await;
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        let (output, _) = current_fixture(8);
+        let mut body = tn12_indexer_core::RestTransaction {
+            transaction_id: output.txid,
+            is_accepted: true,
             // The mock has no header 42 and panics if it is requested.
-            accepting_block_hash:Some(hash(42).to_string()),
-            accepting_block_blue_score:Some(1),
-            outputs:vec![tn12_indexer_core::RestTxOutput {
-                index:0, amount:output.amount, script_public_key:output.script_public_key,
-                covenant_id:Some(output.covenant_id), ..Default::default()
-            }], ..Default::default()
+            accepting_block_hash: Some(hash(42).to_string()),
+            accepting_block_blue_score: Some(1),
+            outputs: vec![tn12_indexer_core::RestTxOutput {
+                index: 0,
+                amount: output.amount,
+                script_public_key: output.script_public_key,
+                covenant_id: Some(output.covenant_id),
+                ..Default::default()
+            }],
+            ..Default::default()
         };
         source.verify_history_outputs(&body).await.unwrap();
-        body.outputs[0].amount+=1;
-        assert!(source.verify_history_outputs(&body).await.is_err(),"current output verification remains mandatory");
+        body.outputs[0].amount += 1;
+        assert!(
+            source.verify_history_outputs(&body).await.is_err(),
+            "current output verification remains mandatory"
+        );
         drop(source);
         task.await.unwrap();
     }
-
 }
