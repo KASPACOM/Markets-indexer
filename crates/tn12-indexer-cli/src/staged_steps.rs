@@ -161,6 +161,15 @@ mod tests {
             steps: json!([{ "kind":"anchor", "evidence":{"hash":"11".repeat(32),"score":20,"time":2000,"daa":20,"parents":[]} }]),
             spooled: Some(spool),
         };
+        sqlx::raw_sql("CREATE FUNCTION reject_later_page() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.ordinal>=128 THEN RAISE EXCEPTION 'injected later page failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_later_page BEFORE INSERT ON shadow_v2.steps FOR EACH ROW EXECUTE FUNCTION reject_later_page();").execute(&pool).await.unwrap();
+        let mut failed=pool.begin().await.unwrap();
+        let e:i64=sqlx::query_scalar("SELECT shadow_v2.acquire('failed-page')").fetch_one(&mut *failed).await.unwrap();
+        let error=begin(&mut failed,e,&[0;32],&source,None,false).await.unwrap_err();
+        assert!(format!("{error:#}").contains("injected later page failure"));
+        failed.rollback().await.unwrap();
+        let clean:(i64,i64,Option<i64>,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM shadow_v2.plans),(SELECT count(*) FROM shadow_v2.steps),active_plan,retained_bytes FROM shadow_v2.control").fetch_one(&pool).await.unwrap();
+        assert_eq!(clean,(0,0,None,0));
+        sqlx::query("DROP TRIGGER reject_later_page ON shadow_v2.steps").execute(&pool).await.unwrap();
         for commit in [false, true] {
             let mut tx = pool.begin().await.unwrap();
             let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('test')")

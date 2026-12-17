@@ -1035,32 +1035,53 @@ mod tests {
     async fn shadow_wire_reservation_survives_production_reply_queue() {
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("ws://{}",listener.local_addr().unwrap());
+        let queued=Arc::new(tokio::sync::Notify::new());
+        let release=Arc::new(tokio::sync::Semaphore::new(0));
+        let signal=queued.clone();let gate=release.clone();
         let server=tokio::spawn(async move {
-            let (stream,_)=listener.accept().await.unwrap();
-            let mut socket=tokio_tungstenite::accept_async(stream).await.unwrap();
-            for _ in 0..2 {
-                let Message::Binary(bytes)=socket.next().await.unwrap().unwrap() else {panic!("expected RPC request")};
-                let mut wire=bytes.as_slice();
-                let h=BorshReqHeader::<RpcApiOps,u64>::deserialize(&mut wire).unwrap();
-                let reply=match h.op {
-                    RpcApiOps::GetServerInfo=>response(h.id.unwrap(),h.op,Serializable(info("testnet-10"))),
-                    RpcApiOps::GetBlock=>response(h.id.unwrap(),h.op,Serializable(GetBlockResponse { block: block(8) })),
-                    _=>panic!("unexpected RPC")
-                };
-                socket.send(Message::Binary(reply)).await.unwrap();
+            let mut peers=tokio::task::JoinSet::new();
+            loop {
+                let (stream,_)=listener.accept().await.unwrap();
+                let signal=signal.clone();let gate=gate.clone();
+                peers.spawn(async move {
+                    let mut socket=tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Binary(bytes)))=socket.next().await {
+                        let mut wire=bytes.as_slice();
+                        let h=BorshReqHeader::<RpcApiOps,u64>::deserialize(&mut wire).unwrap();
+                        let reply=match h.op {
+                            RpcApiOps::GetServerInfo=>response(h.id.unwrap(),h.op,Serializable(info("testnet-10"))),
+                            RpcApiOps::GetBlock=>{
+                                let req=Serializable::<GetBlockRequest>::try_from_slice(wire).unwrap().0;
+                                let n=(8..=10).find(|n|hash(*n)==req.hash).unwrap();
+                                if n==10 {signal.notify_one();}
+                                if n!=9 {gate.acquire().await.unwrap().forget();}
+                                response(h.id.unwrap(),h.op,Serializable(GetBlockResponse{block:block(n)}))
+                            },
+                            _=>panic!("unexpected RPC")
+                        };
+                        if socket.send(Message::Binary(reply)).await.is_err(){break;}
+                    }
+                });
             }
         });
-        let mut source=ShadowSource::connect(&url,"testnet-10").await.unwrap();
-        source.spooling=true;source.budget.store(0,Ordering::Relaxed);
-        let reply=source.block_reserved(&hash(8).to_string()).await.unwrap();
-        let charge=source.budget.load(Ordering::Relaxed);
-        assert!(charge>0);assert!(reply.1.is_some());
-        let mut queue=std::collections::BTreeMap::new();queue.insert(1,reply);
-        assert_eq!(source.budget.load(Ordering::Relaxed),charge);
-        let held=queue.remove(&1).unwrap();
-        assert_eq!(source.budget.load(Ordering::Relaxed),charge);
-        drop(held);assert_eq!(source.budget.load(Ordering::Relaxed),0);
-        server.await.unwrap();
+        let mut first=ShadowSource::connect(&url,"testnet-10").await.unwrap();
+        let mut second=ShadowSource::connect(&url,"testnet-10").await.unwrap();
+        first.spooling=true;second.spooling=true;second.budget=first.budget.clone();
+        let budget=first.budget.clone();
+        let event=VirtualChainChangedNotification{removed_chain_block_hashes:vec![].into(),added_chain_block_hashes:vec![].into(),accepted_transaction_ids:vec![].into()};
+        let mut hydration=Hydration::new_mode(JOIN_CACHE_BYTES,&event,&block(1),true).unwrap();
+        hydration.queue=VecDeque::from([hash(8),hash(9),hash(10)]);
+        let observe=async {
+            queued.notified().await; // Request 10 proves reply 9 entered Hydration's ready queue.
+            assert!(budget.load(Ordering::Relaxed)>0,"queued out-of-order reply lost its reservation");
+            release.add_permits(2);
+        };
+        let result=tokio::time::timeout(Duration::from_secs(5),async {
+            let (f,())=tokio::join!(hydration.fetch(vec![&mut first,&mut second],&event,Prefix::Testnet),observe);f
+        }).await;
+        server.abort();
+        result.unwrap().unwrap();
+        assert_eq!(budget.load(Ordering::Relaxed),0);
     }
     use super::*;
     use workflow_rpc::messages::borsh::BorshServerMessageHeader;

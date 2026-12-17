@@ -227,7 +227,7 @@ mod tests {
         assert_eq!(metadata["target_score"],20);
         assert_eq!(digest,expected.finalize().to_vec());
         let mut ordinal=0;
-        plan.visit_steps(|s| { assert_eq!(s["evidence"]["ordinal"],ordinal);ordinal+=1;Ok(()) }).unwrap();
+        plan.visit_steps(|s| { assert_eq!(s,&serde_json::json!({"kind":"apply","evidence":{"ordinal":ordinal,"payload":"a".repeat(250_000)}}));ordinal+=1;Ok(()) }).unwrap();
         assert_eq!(ordinal,300);
         assert_eq!(plan.step_count(),300);
     }
@@ -261,6 +261,7 @@ mod tests {
         assert!(row.len()>2*evidence_limit);
         std::fs::write(&fixture.0,header()+&row+"]}").unwrap();
         let (_,plan,_)=load(&fixture.0).unwrap();assert_eq!(plan.step_count(),1);
+        plan.visit_steps(|s| {assert_eq!(s,&serde_json::json!({"kind":"apply","evidence":{"payload":"é".repeat((evidence_limit-15)/2)}}));Ok(())}).unwrap();
     }
 
 }

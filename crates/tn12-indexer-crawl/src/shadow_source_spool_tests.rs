@@ -134,6 +134,8 @@ async fn dense_spool_fixture(
                 step["evidence"]["accepting_block_hash"],
                 hash(2).to_string()
             );
+            assert_eq!(step["kind"],"apply");
+            assert_eq!(step["evidence"]["payload"],"ab".repeat(payload_bytes));
             assert_eq!(step["evidence"]["is_accepted"], true);
             assert_eq!(step["evidence"]["accepting_block_blue_score"], 2);
             assert_eq!(step["evidence"]["accepting_block_time"], 2000);
