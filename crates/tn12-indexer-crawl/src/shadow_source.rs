@@ -1317,7 +1317,7 @@ mod tests {
         removal_fences_before_failure(pool, REMOVAL_BLOCKS + 1).await;
     }
 
-    async fn removal_fences_before_failure(pool: sqlx::PgPool, removals: u8) {
+    async fn removal_fences_before_failure(pool: sqlx::PgPool, removals: usize) {
         sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(ready boolean,invalidation_pending boolean,reorg_epoch bigint); INSERT INTO shadow_v2.serving VALUES(true,false,0)")
             .execute(&pool).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1344,7 +1344,9 @@ mod tests {
                         id,
                         op,
                         Serializable(GetVirtualChainFromBlockResponse::new(
-                            (1..=removals).map(hash).collect(),
+                            (1..=removals)
+                                .map(|n| format!("{n:064x}").parse::<RpcHash>().unwrap())
+                                .collect(),
                             vec![hash(2)],
                             vec![],
                         )),
