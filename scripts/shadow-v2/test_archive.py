@@ -97,6 +97,28 @@ class Archives(unittest.TestCase):
         m=json.loads((directory/'manifest.json').read_text())
         path=directory/m['plans'][0]['file']
         self.assertGreater(path.stat().st_size,64*1024*1024)
+        # Parse one exported record at a time; order and identity must survive export.
+        with path.open() as f:
+            buffer = ''
+            while ',"steps":[' not in buffer:
+                chunk=f.read(65536);self.assertTrue(chunk)
+                buffer += chunk
+            buffer=buffer.split(',"steps":[',1)[1]
+            decoder=json.JSONDecoder()
+            for ordinal in range(300):
+                buffer=buffer.lstrip()
+                if ordinal:
+                    self.assertTrue(buffer.startswith(','));buffer=buffer[1:].lstrip()
+                while True:
+                    try:
+                        step,end=decoder.raw_decode(buffer)
+                        break
+                    except json.JSONDecodeError:
+                        chunk=f.read(65536);self.assertTrue(chunk)
+                        buffer+=chunk
+                self.assertEqual(step,{'kind':'apply','evidence':{'ordinal':ordinal,'payload':'a'*240000}})
+                buffer=buffer[end:]
+            self.assertEqual((buffer+f.read()).strip(),']}')
         # The receipt matches the historical hash without loading the file.
         expected=hashlib.blake2b(digest_size=32)
         with path.open('rb') as f:
