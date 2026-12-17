@@ -1040,7 +1040,7 @@ mod tests {
                 let h=BorshReqHeader::<RpcApiOps,u64>::deserialize(&mut wire).unwrap();
                 let reply=match h.op {
                     RpcApiOps::GetServerInfo=>response(h.id.unwrap(),h.op,Serializable(info("testnet-10"))),
-                    RpcApiOps::GetBlock=>response(h.id.unwrap(),h.op,Serializable(GetBlockResponse::new(block(8)))),
+                    RpcApiOps::GetBlock=>response(h.id.unwrap(),h.op,Serializable(GetBlockResponse { block: block(8) })),
                     _=>panic!("unexpected RPC")
                 };
                 socket.send(Message::Binary(reply)).await.unwrap();
