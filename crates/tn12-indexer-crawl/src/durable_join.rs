@@ -406,10 +406,11 @@ mod tests {
         let a = tx(1);
         let id = a.transaction_id.clone();
         cache.remember_transaction(a).unwrap();
-        let event = vec![group(vec![id; 100_000])];
+        let repeats = JOIN_EFFECT_BYTES / (transaction_bytes(&cache.transactions[&id].0) + 128) + 1;
+        let event = vec![group(vec![id; repeats])];
         assert!(cache
             .resolve(&event)
-            .unwrap_err()
+            .err().expect("effect overflow must fail before cloning")
             .to_string()
             .contains("exceeds budget"));
     }
@@ -471,7 +472,7 @@ mod tests {
         cache.remember_transaction(child).unwrap();
         assert!(cache
             .resolve(&[group(vec![id; JOIN_EFFECT_BYTES / (64 * 1024) + 1])])
-            .unwrap_err()
+            .err().expect("effect overflow must fail before cloning")
             .to_string()
             .contains("exceeds budget"));
     }
