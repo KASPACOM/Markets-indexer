@@ -10,11 +10,11 @@
   "crates/tn12-indexer-cli/src/shadow_main.rs": "eb9b1c5e3b58c0f4e3dca43b4341904390a7c1cc71c7fc5a32b73559de17b528",
   "crates/tn12-indexer-cli/tests/shadow_replay.rs": "d6720caaac5fcfbbec25dfc22b31b49756a1ce07ec7c63d59dca23df4aec3549",
   "crates/tn12-indexer-crawl/src/bounded_notification.rs": "6eb2451f329abff5c54f1a29894845f5e64b980c489764ffb5d2e7e291096f14",
-  "crates/tn12-indexer-crawl/src/durable_event.rs": "3939c90ce94436fa2a6b9fe6591e5a7b8e6d92ed92c0cf0c4719b9277921903d",
-  "crates/tn12-indexer-crawl/src/durable_join.rs": "a9b1c043d9d88cfbef0318f113862774c0de90a7bfe77d84f9a50fbfd3bc8b6c",
+  "crates/tn12-indexer-crawl/src/durable_event.rs": "6d7c4da8426196ec44f7cc964ceacd803753a9d487796a7eb1441d3326bbcade",
+  "crates/tn12-indexer-crawl/src/durable_join.rs": "c1fabb5a1e928669ff109ff8ae297ae66b71a7fff22b45117eb7136617274c0d",
   "crates/tn12-indexer-crawl/src/lib.rs": "190cf84eb462c7eaaf5406f2ab120b1da92f1ca896e3bf2bb7a1d6b01d5a72ea",
   "crates/tn12-indexer-crawl/src/rpc/rest.rs": "1594cac94d85ed5e3521f802899536eceaf5f1093b6745cba500e2b20d110fc9",
-  "crates/tn12-indexer-crawl/src/shadow_source.rs": "236c4d499f32636a0322d1d37ae34d917e9e71ddeaf77bbebd3c8e4b5ed61240",
+  "crates/tn12-indexer-crawl/src/shadow_source.rs": "3a9930cdd85d058a17dc2f1127a1544e336ede2f05c9cab7b476a0499f60c4d0",
   "crates/tn12-indexer-db/shadow-migrations/001_coordination.sql": "5e0c3e3fab3c91d9374c62854c1b4e91072e3320f4304b3cafab704dca9b6ec4",
   "crates/tn12-indexer-db/src/persist.rs": "49f9a0d7a71ec67293077dce0a8cc221fcb13aba23884b7f70165c767fdb5b00",
   "crates/tn12-indexer-db/src/persist/deferred_decode.rs": "2217ec38e97637ef3f6a3cd80fe853be20db75538f80d10efa0eba50bb5c10d1",
@@ -32,5 +32,6 @@
   "scripts/shadow-v2/test_coordination.py": "16f8001f578605a3aed3ef764d1761199bff854091a18e725f65dc05e5d6f935",
   "scripts/shadow-v2/test_snapshot.py": "1924f046fca4d093be0a54a7618477f4bb8b9d8dc52bea1d9545d20dd23aa394",
   "crates/tn12-indexer-crawl/Cargo.toml": "f348b2fbf793c2459c0c60ef1a884460bcd3ffc9b20d0fd03919bfa18dfa9507",
-  "crates/tn12-indexer-crawl/src/durable_continuity.rs": "52a2b0b470d8a530edbbeb22ace6f68146044fba1222cbeb5ee342dbb537a06c"
+  "crates/tn12-indexer-crawl/src/durable_continuity.rs": "52a2b0b470d8a530edbbeb22ace6f68146044fba1222cbeb5ee342dbb537a06c",
+  "crates/tn12-indexer-crawl/src/live_recovery.rs": "cbd4316ba48548737c701418ba37818cac1d3d24adf392b51be79cc64200df07"
 }
