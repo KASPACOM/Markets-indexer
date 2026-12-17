@@ -74,13 +74,13 @@ mod adaptive {
                         b.verbose_data.as_mut().unwrap().hash = request.0.hash;
                         let n = n.unwrap_or(20);
                         if matches!(case, Case::BodyBudget) && (n == 2 || n == 3) {
-                            b.verbose_data.as_mut().unwrap().merge_set_blues_hashes = (0..130)
-                                .map(|i| body_hash(u16::from(n) * 1000 + i))
-                                .collect();
+                            b.verbose_data.as_mut().unwrap().merge_set_blues_hashes =
+                                (0..(FETCH_BLOCKS / 2 + 2) as u16)
+                                    .map(|i| body_hash(u16::from(n) * 10000 + i)).collect();
                         }
                         if matches!(case, Case::SingleBodyBudget) && n == 2 {
                             b.verbose_data.as_mut().unwrap().merge_set_blues_hashes =
-                                (0..256).map(body_hash).collect();
+                                (0..FETCH_BLOCKS as u16).map(body_hash).collect();
                         }
                         if (matches!(case, Case::Reorg) && n == 3)
                             || (matches!(case, Case::WrongLink) && n == 2)

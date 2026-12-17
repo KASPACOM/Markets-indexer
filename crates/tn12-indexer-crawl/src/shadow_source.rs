@@ -34,8 +34,10 @@ use workflow_serializer::prelude::Serializable;
 // Accepted-ID replies can exceed 8 MiB before local prefix truncation.
 // Keep a hard transport limit as well as the cumulative fetch budget.
 const FRAME_BYTES: usize = crate::bounded_notification::SHADOW_CHAIN_FRAME_BYTES;
-const FETCH_BYTES: usize = 64 * 1024 * 1024;
-const FETCH_BLOCKS: usize = 256;
+const FETCH_BYTES: usize = 256 * 1024 * 1024;
+const FETCH_BLOCKS: usize = 2048;
+const REMOVAL_BLOCKS: usize = 2048;
+const PLAN_BYTES: usize = 256 * 1024 * 1024;
 const CURRENT_ADDRESSES: usize = 256;
 static SHADOW_DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -828,7 +830,7 @@ impl ShadowSource {
             self.invalidate_serving().await?;
         }
         ensure!(
-            self.spooling || preview.0.removed_chain_block_hashes.len() <= 128,
+            self.spooling || preview.0.removed_chain_block_hashes.len() <= REMOVAL_BLOCKS,
             "shadow removal window block budget exceeded"
         );
         if preview.0.added_chain_block_hashes.is_empty() {
@@ -909,7 +911,7 @@ impl ShadowSource {
             return Ok(None);
         }
         ensure!(
-            self.spooling || r.removed_chain_block_hashes.len() <= 128,
+            self.spooling || r.removed_chain_block_hashes.len() <= REMOVAL_BLOCKS,
             "shadow removal window block budget exceeded"
         );
         // Every addition needs an explicit acceptance group, including empty ones.
@@ -984,7 +986,7 @@ impl ShadowSource {
         }
         let steps = Value::Array(steps);
         ensure!(
-            serde_json::to_vec(&steps)?.len() <= 32 * 1024 * 1024,
+            serde_json::to_vec(&steps)?.len() <= PLAN_BYTES,
             "shadow prepared plan exceeds budget"
         );
         tracing::info!(
@@ -1161,7 +1163,11 @@ mod tests {
         let mut queue = VecDeque::new();
         let mut scheduled = BTreeSet::new();
         for n in 0..FETCH_BLOCKS {
-            schedule_body(&mut queue, &mut scheduled, hash(n as u8)).unwrap();
+            schedule_body(
+                &mut queue,
+                &mut scheduled,
+                format!("{n:064x}").parse().unwrap(),
+            ).unwrap();
         }
         // Duplicates consume no additional capacity, including after dequeue.
         queue.pop_front();
@@ -1421,10 +1427,10 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn shadow_oversized_removal_fences_serving_before_budget_rejection(pool: sqlx::PgPool) {
-        removal_fences_before_failure(pool, 129).await;
+        removal_fences_before_failure(pool, REMOVAL_BLOCKS + 1).await;
     }
 
-    async fn removal_fences_before_failure(pool: sqlx::PgPool, removals: u8) {
+    async fn removal_fences_before_failure(pool: sqlx::PgPool, removals: usize) {
         sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(ready boolean,invalidation_pending boolean,reorg_epoch bigint); INSERT INTO shadow_v2.serving VALUES(true,false,0)")
             .execute(&pool).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1451,7 +1457,9 @@ mod tests {
                         id,
                         op,
                         Serializable(GetVirtualChainFromBlockResponse::new(
-                            (1..=removals).map(hash).collect(),
+                            (1..=removals)
+                                .map(|n| format!("{n:064x}").parse::<RpcHash>().unwrap())
+                                .collect(),
                             vec![hash(2)],
                             vec![],
                         )),

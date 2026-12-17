@@ -13,10 +13,10 @@ use std::collections::{BTreeMap, VecDeque};
 use tn12_indexer_core::{RestTransaction, RestTxInput, RestTxOutput};
 
 // Dense TN10 merge sets can exceed 32 MiB even for one accepting block.
-// Keep a fixed 64 MiB cache bound; effect, frame, window and process limits
+// Keep a fixed 512 MiB cache bound; effect, frame, window and process limits
 // remain independent and enforced. This is not a total-process memory bound.
-pub const JOIN_CACHE_BYTES: usize = 64 * 1024 * 1024;
-pub const JOIN_EFFECT_BYTES: usize = 16 * 1024 * 1024;
+pub const JOIN_CACHE_BYTES: usize = 512 * 1024 * 1024;
+pub const JOIN_EFFECT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockCoordinates {
@@ -465,7 +465,7 @@ mod tests {
     fn dense_single_acceptance_fits_without_eviction_and_keeps_source_order() {
         let mut cache = DurableJoin::new(JOIN_CACHE_BYTES).unwrap();
         block(&mut cache);
-        let ids: Vec<_> = (0..4000).map(|n| format!("{n:064x}")).collect();
+        let ids: Vec<_> = (0..12000).map(|n| format!("{n:064x}")).collect();
         for id in ids.iter().rev() {
             cache
                 .remember_transaction(RestTransaction {
@@ -474,7 +474,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert!(cache.charged_bytes() > 32 * 1024 * 1024);
+        assert!(cache.charged_bytes() > 64 * 1024 * 1024);
         assert!(cache.charged_bytes() <= JOIN_CACHE_BYTES);
         assert!(!cache.has_evicted());
         let ready = cache.resolve(&[group(ids.clone())]).unwrap().unwrap();
@@ -545,10 +545,11 @@ mod tests {
         let a = tx(1);
         let id = a.transaction_id.clone();
         cache.remember_transaction(a).unwrap();
-        let event = vec![group(vec![id; 100_000])];
+        let repeats = JOIN_EFFECT_BYTES / (transaction_bytes(&cache.transactions[&id].0) + 128) + 1;
+        let event = vec![group(vec![id; repeats])];
         assert!(cache
             .resolve(&event)
-            .unwrap_err()
+            .err().expect("effect overflow must fail before cloning")
             .to_string()
             .contains("exceeds budget"));
     }
@@ -674,8 +675,8 @@ mod tests {
         cache.remember_transaction(parent).unwrap();
         cache.remember_transaction(child).unwrap();
         assert!(cache
-            .resolve(&[group(vec![id; 512])])
-            .unwrap_err()
+            .resolve(&[group(vec![id; JOIN_EFFECT_BYTES / (64 * 1024) + 1])])
+            .err().expect("effect overflow must fail before cloning")
             .to_string()
             .contains("exceeds budget"));
     }
