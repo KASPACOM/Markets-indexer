@@ -1,6 +1,6 @@
 //! Prepare the complete notification before its first database effect. Missing
 //! metadata leaves the receipt pending; future cache entries never apply effects.
-use super::{BlockCoordinates, DurableJoin};
+use super::{BlockCoordinates, DurableJoin, JOIN_PLAN_BYTES};
 use crate::live_recovery::LiveWriteWindow;
 use anyhow::{ensure, Context, Result};
 use kaspa_wrpc_client::prelude::VirtualChainChangedNotification;
@@ -113,7 +113,7 @@ impl DurableJoin {
                 observed_blocks: observed,
                 window_width: Some(10),
             };
-            window.validate()?;
+            window.validate_with_serialized_limit(JOIN_PLAN_BYTES)?;
             Some(window)
         };
         let last_added = event.added_chain_block_hashes.last().map(|hash| {
@@ -139,7 +139,7 @@ mod tests {
     use kaspa_wrpc_client::prelude::RpcAcceptedTransactionIds;
     use std::sync::Arc;
     fn cache() -> DurableJoin {
-        let mut cache = DurableJoin::new(32 * 1024).unwrap();
+        let mut cache = DurableJoin::new(super::super::JOIN_CACHE_BYTES).unwrap();
         for (byte, score) in [(1, 19), (2, 18), (3, 20)] {
             let hash = format!("{byte:02x}").repeat(32);
             cache.reserve(2048).unwrap();
@@ -166,6 +166,33 @@ mod tests {
             accepted_transaction_ids: Arc::new(vec![]),
         }
     }
+    #[test]
+    fn dense_v2_window_exceeds_legacy_limit_without_skipping_validation() {
+        let mut cache = cache();
+        let ids: Vec<String> = (4..13).map(|n| format!("{n:064x}")).collect();
+        for id in &ids {
+            cache.remember_transaction(tn12_indexer_core::RestTransaction {
+                transaction_id: id.clone(),
+                payload: Some("a".repeat(4 * 1024 * 1024)),
+                ..Default::default()
+            }).unwrap();
+        }
+        let mut e = event();
+        e.accepted_transaction_ids = Arc::new(vec![RpcAcceptedTransactionIds {
+            accepting_block_hash: "03".repeat(32).parse().unwrap(),
+            accepted_transaction_ids: ids.iter().map(|id| id.parse().unwrap()).collect(),
+        }]);
+        let mut window = cache.prepare_change(&e).unwrap().unwrap().window.unwrap();
+        assert_eq!(window.transactions.iter().map(|tx| tx.transaction_id.clone())
+            .collect::<Vec<_>>(), ids);
+        // This was the nested validator that stalled production preparation.
+        assert!(window.validate().is_err());
+        window.validate_with_serialized_limit(JOIN_PLAN_BYTES).unwrap();
+        assert!(window.validate_with_serialized_limit(32 * 1024 * 1024).is_err());
+        window.transactions[0].is_accepted = false;
+        assert!(window.validate_with_serialized_limit(JOIN_PLAN_BYTES).is_err());
+    }
+
     #[test]
     fn complete_reorg_intent_precedes_effects_and_preserves_source_order() {
         let plan = cache().prepare_change(&event()).unwrap().unwrap();

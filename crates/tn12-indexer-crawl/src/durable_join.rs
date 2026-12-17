@@ -17,6 +17,7 @@ use tn12_indexer_core::{RestTransaction, RestTxInput, RestTxOutput};
 // remain independent and enforced. This is not a total-process memory bound.
 pub const JOIN_CACHE_BYTES: usize = 512 * 1024 * 1024;
 pub const JOIN_EFFECT_BYTES: usize = 128 * 1024 * 1024;
+pub const JOIN_PLAN_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockCoordinates {
