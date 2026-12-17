@@ -127,3 +127,21 @@ impl Drop for PreparedWindows {
         self.task.abort();
     }
 }
+
+#[cfg(test)]
+mod spool_release_tests {
+    use super::*;
+    #[tokio::test]
+    async fn shadow_committed_spool_release_keeps_application_slot() {
+        let slots=Arc::new(Semaphore::new(1));
+        let anchor=ChainAnchor{network:"testnet-10".into(),block_hash:"00".repeat(32),blue_score:0};
+        let mut spool=crate::preparation_spool::StepSpool::new().unwrap();
+        spool.push(&serde_json::json!({"kind":"apply","evidence":{}})).unwrap();
+        let mut window=PreparedWindow{base:anchor.clone(),plan:ShadowPlan{target:anchor,steps:serde_json::json!([]),spooled:Some(spool)},prepared_at:std::time::Instant::now(),source_epoch:0,_slot:slots.clone().acquire_owned().await.unwrap()};
+        window.release_committed_spool();
+        assert!(window.plan.spooled.is_none());
+        assert_eq!(slots.available_permits(),0);
+        drop(window);
+        assert_eq!(slots.available_permits(),1);
+    }
+}

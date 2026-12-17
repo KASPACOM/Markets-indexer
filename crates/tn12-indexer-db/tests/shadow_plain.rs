@@ -114,6 +114,7 @@ async fn plain_batch_preserves_scalar_effects_evidence_bounds_and_reorg(pool: Pg
     let scalar_time = start.elapsed();
     let expected:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM covenants),(SELECT count(*) FROM covenant_utxos),(SELECT count(*) FROM covenant_actions)").fetch_one(&pool).await.unwrap();
     let (writer, epoch, plan) = setup(&pool, &bodies).await;
+    let initial_revision = revision(&pool).await;
     let start = std::time::Instant::now();
     assert_eq!(
         writer
@@ -135,6 +136,15 @@ async fn plain_batch_preserves_scalar_effects_evidence_bounds_and_reorg(pool: Pg
         start.elapsed()
     );
     assert_eq!(progress(&pool, plan).await, (130, 130, 130));
+    let events: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT cursor,kind,encode(txid,'hex'),encode(block_hash,'hex') FROM shadow_v2.acceptance_events WHERE plan_id=$1 ORDER BY cursor"
+    ).bind(plan).fetch_all(&pool).await.unwrap();
+    let expected_events: Vec<_> = bodies.iter().enumerate().map(|(i, b)| (
+        i as i64, "accepted".to_owned(), b.transaction_id.clone(), b.accepting_block_hash.clone().unwrap()
+    )).collect();
+    assert_eq!(events, expected_events);
+    let expected_journal: Vec<_> = (1..=130).map(|i| (i, initial_revision+i, epoch, "step".to_owned())).collect();
+    assert_eq!(journal(&pool, plan).await, expected_journal);
     assert!(!writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
     assert!(writer
         .apply_shadow_plain_batch(epoch, plan, 0)

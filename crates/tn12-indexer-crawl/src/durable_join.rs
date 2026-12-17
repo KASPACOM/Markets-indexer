@@ -42,6 +42,8 @@ pub struct DurableJoin {
     evicted: bool,
     spilled: BTreeMap<String, crate::preparation_spool::Record>,
     spool: Option<crate::preparation_spool::Records>,
+    #[cfg(test)]
+    spool_parent_loads: std::sync::atomic::AtomicUsize,
 }
 
 // Parent decoding is shared across accepted children, but cannot grow with the
@@ -113,6 +115,8 @@ impl DurableJoin {
             evicted: false,
             spilled: BTreeMap::new(),
             spool: None,
+            #[cfg(test)]
+            spool_parent_loads: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -133,6 +137,8 @@ impl DurableJoin {
             .as_ref()
             .context("missing disk preparation store")?;
         let mut parents = SpoolParents::default();
+        #[cfg(test)]
+        self.spool_parent_loads.store(0, std::sync::atomic::Ordering::Relaxed);
         for group in groups {
             let hash = group.accepting_block_hash.to_string();
             let block = self
@@ -163,6 +169,8 @@ impl DurableJoin {
                 );
                 for input in &mut tx.inputs {
                     if let Some(record) = self.spilled.get(&input.previous_outpoint_hash) {
+                        #[cfg(test)]
+                        let before_loads = parents.loads;
                         let parent =
                             parents.get(&input.previous_outpoint_hash, *record, records)?;
                         if let Some(output) = crate::cached_prevout::compatible(input, parent) {
@@ -175,6 +183,8 @@ impl DurableJoin {
                             );
                             crate::cached_prevout::hydrate(input, output);
                         }
+                        #[cfg(test)]
+                        self.spool_parent_loads.fetch_add(parents.loads - before_loads, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
                 emit(tx)?;
@@ -550,7 +560,8 @@ mod tests {
         let event = vec![group(vec![id; repeats])];
         assert!(cache
             .resolve(&event)
-            .err().expect("effect overflow must fail before cloning")
+            .err()
+            .expect("effect overflow must fail before cloning")
             .to_string()
             .contains("exceeds budget"));
     }
@@ -571,6 +582,73 @@ mod tests {
             ..Default::default()
         });
         (parent, child)
+    }
+    #[test]
+    fn spooled_parent_decode_is_reused_and_hydration_is_charged_before_clone() {
+        let (parent, mut child) = family(1024 * 1024);
+        child.inputs = vec![child.inputs[0].clone(); 2];
+        let mut sibling = child.clone();
+        sibling.transaction_id = tx(3).transaction_id;
+        let mut disk = DurableJoin::new_spooled(JOIN_CACHE_BYTES).unwrap();
+        block(&mut disk);
+        disk.remember_transaction(parent.clone()).unwrap();
+        disk.remember_transaction(child.clone()).unwrap();
+        disk.remember_transaction(sibling.clone()).unwrap();
+        let mut count=0;
+        disk.resolve_spooled(&[group(vec![child.transaction_id.clone(),sibling.transaction_id])],|body| {
+            assert_eq!(body.inputs.len(),2);
+            assert!(body.inputs.iter().all(|i|i.previous_outpoint_amount==Some(17)));
+            count+=1;Ok(())
+        }).unwrap();
+        assert_eq!(count,2);
+        assert_eq!(disk.spool_parent_loads.load(std::sync::atomic::Ordering::Relaxed),1);
+        child.transaction_id=tx(4).transaction_id;
+        child.inputs=vec![child.inputs[0].clone(); JOIN_EFFECT_BYTES / (1024 * 1024) + 1];
+        disk.remember_transaction(child.clone()).unwrap();
+        let mut emitted = false;
+        let error = disk
+            .resolve_spooled(&[group(vec![child.transaction_id])], |_| {
+                emitted = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("hydration exceeds"));
+        assert!(!emitted);
+    }
+    #[test]
+    fn spooled_hydration_matches_memory_and_preserves_duplicate_provenance() {
+        let (parent, mut child) = family(1024);
+        child.block_hash = vec!["11".repeat(32)];
+        let mut disk = DurableJoin::new_spooled(JOIN_CACHE_BYTES).unwrap();
+        let mut memory = DurableJoin::new(JOIN_CACHE_BYTES).unwrap();
+        for cache in [&mut disk, &mut memory] {
+            block(cache);
+            cache.remember_transaction(child.clone()).unwrap();
+            cache.remember_transaction(parent.clone()).unwrap();
+            let mut duplicate = child.clone();
+            duplicate.block_hash = vec!["22".repeat(32)];
+            cache.remember_transaction(duplicate).unwrap();
+        }
+        let groups = vec![group(vec![
+            parent.transaction_id.clone(),
+            child.transaction_id.clone(),
+        ])];
+        let expected = memory.resolve(&groups).unwrap().unwrap();
+        let mut actual = Vec::new();
+        disk.resolve_spooled(&groups, |tx| {
+            actual.push(tx);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(actual[1].inputs[0].previous_outpoint_amount, Some(17));
+        assert_eq!(actual[1].block_hash, vec!["11".repeat(32)]);
+        assert!(disk
+            .resolve_spooled(&[group(vec![tx(3).transaction_id])], |_| Ok(()))
+            .is_err());
     }
     #[test]
     fn cached_prevouts_match_legacy_hydration_and_preserve_conflicts() {
@@ -612,7 +690,8 @@ mod tests {
         cache.remember_transaction(child).unwrap();
         assert!(cache
             .resolve(&[group(vec![id; JOIN_EFFECT_BYTES / (64 * 1024) + 1])])
-            .err().expect("effect overflow must fail before cloning")
+            .err()
+            .expect("effect overflow must fail before cloning")
             .to_string()
             .contains("exceeds budget"));
     }

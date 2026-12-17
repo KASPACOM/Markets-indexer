@@ -184,3 +184,84 @@ pub fn load(path: &Path) -> Result<(Value, ShadowPlan, Vec<u8>)> {
     };
     Ok((metadata, plan, input.inner.into_inner().digest.finalize().to_vec()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    #[test]
+    fn bytewise_parser_input_hashes_buffer_refills_and_counts_consumed_bytes() {
+        let data=vec![b'a';131073];
+        let remaining=Rc::new(Cell::new(data.len()+1));
+        let mut input=Input {inner:BufReader::with_capacity(65536,Hashed {
+            inner:std::io::Cursor::new(data.clone()),bytes:0,digest:Blake2b::<U32>::new(),updates:0,
+        }),remaining:remaining.clone()};
+        for _ in 0..data.len() {let mut byte=[0];input.read_exact(&mut byte).unwrap();assert_eq!(byte,[b'a']);}
+        assert_eq!(remaining.get(),1);
+        assert_eq!(input.inner.get_ref().updates,3);
+        assert_eq!(input.inner.into_inner().digest.finalize().to_vec(),Blake2b::<U32>::digest(&data).to_vec());
+    }
+
+    struct Fixture(std::path::PathBuf);
+    impl Fixture {
+        fn new() -> Self { Self(std::env::temp_dir().join(format!("shadow-archive-{}.json",format!("{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())))) }
+    }
+    impl Drop for Fixture { fn drop(&mut self) { let _=std::fs::remove_file(&self.0); } }
+    fn header() -> String { format!(r#"{{"format":"tn10-shadow-plan/1","network":"testnet-10","target_hash":"{}","target_score":20,"steps":["#,"11".repeat(32)) }
+    #[test]
+    fn archive_stream_large_plan_preserves_order_and_receipt() {
+        let fixture=Fixture::new();
+        let mut f=std::io::BufWriter::new(File::create(&fixture.0).unwrap());
+        let mut expected=Blake2b::<U32>::new();
+        let mut write=|bytes:&[u8]| { f.write_all(bytes).unwrap();expected.update(bytes); };
+        write(header().as_bytes());
+        for ordinal in 0..300 {
+            if ordinal>0 {write(b",");}
+            let row=serde_json::to_vec(&serde_json::json!({"kind":"apply","evidence":{"ordinal":ordinal,"payload":"a".repeat(250_000)}})).unwrap();
+            write(&row);
+        }
+        write(b"]}\n");
+        drop(write);f.flush().unwrap();
+        assert!(f.get_ref().metadata().unwrap().len()>64*1024*1024);
+        let (metadata,plan,digest)=load(&fixture.0).unwrap();
+        assert_eq!(metadata["target_score"],20);
+        assert_eq!(digest,expected.finalize().to_vec());
+        let mut ordinal=0;
+        plan.visit_steps(|s| { assert_eq!(s,&serde_json::json!({"kind":"apply","evidence":{"ordinal":ordinal,"payload":"a".repeat(250_000)}}));ordinal+=1;Ok(()) }).unwrap();
+        assert_eq!(ordinal,300);
+        assert_eq!(plan.step_count(),300);
+    }
+    #[test]
+    fn archive_stream_rejects_oversized_record_duplicate_header_and_current_import() {
+        let fixture=Fixture::new();
+        for tail in [
+            format!(r#"{{"kind":"apply","evidence":{{"payload":"{}"}}}}]}}"#,"a".repeat(RECORD_BYTES)),
+            r#"] ,"steps":[]}"#.to_owned(),
+            r#"{"kind":"current","evidence":{}}]}"#.to_owned(),
+        ] {
+            std::fs::write(&fixture.0,header()+&tail).unwrap();
+            assert!(load(&fixture.0).is_err());
+        }
+    }
+    #[test]
+    fn archive_stream_accepts_near_limit_evidence_and_legacy_unicode_escaping() {
+        let fixture=Fixture::new();
+        let evidence_limit=8*1024*1024;
+        // PostgreSQL evidence text adds a space after the colon. This evidence
+        // fits its 8 MiB limit, while the enclosing step exceeds 8 MiB.
+        let payload="a".repeat(evidence_limit-15);
+        let row=serde_json::to_string(&serde_json::json!({"kind":"apply","evidence":{"payload":payload}})).unwrap();
+        assert!(row.len()>evidence_limit);
+        std::fs::write(&fixture.0,header()+&row+"]}").unwrap();
+        let (_,plan,_)=load(&fixture.0).unwrap();assert_eq!(plan.step_count(),1);
+        drop(plan);
+        // Python's historical ensure_ascii encoding uses six bytes per two-byte character.
+        let escaped="\\u00e9".repeat((evidence_limit-15)/2);
+        let row=format!(r#"{{"kind":"apply","evidence":{{"payload":"{escaped}"}}}}"#);
+        assert!(row.len()>2*evidence_limit);
+        std::fs::write(&fixture.0,header()+&row+"]}").unwrap();
+        let (_,plan,_)=load(&fixture.0).unwrap();assert_eq!(plan.step_count(),1);
+        plan.visit_steps(|s| {assert_eq!(s,&serde_json::json!({"kind":"apply","evidence":{"payload":"é".repeat((evidence_limit-15)/2)}}));Ok(())}).unwrap();
+    }
+
+}
