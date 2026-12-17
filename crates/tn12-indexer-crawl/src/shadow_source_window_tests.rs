@@ -128,14 +128,16 @@ mod adaptive {
     }
 
     #[tokio::test]
-    async fn one_block_body_overflow_remains_bounded_and_does_not_skip() {
+    async fn one_block_body_overflow_spools_without_skipping() {
         let (url, server) = busy_node(Case::SingleBodyBudget).await;
         let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
-        let error = source.prepare_with_cache_budget(&anchor(1), 0, 16, JOIN_CACHE_BYTES)
-            .await.err().expect("oversized single block must fail closed");
-        assert!(error.to_string().contains("body hydration block budget exceeded"));
+        let plan = source.prepare_with_cache_budget(&anchor(1), 0, 16, JOIN_CACHE_BYTES)
+            .await.unwrap().expect("disk-backed single block should fit");
+        assert_eq!(plan.target, anchor(2));
+        assert!(plan.spooled.is_some());
+        assert_eq!(plan.steps.as_array().unwrap().len(),1);
         drop(source);
-        assert_eq!(server.await.unwrap(), vec![1, 1, 1, 1, 1]);
+        assert_eq!(server.await.unwrap(), vec![1; 6]);
     }
 
     fn anchor(n: u8) -> ChainAnchor {
@@ -223,7 +225,7 @@ mod adaptive {
     }
 
     #[tokio::test]
-    async fn oversized_single_addition_stays_unapplied_after_five_attempts() {
+    async fn metadata_that_exceeds_even_spool_index_budget_stays_unapplied() {
         let (url, server) = busy_node(Case::Oversized).await;
         let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
         let error = source
@@ -233,7 +235,7 @@ mod adaptive {
             .unwrap();
         assert!(error.is::<WindowCacheEvicted>());
         drop(source);
-        assert_eq!(server.await.unwrap(), vec![1; 5]);
+        assert_eq!(server.await.unwrap(), vec![1; 6]);
     }
     #[test]
     fn sizing_hint_retains_success_and_probes_growth_within_the_ceiling() {
