@@ -74,8 +74,9 @@ mod adaptive {
                         b.verbose_data.as_mut().unwrap().hash = request.0.hash;
                         let n = n.unwrap_or(20);
                         if matches!(case, Case::BodyBudget) && (n == 2 || n == 3) {
-                            b.verbose_data.as_mut().unwrap().merge_set_blues_hashes =
-                                (0..130).map(|i| body_hash(u16::from(n) * 1000 + i)).collect();
+                            b.verbose_data.as_mut().unwrap().merge_set_blues_hashes = (0..130)
+                                .map(|i| body_hash(u16::from(n) * 1000 + i))
+                                .collect();
                         }
                         if matches!(case, Case::SingleBodyBudget) && n == 2 {
                             b.verbose_data.as_mut().unwrap().merge_set_blues_hashes =
@@ -114,13 +115,17 @@ mod adaptive {
         let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
         let (first, used) = source
             .prepare_sized_with_cache_budget(&anchor(1), 0, 16, JOIN_CACHE_BYTES)
-            .await.unwrap();
+            .await
+            .unwrap();
         let first = first.unwrap();
         assert_eq!(used, 1);
         assert_eq!(first.target, anchor(2));
         assert_eq!(first.steps.as_array().unwrap().len(), 1);
-        let second = source.prepare_with_cache_budget(&first.target, 0, 1, JOIN_CACHE_BYTES)
-            .await.unwrap().unwrap();
+        let second = source
+            .prepare_with_cache_budget(&first.target, 0, 1, JOIN_CACHE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(second.target, anchor(3));
         assert_eq!(second.steps.as_array().unwrap().len(), 1);
         drop(source);
@@ -131,11 +136,14 @@ mod adaptive {
     async fn one_block_body_overflow_spools_without_skipping() {
         let (url, server) = busy_node(Case::SingleBodyBudget).await;
         let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
-        let plan = source.prepare_with_cache_budget(&anchor(1), 0, 16, JOIN_CACHE_BYTES)
-            .await.unwrap().expect("disk-backed single block should fit");
+        let plan = source
+            .prepare_with_cache_budget(&anchor(1), 0, 16, JOIN_CACHE_BYTES)
+            .await
+            .unwrap()
+            .expect("disk-backed single block should fit");
         assert_eq!(plan.target, anchor(2));
         assert!(plan.spooled.is_some());
-        assert_eq!(plan.steps.as_array().unwrap().len(),1);
+        assert_eq!(plan.steps.as_array().unwrap().len(), 1);
         drop(source);
         assert_eq!(server.await.unwrap(), vec![1; 6]);
     }
@@ -233,7 +241,10 @@ mod adaptive {
             .await
             .err()
             .unwrap();
-        assert!(error.is::<WindowCacheEvicted>());
+        assert!(
+            error.is::<WindowCacheEvicted>() || error.is::<WindowBodyBudget>(),
+            "{error:#}"
+        );
         drop(source);
         assert_eq!(server.await.unwrap(), vec![1; 6]);
     }

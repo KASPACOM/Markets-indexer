@@ -9,7 +9,7 @@ mod continuity;
 pub use continuity::ContiguousEventPlan;
 use kaspa_addresses::Prefix;
 use kaspa_wrpc_client::prelude::{RpcAcceptedTransactionIds, RpcBlock};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use tn12_indexer_core::{RestTransaction, RestTxInput, RestTxOutput};
 
 // Dense TN10 merge sets can exceed 32 MiB even for one accepting block.
@@ -41,6 +41,59 @@ pub struct DurableJoin {
     evicted: bool,
     spilled: BTreeMap<String, crate::preparation_spool::Record>,
     spool: Option<crate::preparation_spool::Records>,
+}
+
+// Parent decoding is shared across accepted children, but cannot grow with the
+// full window. Lookup is O(log N); the cached transaction retains output indexes.
+#[derive(Default)]
+struct SpoolParents {
+    values: BTreeMap<String, (RestTransaction, usize)>,
+    order: VecDeque<String>,
+    used: usize,
+    #[cfg(test)]
+    loads: usize,
+}
+impl SpoolParents {
+    fn get<'a>(
+        &'a mut self,
+        id: &str,
+        record: crate::preparation_spool::Record,
+        records: &crate::preparation_spool::Records,
+    ) -> Result<&'a RestTransaction> {
+        if !self.values.contains_key(id) {
+            let parent: RestTransaction = records.read(record)?;
+            ensure!(
+                parent.transaction_id == id,
+                "spooled parent identity mismatch"
+            );
+            let cost = transaction_bytes(&parent)
+                .checked_add(1024)
+                .context("parent charge overflow")?;
+            ensure!(
+                cost <= JOIN_EFFECT_BYTES,
+                "spooled parent exceeds per-transaction memory budget"
+            );
+            while self.used + cost > JOIN_EFFECT_BYTES {
+                let oldest = self
+                    .order
+                    .pop_front()
+                    .context("missing parent cache entry")?;
+                self.used -= self
+                    .values
+                    .remove(&oldest)
+                    .context("missing parent cache value")?
+                    .1;
+            }
+            self.used += cost;
+            self.order.push_back(id.to_owned());
+            self.values.insert(id.to_owned(), (parent, cost));
+            #[cfg(test)]
+            {
+                self.loads += 1;
+            }
+        }
+        Ok(&self.values.get(id).context("missing decoded parent")?.0)
+    }
 }
 
 impl DurableJoin {
@@ -78,6 +131,7 @@ impl DurableJoin {
             .spool
             .as_ref()
             .context("missing disk preparation store")?;
+        let mut parents = SpoolParents::default();
         for group in groups {
             let hash = group.accepting_block_hash.to_string();
             let block = self
@@ -99,14 +153,25 @@ impl DurableJoin {
                 tx.accepting_block_hash = Some(hash.clone());
                 tx.accepting_block_blue_score = Some(block.blue_score);
                 tx.accepting_block_time = Some(block.timestamp);
+                let mut charge = transaction_bytes(&tx)
+                    .checked_add(128)
+                    .context("effect charge overflow")?;
+                ensure!(
+                    charge <= JOIN_EFFECT_BYTES,
+                    "spooled transaction exceeds memory budget"
+                );
                 for input in &mut tx.inputs {
                     if let Some(record) = self.spilled.get(&input.previous_outpoint_hash) {
-                        let parent: RestTransaction = records.read(*record)?;
-                        ensure!(
-                            parent.transaction_id == input.previous_outpoint_hash,
-                            "spooled parent identity mismatch"
-                        );
-                        if let Some(output) = crate::cached_prevout::compatible(input, &parent) {
+                        let parent =
+                            parents.get(&input.previous_outpoint_hash, *record, records)?;
+                        if let Some(output) = crate::cached_prevout::compatible(input, parent) {
+                            charge = charge
+                                .checked_add(crate::cached_prevout::added_bytes(input, output))
+                                .context("prevout hydration charge overflow")?;
+                            ensure!(
+                                charge <= JOIN_EFFECT_BYTES,
+                                "spooled hydration exceeds per-transaction memory budget"
+                            );
                             crate::cached_prevout::hydrate(input, output);
                         }
                     }
