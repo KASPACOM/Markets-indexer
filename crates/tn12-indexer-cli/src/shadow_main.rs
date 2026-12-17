@@ -346,8 +346,7 @@ async fn main() -> Result<()> {
                 let mut ordinal=0i64;
                 for page in prepared_archive.spooled.as_ref().context("missing archive staging")?.pages() {
                     let page=page?;let expected=page.as_array().context("missing archive page")?;
-                    let rows:Vec<(String,Value)>=sqlx::query_as("SELECT kind,evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal>=$2 ORDER BY ordinal LIMIT $3").bind(plan).bind(ordinal).bind(i64::try_from(expected.len())?).fetch_all(&mut *tx).await?;
-                    ensure!(rows.len()==expected.len() && rows.iter().zip(expected).all(|((kind,evidence),step)| step["kind"]==*kind && step["evidence"]==*evidence),"active recovery differs from archive steps");
+                    ensure!(staged_steps::matches_page(&mut tx,plan,ordinal,&page).await?,"active recovery differs from archive steps");
                     ordinal+=i64::try_from(expected.len())?;
                 }
                 plan

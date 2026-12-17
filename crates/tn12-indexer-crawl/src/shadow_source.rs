@@ -199,6 +199,7 @@ fn preparation_overflow(error: &anyhow::Error) -> bool {
                 || text.starts_with("joined effect exceeds budget")
                 || text.starts_with("event metadata exceeds preparation budget")
                 || text.contains("live recovery intent exceeds 32 MiB")
+                || text.contains("live recovery intent exceeds serialized byte budget")
                 || text == "shadow removal window block budget exceeded"
         })
 }

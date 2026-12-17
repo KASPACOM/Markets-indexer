@@ -3,6 +3,16 @@ use anyhow::{ensure, Context, Result};
 use sqlx::{Postgres, Transaction};
 use tn12_indexer_crawl::shadow_source::ShadowPlan;
 
+/// Compare inside PostgreSQL so a mismatched stored row cannot expand the
+/// client-side page from small archive evidence into many large database rows.
+pub async fn matches_page(
+    tx: &mut Transaction<'_, Postgres>, plan: i64, ordinal: i64,
+    page: &serde_json::Value,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY p(value,n) FULL JOIN (SELECT ordinal,kind,evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal >= $2 AND ordinal < $2 + jsonb_array_length($3::jsonb)) s ON s.ordinal=$2+p.n-1 WHERE s.kind IS DISTINCT FROM p.value->>'kind' OR s.evidence IS DISTINCT FROM p.value->'evidence')")
+        .bind(plan).bind(ordinal).bind(page).fetch_one(&mut **tx).await?)
+}
+
 pub async fn begin(
     tx: &mut Transaction<'_, Postgres>,
     epoch: i64,
