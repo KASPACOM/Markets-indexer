@@ -27,7 +27,7 @@ BEGIN
         OR p_count<jsonb_array_length(p_prefix) OR p_bytes<octet_length(p_prefix::text) OR p_split IS NULL THEN
         RAISE EXCEPTION 'invalid paged plan metadata';
     END IF;
-    IF (SELECT format_version FROM shadow_v2.identity) IS DISTINCT FROM CASE WHEN p_split THEN 2 ELSE 1 END THEN
+    IF (SELECT format_version FROM shadow_v2.identity) IS DISTINCT FROM (CASE WHEN p_split THEN 2 ELSE 1 END) THEN
         RAISE EXCEPTION 'paged plan format mismatch';
     END IF;
     IF p_split THEN
