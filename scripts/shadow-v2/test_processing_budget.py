@@ -1,12 +1,13 @@
 """Raised source plans must also fit durable admission; use disposable DBs only."""
 import unittest
 import psycopg
-from test_worker_split import WorkerSplit, ROOT, H0, H1
+import test_worker_split as original
+ROOT, H0, H1 = original.ROOT, original.H0, original.H1
 
 class ProcessingBudget(unittest.TestCase):
-    setUp = WorkerSplit.setUp
-    cleanup = WorkerSplit.cleanup
-    scalar = WorkerSplit.scalar
+    setUp = original.WorkerSplit.setUp
+    cleanup = original.WorkerSplit.cleanup
+    scalar = original.WorkerSplit.scalar
 
     def install(self):
         self.c.execute((ROOT/'deploy/hetzner/processing-budget.sql').read_text())
@@ -14,8 +15,9 @@ class ProcessingBudget(unittest.TestCase):
     def test_large_plan_admitted_only_after_upgrade_and_cursor_remains_atomic(self):
         epoch = self.scalar("SELECT shadow_v2.acquire('test')")
         query = """SELECT shadow_v2.begin_canonical(%s,%s,%s,20,
-          jsonb_build_array(jsonb_build_object('kind','anchor','evidence',
-          jsonb_build_object('padding',repeat('x',65*1024*1024)))))"""
+          (SELECT jsonb_agg(jsonb_build_object('kind','anchor','evidence',
+          jsonb_build_object('padding',repeat('x',4*1024*1024))))
+          FROM generate_series(1,17)))"""
         with self.assertRaises(psycopg.errors.CheckViolation):
             self.c.execute(query,(epoch,H0,H1))
         self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))

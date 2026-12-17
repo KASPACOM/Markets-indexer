@@ -12,5 +12,9 @@ ALTER TABLE shadow_v2.plans ADD CONSTRAINT plans_step_count_check
     CHECK (step_count BETWEEN 0 AND 262144) NOT VALID;
 COMMIT;
 -- Validation scans without holding the exclusive ALTER lock over the scan.
+BEGIN;
+SET LOCAL lock_timeout='2s';
+SET LOCAL statement_timeout='30s';
 ALTER TABLE shadow_v2.plans VALIDATE CONSTRAINT plans_evidence_bytes_check;
 ALTER TABLE shadow_v2.plans VALIDATE CONSTRAINT plans_step_count_check;
+COMMIT;
