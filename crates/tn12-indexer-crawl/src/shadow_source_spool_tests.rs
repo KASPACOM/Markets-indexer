@@ -6,7 +6,7 @@ async fn dense_single_block_spools_beyond_cache_and_effect_limits_in_node_order(
 async fn effects_only_overflow_uses_spool_without_cache_eviction() {
     // 18 MB of hex payload plus ~3 MB of cache overhead fits the 64 MiB cache,
     // while resolved effects exceed the independent 16 MiB effect allowance.
-    dense_spool_fixture(300, 100, 30000).await;
+    dense_spool_fixture(300, 25, 30000).await;
 }
 async fn dense_spool_fixture(count: usize, per_body: usize, payload_bytes: usize) {
     let last_body = 2 + u8::try_from(count.div_ceil(per_body)).unwrap();
