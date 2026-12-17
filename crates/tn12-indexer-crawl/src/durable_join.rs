@@ -470,7 +470,7 @@ mod tests {
         cache.remember_transaction(parent).unwrap();
         cache.remember_transaction(child).unwrap();
         assert!(cache
-            .resolve(&[group(vec![id; 512])])
+            .resolve(&[group(vec![id; JOIN_EFFECT_BYTES / (64 * 1024) + 1])])
             .unwrap_err()
             .to_string()
             .contains("exceeds budget"));
