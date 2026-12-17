@@ -17,3 +17,19 @@ Make aggregate byte/metadata preparation failures eligible for smaller-window re
 Capture the failing node window; exercise more than 15448 accepted transactions with tiny cache/page thresholds, dependency hydration, exact ordering and duplicate suppression. Verify spool cleanup and quota errors. Test admission rollback and restart from a committed paged plan, including reorg and direct-sync reconciliation. Run hosted crawler, database and coordination suites and Copilot review before deployment.
 
 Deploy only the writer changes and its private spool mount. Verify that the exact blocked checkpoint advances, then measure node and durable checkpoint deltas over a sustained interval. Report API readiness and unresolved history separately. Check evidence headroom; general history deletion remains outside this change because dependency-safe retention is unfinished.
+
+## Measured adjacent throughput limit
+
+After the cache-headroom rollout, one completed live plan contained 2,274
+ordinary two-input/two-output transactions with declared sig-op count 2, versus
+2,243 one-input transactions. The batch predicate admitted only one input with
+count 1, so the two-input traffic used scalar persistence. Extend the existing
+public-key transfer predicate to nonempty input/output lists inside the unchanged
+4 KiB body and 128-step batch limits. Validate every input script and flatten
+every parent outpoint into the stored-covenant involvement check. Preserve all
+acceptance, pending-dependency, fencing, journal and rollback checks.
+
+Validation must cover mixed one/multiple-input scalar parity, a covenant or
+pending dependency on a later input, malformed sig-op metadata, and rollback.
+The live recovery override was restored from a one-block ceiling to the existing
+16-block adaptive ceiling on December 17; this alone did not establish catch-up.
