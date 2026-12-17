@@ -43,6 +43,11 @@ impl LiveWriteWindow {
 
     /// Reorg-only intents carry affected score windows without transactions.
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_serialized_limit(32 * 1024 * 1024)
+    }
+
+    /// V2 uses a larger bounded plan; legacy journals keep their own allowance.
+    pub(crate) fn validate_with_serialized_limit(&self, max_bytes: usize) -> Result<()> {
         anyhow::ensure!(
             !self.transactions.is_empty() || !self.observed_blocks.is_empty() || !self.unresolved_blocks.is_empty(),
             "empty live recovery intent"
@@ -103,14 +108,14 @@ impl LiveWriteWindow {
                 self.0 = self
                     .0
                     .checked_sub(bytes.len())
-                    .ok_or_else(|| std::io::Error::other("live recovery intent exceeds 32 MiB"))?;
+                    .ok_or_else(|| std::io::Error::other("live recovery intent exceeds serialized byte budget"))?;
                 Ok(bytes.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
         }
-        serde_json::to_writer(Limit(32 * 1024 * 1024), self)?;
+        serde_json::to_writer(Limit(max_bytes), self)?;
         Ok(())
     }
 }
