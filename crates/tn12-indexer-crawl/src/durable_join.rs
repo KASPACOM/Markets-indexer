@@ -506,6 +506,41 @@ mod tests {
         (parent, child)
     }
     #[test]
+    fn spooled_hydration_matches_memory_and_preserves_duplicate_provenance() {
+        let (parent, mut child) = family(1024);
+        child.block_hash = vec!["11".repeat(32)];
+        let mut disk = DurableJoin::new_spooled(JOIN_CACHE_BYTES).unwrap();
+        let mut memory = DurableJoin::new(JOIN_CACHE_BYTES).unwrap();
+        for cache in [&mut disk, &mut memory] {
+            block(cache);
+            cache.remember_transaction(child.clone()).unwrap();
+            cache.remember_transaction(parent.clone()).unwrap();
+            let mut duplicate = child.clone();
+            duplicate.block_hash = vec!["22".repeat(32)];
+            cache.remember_transaction(duplicate).unwrap();
+        }
+        let groups = vec![group(vec![
+            parent.transaction_id.clone(),
+            child.transaction_id.clone(),
+        ])];
+        let expected = memory.resolve(&groups).unwrap().unwrap();
+        let mut actual = Vec::new();
+        disk.resolve_spooled(&groups, |tx| {
+            actual.push(tx);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(actual[1].inputs[0].previous_outpoint_amount, Some(17));
+        assert_eq!(actual[1].block_hash, vec!["11".repeat(32)]);
+        assert!(disk
+            .resolve_spooled(&[group(vec![tx(3).transaction_id])], |_| Ok(()))
+            .is_err());
+    }
+    #[test]
     fn cached_prevouts_match_legacy_hydration_and_preserve_conflicts() {
         let mut cache = DurableJoin::new(JOIN_CACHE_BYTES).unwrap();
         block(&mut cache);

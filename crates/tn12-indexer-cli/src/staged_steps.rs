@@ -99,11 +99,19 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../deploy/hetzner/paged-preparation.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::raw_sql("UPDATE shadow_v2.control SET checkpoint_hash=decode(repeat('00',32),'hex'),checkpoint_score=10").execute(&pool).await.unwrap();
         let mut spool = StepSpool::new().unwrap();
         for i in 0..300 {
             spool
-                .push(&json!({"kind":"apply","evidence":{"ordinal":i}}))
+                .push(
+                    &json!({"kind":"apply","evidence":{"ordinal":i,"payload":"a".repeat(250_000)}}),
+                )
                 .unwrap();
         }
         let source = ShadowPlan {
@@ -121,8 +129,16 @@ mod tests {
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
-            let id:i64=sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,decode(repeat('00',32),'hex'),decode(repeat('11',32),'hex'),20,ARRAY['ingestor','projection'],'[]')").bind(epoch).fetch_one(&mut *tx).await.unwrap();
-            append(&mut tx, epoch, id, &source).await.unwrap();
+            let id = begin(&mut tx, epoch, &[0; 32], &source, None, false)
+                .await
+                .unwrap();
+            let charge: i64 =
+                sqlx::query_scalar("SELECT evidence_bytes FROM shadow_v2.plans WHERE id=$1")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            assert!(charge > 64 * 1024 * 1024);
             assert_eq!(
                 sqlx::query_scalar::<_, i64>(
                     "SELECT count(*) FROM shadow_v2.steps WHERE plan_id=$1"
