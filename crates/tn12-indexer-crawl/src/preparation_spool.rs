@@ -4,7 +4,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Seek, SeekFrom, Write},
+    os::unix::fs::FileExt,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -75,10 +76,8 @@ impl Records {
                     .is_some_and(|end| end <= self.bytes),
             "invalid preparation record"
         );
-        let mut file = &self.file;
-        file.seek(SeekFrom::Start(record.offset))?;
         let mut bytes = vec![0; record.length as usize];
-        file.read_exact(&mut bytes)?;
+        self.file.read_exact_at(&mut bytes, record.offset)?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 }
@@ -134,10 +133,11 @@ impl Iterator for Pages<'_> {
             let mut rows = Vec::new();
             let mut bytes = 0usize;
             while self.count < self.spool.count && rows.len() < 128 {
-                let mut file = &self.spool.records.file;
-                file.seek(SeekFrom::Start(self.offset))?;
                 let mut prefix = [0; 4];
-                file.read_exact(&mut prefix)?;
+                self.spool
+                    .records
+                    .file
+                    .read_exact_at(&mut prefix, self.offset)?;
                 let length = u32::from_le_bytes(prefix);
                 ensure!(
                     length as usize <= RECORD_BYTES,
