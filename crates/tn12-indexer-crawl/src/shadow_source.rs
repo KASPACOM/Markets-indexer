@@ -6,7 +6,7 @@ mod direct;
 mod history;
 use crate::{
     durable_inbox::ChainAnchor,
-    durable_join::{DurableJoin, JOIN_CACHE_BYTES},
+    durable_join::{DurableJoin, JOIN_CACHE_BYTES, JOIN_PLAN_BYTES as PLAN_BYTES},
 };
 use anyhow::{ensure, Context, Result};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -37,7 +37,6 @@ const FRAME_BYTES: usize = crate::bounded_notification::SHADOW_CHAIN_FRAME_BYTES
 const FETCH_BYTES: usize = 256 * 1024 * 1024;
 const FETCH_BLOCKS: usize = 2048;
 const REMOVAL_BLOCKS: usize = 2048;
-const PLAN_BYTES: usize = 256 * 1024 * 1024;
 const CURRENT_ADDRESSES: usize = 256;
 static SHADOW_DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
