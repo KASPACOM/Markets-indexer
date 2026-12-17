@@ -39,13 +39,23 @@ const FETCH_BLOCKS: usize = 256;
 const CURRENT_ADDRESSES: usize = 256;
 static SHADOW_DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
+#[derive(Debug, thiserror::Error)]
+#[error("shadow source window byte budget exceeded")]
+struct WindowFetchBudgetExceeded;
+struct WireCharge<'a>(&'a AtomicUsize, usize);
+impl Drop for WireCharge<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+
 fn charge_window(budget: &AtomicUsize, bytes: usize) -> Result<()> {
     budget
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
             used.checked_add(bytes)
                 .filter(|total| *total <= FETCH_BYTES)
         })
-        .map_err(|_| anyhow::anyhow!("shadow source window byte budget exceeded"))?;
+        .map_err(|_| WindowFetchBudgetExceeded)?;
     Ok(())
 }
 
@@ -181,12 +191,14 @@ impl ShadowPlan {
 fn preparation_overflow(error: &anyhow::Error) -> bool {
     error.is::<WindowCacheEvicted>()
         || error.is::<WindowBodyBudgetExceeded>()
+        || error.is::<WindowFetchBudgetExceeded>()
         || error.chain().any(|e| {
             let text = e.to_string();
             text == "shadow prepared plan exceeds budget"
                 || text.starts_with("joined effect exceeds budget")
                 || text.starts_with("event metadata exceeds preparation budget")
                 || text.contains("live recovery intent exceeds 32 MiB")
+                || text == "shadow removal window block budget exceeded"
         })
 }
 
@@ -197,8 +209,16 @@ fn schedule_body(
     scheduled: &mut BTreeSet<RpcHash>,
     hash: RpcHash,
 ) -> Result<()> {
+    schedule_body_limit(queue, scheduled, hash, FETCH_BLOCKS)
+}
+fn schedule_body_limit(
+    queue: &mut VecDeque<RpcHash>,
+    scheduled: &mut BTreeSet<RpcHash>,
+    hash: RpcHash,
+    limit: usize,
+) -> Result<()> {
     if !scheduled.contains(&hash) {
-        if scheduled.len() >= FETCH_BLOCKS {
+        if scheduled.len() >= limit {
             return Err(WindowBodyBudgetExceeded.into());
         }
         scheduled.insert(hash);
@@ -212,17 +232,10 @@ struct Hydration {
     queue: VecDeque<RpcHash>,
     scheduled: BTreeSet<RpcHash>,
     headers: BTreeMap<RpcHash, Value>,
+    body_limit: usize,
 }
 
 impl Hydration {
-    fn new(
-        limit: usize,
-        event: &VirtualChainChangedNotification,
-        anchor: &RpcBlock,
-    ) -> Result<Self> {
-        Self::new_mode(limit, event, anchor, false)
-    }
-
     fn new_mode(
         limit: usize,
         event: &VirtualChainChangedNotification,
@@ -238,13 +251,21 @@ impl Hydration {
             queue: VecDeque::new(),
             scheduled: BTreeSet::from([anchor.header.hash]),
             headers: BTreeMap::new(),
+            // Charge admitted block coordinates at the same conservative size
+            // as DurableJoin; body data is staged separately in spill mode.
+            body_limit: if spool { limit / 2048 } else { FETCH_BLOCKS },
         };
         for hash in event
             .removed_chain_block_hashes
             .iter()
             .chain(event.added_chain_block_hashes.iter())
         {
-            schedule_body(&mut state.queue, &mut state.scheduled, *hash)?;
+            schedule_body_limit(
+                &mut state.queue,
+                &mut state.scheduled,
+                *hash,
+                state.body_limit,
+            )?;
         }
         Ok(state)
     }
@@ -264,10 +285,11 @@ impl Hydration {
         if event.added_chain_block_hashes.contains(&hash)
             || event.removed_chain_block_hashes.contains(&hash)
         {
-            schedule_body(
+            schedule_body_limit(
                 &mut self.queue,
                 &mut self.scheduled,
                 verbose.selected_parent_hash,
+                self.body_limit,
             )?;
             if event.added_chain_block_hashes.contains(&hash) {
                 for hash in verbose
@@ -275,7 +297,12 @@ impl Hydration {
                     .iter()
                     .chain(verbose.merge_set_reds_hashes.iter())
                 {
-                    schedule_body(&mut self.queue, &mut self.scheduled, *hash)?;
+                    schedule_body_limit(
+                        &mut self.queue,
+                        &mut self.scheduled,
+                        *hash,
+                        self.body_limit,
+                    )?;
                 }
                 self.headers.insert(hash,json!({"hash":hash.to_string(),"score":block.header.blue_score,"time":block.header.timestamp,"daa":block.header.daa_score,"parents":block.header.parents_by_level.first().map(|v|v.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default()}));
             }
@@ -575,12 +602,15 @@ impl ShadowSource {
                 };
                 // Charge every socket to the same window before deserialization.
                 charge_window(&self.budget, bytes.len())?;
+                // Spilled preparation retains bounded replies, not the entire
+                // wire history. The rolling fetch queue bounds decoded bodies.
+                let _wire_charge = self.spooling.then(|| WireCharge(&self.budget, bytes.len()));
                 self.bytes = self
                     .bytes
                     .checked_add(bytes.len())
                     .context("source byte overflow")?;
                 ensure!(
-                    self.bytes <= FETCH_BYTES,
+                    self.spooling || self.bytes <= FETCH_BYTES,
                     "shadow source window byte budget exceeded"
                 );
                 let reply: BorshServerMessage<RpcApiOps, u64> = bytes.as_slice().try_into()?;
@@ -798,7 +828,7 @@ impl ShadowSource {
             self.invalidate_serving().await?;
         }
         ensure!(
-            preview.0.removed_chain_block_hashes.len() <= 128,
+            self.spooling || preview.0.removed_chain_block_hashes.len() <= 128,
             "shadow removal window block budget exceeded"
         );
         if preview.0.added_chain_block_hashes.is_empty() {
@@ -854,6 +884,7 @@ impl ShadowSource {
         self.budget.store(0, Ordering::Relaxed);
         for source in &mut self.body_sources {
             source.bytes = 0;
+            source.spooling = self.spooling;
         }
         ensure!(anchor.network == self.network, "anchor network mismatch");
         let started = std::time::Instant::now();
@@ -878,7 +909,7 @@ impl ShadowSource {
             return Ok(None);
         }
         ensure!(
-            r.removed_chain_block_hashes.len() <= 128,
+            self.spooling || r.removed_chain_block_hashes.len() <= 128,
             "shadow removal window block budget exceeded"
         );
         // Every addition needs an explicit acceptance group, including empty ones.
@@ -961,7 +992,7 @@ impl ShadowSource {
             chain_ms,
             hydration_ms,
             total_ms = started.elapsed().as_millis() as u64,
-            wire_bytes = self.budget.load(Ordering::Relaxed),
+            wire_bytes = self.bytes + self.body_sources.iter().map(|s| s.bytes).sum::<usize>(),
             cache_bytes = cache.charged_bytes(),
             bodies = scheduled.len(),
             blocks = event.added_chain_block_hashes.len(),

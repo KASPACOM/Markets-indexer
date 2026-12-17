@@ -76,7 +76,14 @@ impl DurableJoin {
         &self,
         event: &VirtualChainChangedNotification,
     ) -> Result<Option<DurableEventPlan>> {
-        validate_change(event, 2 * 1024 * 1024)?;
+        validate_change(
+            event,
+            if self.spool.is_some() {
+                super::JOIN_CACHE_BYTES
+            } else {
+                2 * 1024 * 1024
+            },
+        )?;
         let mut observed: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
         for hash in event
             .removed_chain_block_hashes
