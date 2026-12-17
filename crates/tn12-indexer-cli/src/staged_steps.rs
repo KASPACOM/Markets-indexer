@@ -109,6 +109,18 @@ mod tests {
     use serde_json::json;
     use tn12_indexer_crawl::{durable_inbox::ChainAnchor, preparation_spool::StepSpool};
     #[sqlx::test(migrations = false)]
+    async fn archive_page_comparison_rejects_large_mismatched_rows_in_database(pool: sqlx::PgPool) {
+        sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION).execute(&pool).await.unwrap();
+        let plan:i64=sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES(decode(repeat('00',32),'hex'),decode(repeat('11',32),'hex'),1,ARRAY['ingestor'],2,2000000) RETURNING id").fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO shadow_v2.steps(plan_id,ordinal,kind,evidence) VALUES($1,0,'apply',jsonb_build_object('payload',repeat('x',1000000))),($1,1,'anchor','{}')").bind(plan).execute(&pool).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();
+        assert!(!matches_page(&mut tx,plan,0,&json!([{"kind":"apply","evidence":{}},{"kind":"anchor","evidence":{}}])).await.unwrap());
+        assert!(matches_page(&mut tx,plan,1,&json!([{"kind":"anchor","evidence":{}}])).await.unwrap());
+        assert!(!matches_page(&mut tx,plan,1,&json!([{"kind":"anchor","evidence":{}},{"kind":"anchor","evidence":{}}])).await.unwrap());
+        assert!(!matches_page(&mut tx,plan,1,&json!([{"kind":"apply","evidence":{}}])).await.unwrap());
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn staged_admission_is_all_or_nothing_and_cursor_can_resume(pool: sqlx::PgPool) {
         sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION)
             .execute(&pool)

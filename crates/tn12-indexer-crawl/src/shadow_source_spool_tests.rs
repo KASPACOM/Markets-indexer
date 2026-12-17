@@ -145,3 +145,10 @@ async fn dense_spool_fixture(
     drop(source);
     task.await.unwrap();
 }
+
+#[test]
+fn serialized_preparation_budget_uses_adaptive_fallback() {
+    assert!(preparation_overflow(&anyhow::anyhow!("live recovery intent exceeds serialized byte budget")));
+    assert!(preparation_overflow(&anyhow::anyhow!("live recovery intent exceeds 32 MiB")));
+    assert!(!preparation_overflow(&anyhow::anyhow!("invalid canonical acceptance evidence")));
+}
