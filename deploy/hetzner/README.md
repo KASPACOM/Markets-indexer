@@ -121,6 +121,10 @@ Keep canonical ordering, evidence verification, publication fencing, and the
 250 GiB / 80% filesystem guard. These are allowances, not preallocations.
 Decoded objects and temporary copies can exceed the accounted byte totals.
 
+Apply `processing-budget.sql` to the canonical DEV database before the writer
+upgrade. It permits 512 MiB of JSONB plan text (including whitespace expansion)
+and 262,144 steps. Existing migration checksums stay unchanged.
+
 Verify the candidate with the crawl suite (including dense acceptance, body
 overflow and removal-fence tests), import verifier and runtime image smoke.
 After deployment confirm the checkpoint passes the blocked block, measure
