@@ -193,6 +193,38 @@ mod tests {
         );
     }
     #[test]
+    fn independent_page_readers_do_not_share_seek_position() {
+        let mut spool = StepSpool::new().unwrap();
+        for id in 0..400 {
+            spool
+                .push(&json!({"kind":"apply","evidence":{"id":id,"padding":"a".repeat(9000)}}))
+                .unwrap();
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut ids = Vec::new();
+                        for page in spool.pages() {
+                            ids.extend(
+                                page.unwrap()
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|r| r["evidence"]["id"].as_u64().unwrap()),
+                            );
+                            std::thread::yield_now();
+                        }
+                        assert_eq!(ids, (0..400).collect::<Vec<_>>());
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+    }
+    #[test]
     fn oversized_record_fails_without_charging_disk_or_corrupting_prior_data() {
         let mut records = Records::new().unwrap();
         let r = records.append(&json!({"ok":true})).unwrap();
