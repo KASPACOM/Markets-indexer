@@ -10,7 +10,7 @@
   "crates/tn12-indexer-cli/src/shadow_main.rs": "185418134d01cc751b332364fbfe6cf6b46d3355b169f632ad7e3bb1879a7db5",
   "crates/tn12-indexer-cli/tests/shadow_replay.rs": "d6720caaac5fcfbbec25dfc22b31b49756a1ce07ec7c63d59dca23df4aec3549",
   "crates/tn12-indexer-crawl/src/bounded_notification.rs": "6eb2451f329abff5c54f1a29894845f5e64b980c489764ffb5d2e7e291096f14",
-  "crates/tn12-indexer-crawl/src/durable_join.rs": "7c2a98aee3891a623e4f58b27f589284b79299fa979eb0b471a87067cccd9f50",
+  "crates/tn12-indexer-crawl/src/durable_join.rs": "d3492c05af8bbe64edb9c0b3c90ccf6d922c9bc67c85d9e3bcd2706e2be50771",
   "crates/tn12-indexer-crawl/src/lib.rs": "1f22a3dd5f14f31b8df568c7cd90bec494b9d637be08b07565e3188507663c40",
   "crates/tn12-indexer-crawl/src/rpc/rest.rs": "1594cac94d85ed5e3521f802899536eceaf5f1093b6745cba500e2b20d110fc9",
   "crates/tn12-indexer-crawl/src/shadow_source.rs": "7b184453f435a6658fbce28a79cfb9961926cebf68da43d2c34872e1c008ec59",
