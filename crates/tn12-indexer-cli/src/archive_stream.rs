@@ -222,4 +222,24 @@ mod tests {
             assert!(load(&fixture.0).is_err());
         }
     }
+    #[test]
+    fn archive_stream_accepts_near_limit_evidence_and_legacy_unicode_escaping() {
+        let fixture=Fixture::new();
+        let evidence_limit=8*1024*1024;
+        // PostgreSQL evidence text adds a space after the colon. This evidence
+        // fits its 8 MiB limit, while the enclosing step exceeds 8 MiB.
+        let payload="a".repeat(evidence_limit-15);
+        let row=serde_json::to_string(&serde_json::json!({"kind":"apply","evidence":{"payload":payload}})).unwrap();
+        assert!(row.len()>evidence_limit);
+        std::fs::write(&fixture.0,header()+&row+"]}").unwrap();
+        let (_,plan,_)=load(&fixture.0).unwrap();assert_eq!(plan.step_count(),1);
+        drop(plan);
+        // Python's historical ensure_ascii encoding uses six bytes per two-byte character.
+        let escaped="\\u00e9".repeat((evidence_limit-15)/2);
+        let row=format!(r#"{{"kind":"apply","evidence":{{"payload":"{escaped}"}}}}"#);
+        assert!(row.len()>2*evidence_limit);
+        std::fs::write(&fixture.0,header()+&row+"]}").unwrap();
+        let (_,plan,_)=load(&fixture.0).unwrap();assert_eq!(plan.step_count(),1);
+    }
+
 }

@@ -78,6 +78,16 @@ class PagedPreparation(unittest.TestCase):
             self.c.execute("SELECT shadow_v2.begin_paged(%s,%s,%s,20,'[]',0,2,NULL,false)",(epoch,H0,H1))
         self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
 
+    def test_validation_runs_without_exclusive_ddl_lock(self):
+        self.upgrade()  # autocommit releases DDL locks before validation
+        other=psycopg.connect(self.dsn,dbname=self.name,autocommit=True)
+        self.addCleanup(other.close)
+        with other.transaction():
+            other.execute('LOCK TABLE shadow_v2.plans IN ROW EXCLUSIVE MODE')
+            self.c.execute("SET lock_timeout='500ms'")
+            self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/017_paged_preparation_validate.sql').read_text())
+        self.assertTrue(self.scalar("SELECT bool_and(convalidated) FROM pg_constraint WHERE conrelid='shadow_v2.plans'::regclass AND conname IN ('plans_step_count_check','plans_evidence_bytes_check')"))
+
     def test_retained_budget_and_per_row_limits_still_reject(self):
         self.upgrade()
         epoch=self.scalar("SELECT shadow_v2.acquire('test')")
