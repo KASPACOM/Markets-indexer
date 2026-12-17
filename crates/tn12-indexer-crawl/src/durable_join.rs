@@ -12,10 +12,10 @@ use kaspa_wrpc_client::prelude::{RpcAcceptedTransactionIds, RpcBlock};
 use std::collections::BTreeMap;
 use tn12_indexer_core::{RestTransaction, RestTxInput, RestTxOutput};
 
-// Reserve the rest of the 128 MiB application envelope for decoded frames,
-// prepared effects, serialization and transport. These are cache limits only;
-// the controller must enforce the aggregate envelope before activation.
-pub const JOIN_CACHE_BYTES: usize = 32 * 1024 * 1024;
+// Dense TN10 merge sets can exceed 32 MiB even for one accepting block.
+// Keep a fixed 64 MiB cache bound; effect, frame, window and process limits
+// remain independent and enforced. This is not a total-process memory bound.
+pub const JOIN_CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub const JOIN_EFFECT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,6 +322,33 @@ mod tests {
         );
         cache.push_order(Key::Block("aa".repeat(32))).unwrap();
     }
+    #[test]
+    fn dense_single_acceptance_fits_without_eviction_and_keeps_source_order() {
+        let mut cache = DurableJoin::new(JOIN_CACHE_BYTES).unwrap();
+        block(&mut cache);
+        let ids: Vec<_> = (0..4000).map(|n| format!("{n:064x}")).collect();
+        for id in ids.iter().rev() {
+            cache
+                .remember_transaction(RestTransaction {
+                    transaction_id: id.clone(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert!(cache.charged_bytes() > 32 * 1024 * 1024);
+        assert!(cache.charged_bytes() <= JOIN_CACHE_BYTES);
+        assert!(!cache.has_evicted());
+        let ready = cache.resolve(&[group(ids.clone())]).unwrap().unwrap();
+        assert_eq!(
+            ready
+                .iter()
+                .map(|t| t.transaction_id.clone())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert!(DurableJoin::new(JOIN_CACHE_BYTES + 1).is_err());
+    }
+
     #[test]
     fn missing_body_leaves_whole_receipt_unresolved_then_reordered_body_completes() {
         let mut cache = DurableJoin::new(32 * 1024).unwrap();
