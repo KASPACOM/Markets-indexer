@@ -142,6 +142,8 @@ mod tests {
         .unwrap();
         sqlx::raw_sql("UPDATE shadow_v2.control SET checkpoint_hash=decode(repeat('00',32),'hex'),checkpoint_score=10").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001')").execute(&pool).await.unwrap();
+        // Model a long page write without making the suite sleep for a lease.
+        sqlx::raw_sql("CREATE FUNCTION expire_admission_lease() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE shadow_v2.control SET heartbeat_at=clock_timestamp()-interval '1 hour'; RETURN NEW; END $$; CREATE TRIGGER expire_admission_lease AFTER INSERT ON shadow_v2.steps FOR EACH STATEMENT EXECUTE FUNCTION expire_admission_lease();").execute(&pool).await.unwrap();
         let mut spool = StepSpool::new().unwrap();
         for i in 0..300 {
             spool
@@ -168,6 +170,8 @@ mod tests {
             let id = begin(&mut tx, epoch, &[0; 32], &source, None, false)
                 .await
                 .unwrap();
+            let fresh:bool=sqlx::query_scalar("SELECT heartbeat_at>clock_timestamp()-interval '5 seconds' FROM shadow_v2.control").fetch_one(&mut *tx).await.unwrap();
+            assert!(fresh,"admission must commit a fresh lease after its last page");
             let charge: i64 =
                 sqlx::query_scalar("SELECT evidence_bytes FROM shadow_v2.plans WHERE id=$1")
                     .bind(id)

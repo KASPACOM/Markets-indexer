@@ -152,3 +152,13 @@ fn serialized_preparation_budget_uses_adaptive_fallback() {
     assert!(preparation_overflow(&anyhow::anyhow!("live recovery intent exceeds 32 MiB")));
     assert!(!preparation_overflow(&anyhow::anyhow!("invalid canonical acceptance evidence")));
 }
+
+#[test]
+fn conflict_visitor_stops_at_first_matching_spooled_step() {
+    let mut spool=crate::preparation_spool::StepSpool::new().unwrap();
+    for ordinal in 0..300 {spool.push(&serde_json::json!({"kind":"apply","evidence":{"ordinal":ordinal}})).unwrap();}
+    let plan=ShadowPlan {target:ChainAnchor{network:"testnet-10".into(),block_hash:"00".repeat(32),blue_score:0},steps:serde_json::json!([]),spooled:Some(spool)};
+    let mut visited=0;
+    assert!(plan.any_step(|step| {visited+=1;assert_eq!(step["evidence"]["ordinal"],0);Ok(true)}).unwrap());
+    assert_eq!(visited,1);
+}

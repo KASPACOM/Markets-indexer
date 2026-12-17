@@ -189,6 +189,19 @@ pub fn load(path: &Path) -> Result<(Value, ShadowPlan, Vec<u8>)> {
 mod tests {
     use super::*;
     use std::io::Write;
+    #[test]
+    fn bytewise_parser_input_hashes_buffer_refills_and_counts_consumed_bytes() {
+        let data=vec![b'a';131073];
+        let remaining=Rc::new(Cell::new(data.len()+1));
+        let mut input=Input {inner:BufReader::with_capacity(65536,Hashed {
+            inner:std::io::Cursor::new(data.clone()),bytes:0,digest:Blake2b::<U32>::new(),updates:0,
+        }),remaining:remaining.clone()};
+        for _ in 0..data.len() {let mut byte=[0];input.read_exact(&mut byte).unwrap();assert_eq!(byte,[b'a']);}
+        assert_eq!(remaining.get(),1);
+        assert_eq!(input.inner.get_ref().updates,3);
+        assert_eq!(input.inner.into_inner().digest.finalize().to_vec(),Blake2b::<U32>::digest(&data).to_vec());
+    }
+
     struct Fixture(std::path::PathBuf);
     impl Fixture {
         fn new() -> Self { Self(std::env::temp_dir().join(format!("shadow-archive-{}.json",format!("{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())))) }
