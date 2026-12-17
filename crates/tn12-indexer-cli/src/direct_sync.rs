@@ -357,38 +357,30 @@ pub async fn reconcile_prepared(
         .into_iter()
         .map(|(txid, parent, vout)| ((parent, vout), txid))
         .collect();
-    let steps = plan
-        .steps
-        .as_array_mut()
-        .context("prepared plan steps missing")?;
-    let conflict = steps.iter().any(|s| {
-        s["kind"] == "apply"
-            && tracked.iter().any(|(txid, hash)| {
+    if tracked.is_empty() && owners.is_empty() { return Ok(()); }
+    let conflict = plan.any_step(|s| {
+        Ok(s["kind"] == "apply"
+            && (tracked.iter().any(|(txid, hash)| {
                 s["evidence"]["transaction_id"] == *txid
                     && s["evidence"]["accepting_block_hash"] != *hash
-            })
-    });
-    let conflict = conflict
-        || steps.iter().any(|s| {
-            s["kind"] == "apply"
-                && s["evidence"]["inputs"].as_array().is_some_and(|inputs| {
-                    inputs.iter().any(|i| {
-                        let key = (
-                            i["previous_outpoint_hash"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
-                            i["previous_outpoint_index"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
-                        );
-                        owners
-                            .get(&key)
-                            .is_some_and(|owner| s["evidence"]["transaction_id"] != *owner)
-                    })
+            }) || s["evidence"]["inputs"].as_array().is_some_and(|inputs| {
+                inputs.iter().any(|i| {
+                    let key = (
+                        i["previous_outpoint_hash"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        i["previous_outpoint_index"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
+                    owners
+                        .get(&key)
+                        .is_some_and(|owner| s["evidence"]["transaction_id"] != *owner)
                 })
-        });
+            })))
+    })?;
     if !conflict {
         return Ok(());
     }
@@ -399,6 +391,10 @@ pub async fn reconcile_prepared(
             hashes.push(hash.clone());
         }
     }
+    let steps = plan
+        .steps
+        .as_array_mut()
+        .context("prepared plan prefix missing")?;
     let old = std::mem::take(steps);
     steps.extend(hashes.iter().map(|hash|serde_json::json!({"kind":"remove","evidence":{"hash":hash,"direct_sync_rewind":true,"reason":"node_acceptance_replacement"}})));
     steps.extend(old.into_iter().filter(|s| {
@@ -490,6 +486,7 @@ mod tests {
     }
     fn prepared(txid: u8, block: u8) -> ShadowPlan {
         ShadowPlan {
+            spooled: None,
             target: ChainAnchor {
                 network: "testnet-10".into(),
                 block_hash: hex::encode([block; 32]),

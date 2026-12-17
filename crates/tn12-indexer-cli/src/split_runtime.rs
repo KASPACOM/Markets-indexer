@@ -89,7 +89,9 @@ pub async fn run(
         };
         match outcome {
             Ok(completed) => {
-                backoff = 100;
+                if completed {
+                    backoff = 100;
+                }
                 if sync_poll.elapsed() >= Duration::from_secs(5) {
                     sync_poll = std::time::Instant::now();
                     if let Err(error) = shadow::pending_tx_sync(pool).await {
@@ -200,19 +202,19 @@ async fn cycle(
             window.prepared_at.elapsed() <= Duration::from_secs(30),
             "prepared source window expired"
         );
-        sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$3,$4,$5,$6)")
-            .bind(epoch)
-            .bind(&hash)
-            .bind(hex::decode(&window.plan.target.block_hash)?)
-            .bind(i64::try_from(window.plan.target.blue_score)?)
-            .bind(&window.plan.steps)
-            .bind(if reconciled {
+        super::staged_steps::begin(
+            &mut tx,
+            epoch,
+            &hash,
+            &window.plan,
+            if reconciled {
                 None
             } else {
                 Some(window.source_epoch)
-            })
-            .fetch_one(&mut *tx)
-            .await?
+            },
+            true,
+        )
+        .await?
     };
     sqlx::query(
         "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp() WHERE active_plan=$1",
@@ -221,6 +223,7 @@ async fn cycle(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    if let Some(window)=prepared.as_mut() {window.release_committed_spool();}
     let started = std::time::Instant::now();
     apply_with_mode(
         pool,

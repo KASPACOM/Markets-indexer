@@ -27,6 +27,13 @@ pub struct PreparedWindow {
     _slot: OwnedSemaphorePermit,
 }
 
+impl PreparedWindow {
+    /// Call only after admission commits; keep the slot until application ends.
+    pub fn release_committed_spool(&mut self) {
+        self.plan.spooled.take();
+    }
+}
+
 pub struct PreparedWindows {
     receiver: mpsc::Receiver<Result<PreparedWindow>>,
     task: JoinHandle<()>,
@@ -71,7 +78,7 @@ impl PreparedWindows {
                     };
                     tracing::info!(
                         elapsed_ms = started.elapsed().as_millis() as u64,
-                        steps = plan.steps.as_array().map_or(0, Vec::len),
+                        steps = plan.step_count(),
                         "split source prepared"
                     );
                     if let Some(epoch) = source.observed_reorg_epoch() {

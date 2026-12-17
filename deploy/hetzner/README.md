@@ -135,3 +135,27 @@ future workload fits. Retention and overflow handling remain separate work.
 Rollback the writer by restoring the previous systemd override and immutable
 image. The larger logical budget can stay: lowering it is only valid while
 retained bytes fit the old budget. Never delete evidence to force rollback.
+
+## Dense canonical preparation
+
+Run `tn10-shadow-indexer migrate-paged-preparation` as the coordination schema owner
+(or apply the equivalent `deploy/hetzner/paged-preparation.sql` psql wrapper)
+before deploying a writer with disk-backed preparation. This explicit upgrade
+adds `begin_paged` and removes aggregate per-plan ceilings. Migration 017 supersedes
+`processing-budget.sql`; do not reapply that older script after this upgrade,
+because it reinstates aggregate limits that reject paged plans. It preserves immutable
+plan identity, the 8 MiB per-evidence-row constraint and the retained-evidence
+budget. The writer fixes total count and byte charge before inserting all pages
+in one transaction; failed admission leaves no visible partial plan.
+
+Install the updated `markets-writer.service`. Its private bind mount at
+`/srv/markets-indexer/preparation` is owned by container UID 10001 with mode 0700 and holds unlinked temporary files, bounded to
+2 GiB across the writer process. Existing physical disk reserves and the
+container memory ceiling remain enforced. The image root stays read-only.
+The schema owner can call the new function; deployments with a separate trusted
+writer role must grant that role EXECUTE on its exact signature. PUBLIC has no
+permission.
+
+After deployment, verify the previously blocked checkpoint advances and measure
+node/checkpoint deltas over time. A successful dense preparation alone does not
+prove catch-up, API freshness or historical completeness.

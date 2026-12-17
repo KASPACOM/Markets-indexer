@@ -10,7 +10,7 @@ Load prepared apply steps into the existing canonical plan in bounded pages insi
 
 Preparation files are private, unlinked temporary files. File descriptors own cleanup, including process death. A shared disk quota bounds all active preparation files. The process memory and physical disk guards remain enabled. Disk/quota errors preserve the checkpoint and use persistent error backoff rather than retrying at full speed.
 
-Make aggregate byte/metadata preparation failures eligible for smaller-window retry. A single-unit failure must retain evidence and report the exhausted resource. Do not silently drop transactions, weaken canonical verification, or widen API completeness.
+Make aggregate byte/metadata preparation failures eligible for smaller-window retry. In spill mode, fetch bytes bound in-flight replies rather than cumulative wire history, and body/reorg preparation uses the bounded coordinate budget. Remove aggregate PostgreSQL plan ceilings that conflict with paged admission; per-row and total-retained-evidence limits remain enforced. Apply `deploy/hetzner/paged-preparation.sql` before deployment. A single-unit failure must retain evidence and report the exhausted resource. Do not silently drop transactions, weaken canonical verification, or widen API completeness.
 
 ## Validation and release
 

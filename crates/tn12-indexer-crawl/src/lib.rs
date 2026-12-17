@@ -33,14 +33,16 @@ pub use tip::{ChainTipFollower, TipFollowerConfig, TipFollowerStats};
 pub use watch::{AddressWatcher, PersistStatsAccum, TickStats, WatcherConfig};
 pub use wrpc::{WrpcVirtualChainWatcher, WrpcWatcherConfig, WrpcWatcherStats};
 
-pub mod durable_inbox;
-pub mod bounded_wrpc_intake;
 pub mod bounded_notification;
-pub mod durable_join;
+pub mod bounded_wrpc_intake;
 pub mod durable_consumer;
-pub mod shadow_source;
+pub mod durable_inbox;
+pub mod durable_join;
 pub mod shadow_pipeline;
+pub mod shadow_source;
 
 mod cached_prevout;
 
 mod prevout_archive;
+
+pub mod preparation_spool;
