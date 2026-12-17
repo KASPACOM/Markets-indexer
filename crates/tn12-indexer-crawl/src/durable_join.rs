@@ -571,6 +571,36 @@ mod tests {
         (parent, child)
     }
     #[test]
+    fn spooled_parent_decode_is_reused_and_hydration_is_charged_before_clone() {
+        let (parent, mut child) = family(1024 * 1024);
+        child.inputs = vec![child.inputs[0].clone(); 32];
+        let mut disk = DurableJoin::new_spooled(JOIN_CACHE_BYTES).unwrap();
+        block(&mut disk);
+        disk.remember_transaction(parent.clone()).unwrap();
+        disk.remember_transaction(child.clone()).unwrap();
+        let mut parents = SpoolParents::default();
+        for _ in 0..100 {
+            parents
+                .get(
+                    &parent.transaction_id,
+                    disk.spilled[&parent.transaction_id],
+                    disk.spool.as_ref().unwrap(),
+                )
+                .unwrap();
+        }
+        assert_eq!(parents.loads, 1);
+        assert!(parents.used <= JOIN_EFFECT_BYTES);
+        let mut emitted = false;
+        let error = disk
+            .resolve_spooled(&[group(vec![child.transaction_id])], |_| {
+                emitted = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("hydration exceeds"));
+        assert!(!emitted);
+    }
+    #[test]
     fn spooled_hydration_matches_memory_and_preserves_duplicate_provenance() {
         let (parent, mut child) = family(1024);
         child.block_hash = vec!["11".repeat(32)];
