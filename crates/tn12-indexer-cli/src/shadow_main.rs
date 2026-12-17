@@ -799,18 +799,7 @@ async fn cycle(
         id
     } else {
         let prepared = prepared.context("missing prepared shadow plan")?;
-        let id = sqlx::query_scalar(
-            "SELECT shadow_v2.begin_plan($1,$2,$3,$4,ARRAY['ingestor','projection'],$5)",
-        )
-        .bind(epoch)
-        .bind(&hash)
-        .bind(hex::decode(&prepared.target.block_hash)?)
-        .bind(i64::try_from(prepared.target.blue_score)?)
-        .bind(&prepared.steps)
-        .fetch_one(&mut *coordination)
-        .await?;
-        staged_steps::append(&mut coordination, epoch, id, &prepared).await?;
-        id
+        staged_steps::begin(&mut coordination, epoch, &hash, &prepared, None, false).await?
     };
     if active.is_some() {
         let validated: bool = sqlx::query_scalar("SELECT source_validated FROM shadow_v2.control")

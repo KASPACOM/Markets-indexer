@@ -1,55 +1,91 @@
-//! Append staged evidence inside the still-uncommitted plan admission transaction.
-use anyhow::{ensure, Result};
+//! Admit all staged evidence atomically, with immutable plan metadata fixed first.
+use anyhow::{ensure, Context, Result};
 use sqlx::{Postgres, Transaction};
 use tn12_indexer_crawl::shadow_source::ShadowPlan;
 
-pub async fn append(
+pub async fn begin(
     tx: &mut Transaction<'_, Postgres>,
     epoch: i64,
-    plan: i64,
+    base: &[u8],
     source: &ShadowPlan,
-) -> Result<()> {
+    source_epoch: Option<i64>,
+    split: bool,
+) -> Result<i64> {
+    let target = hex::decode(&source.target.block_hash)?;
+    let score = i64::try_from(source.target.blue_score)?;
     let Some(spool) = &source.spooled else {
-        return Ok(());
+        return if split {
+            Ok(
+                sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$3,$4,$5,$6)")
+                    .bind(epoch)
+                    .bind(base)
+                    .bind(target)
+                    .bind(score)
+                    .bind(&source.steps)
+                    .bind(source_epoch)
+                    .fetch_one(&mut **tx)
+                    .await?,
+            )
+        } else {
+            Ok(sqlx::query_scalar(
+                "SELECT shadow_v2.begin_plan($1,$2,$3,$4,ARRAY['ingestor','projection'],$5)",
+            )
+            .bind(epoch)
+            .bind(base)
+            .bind(target)
+            .bind(score)
+            .bind(&source.steps)
+            .fetch_one(&mut **tx)
+            .await?)
+        };
     };
-    sqlx::query("SELECT shadow_v2.fence($1,$2)")
-        .bind(epoch)
-        .bind(plan)
-        .execute(&mut **tx)
+    // Measure PostgreSQL's encoding, including whitespace, before fixing the
+    // immutable plan identity. Pages are private and read-only during admission.
+    let mut bytes: i64 = sqlx::query_scalar("SELECT octet_length($1::jsonb::text)::bigint")
+        .bind(&source.steps)
+        .fetch_one(&mut **tx)
         .await?;
-    let mut ordinal: i64 = sqlx::query_scalar(
-        "SELECT step_count FROM shadow_v2.plans WHERE id=$1 AND cursor=0 AND status='applying'",
-    )
-    .bind(plan)
-    .fetch_one(&mut **tx)
-    .await?;
-    let initial = ordinal;
+    for page in spool.pages() {
+        let n: i64 = sqlx::query_scalar("SELECT octet_length($1::jsonb::text)::bigint")
+            .bind(page?)
+            .fetch_one(&mut **tx)
+            .await?;
+        bytes = bytes
+            .checked_add(n)
+            .context("paged evidence size overflow")?;
+    }
+    let count = i64::try_from(source.step_count())?;
+    let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_paged($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+        .bind(epoch)
+        .bind(base)
+        .bind(target)
+        .bind(score)
+        .bind(&source.steps)
+        .bind(count)
+        .bind(bytes)
+        .bind(source_epoch)
+        .bind(split)
+        .fetch_one(&mut **tx)
+        .await?;
+    let mut ordinal = i64::try_from(source.steps.as_array().context("missing prefix")?.len())?;
     for page in spool.pages() {
         let page = page?;
-        let count = page.as_array().unwrap().len() as i64;
+        let rows = page.as_array().context("missing staged rows")?;
         ensure!(
-            page.as_array()
-                .unwrap()
-                .iter()
-                .all(|s| s["kind"] == "apply"),
+            rows.iter().all(|s| s["kind"] == "apply"),
             "staged page must contain only apply steps"
         );
         sqlx::query("INSERT INTO shadow_v2.steps(plan_id,ordinal,kind,evidence) SELECT $1,$2+ord-1,item->>'kind',item->'evidence' FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS s(item,ord)")
             .bind(plan).bind(ordinal).bind(&page).execute(&mut **tx).await?;
-        let bytes: i64 = sqlx::query_scalar("SELECT octet_length($1::jsonb::text)::bigint")
-            .bind(&page)
-            .fetch_one(&mut **tx)
-            .await?;
-        sqlx::query("UPDATE shadow_v2.plans SET step_count=step_count+$2,evidence_bytes=evidence_bytes+$3 WHERE id=$1")
-            .bind(plan).bind(count).bind(bytes).execute(&mut **tx).await?;
-        sqlx::query("UPDATE shadow_v2.control SET retained_bytes=retained_bytes+$1,heartbeat_at=clock_timestamp() WHERE singleton").bind(bytes).execute(&mut **tx).await?;
-        ordinal += count;
+        ordinal += i64::try_from(rows.len())?;
     }
-    ensure!(
-        ordinal - initial == i64::try_from(spool.len())?,
-        "incomplete staged admission"
-    );
-    Ok(())
+    ensure!(ordinal == count, "incomplete staged admission");
+    let inserted: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.steps WHERE plan_id=$1")
+        .bind(plan)
+        .fetch_one(&mut **tx)
+        .await?;
+    ensure!(inserted == count, "incomplete durable staged admission");
+    Ok(plan)
 }
 
 #[cfg(test)]
