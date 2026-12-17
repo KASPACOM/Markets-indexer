@@ -27,7 +27,7 @@ impl DurableJoin {
         event: &VirtualChainChangedNotification,
     ) -> Result<Option<DurableEventPlan>> {
         // Cover strings, set/map nodes and the ordered removal list. Body and
-        // hydration allocations retain their separate 16-MiB prepared limit.
+        // hydration allocations retain their separate prepared-effect limit.
         let hashes = event
             .removed_chain_block_hashes
             .len()
@@ -45,7 +45,7 @@ impl DurableJoin {
             .and_then(|n| accepted.checked_mul(128).and_then(|m| n.checked_add(m)))
             .context("event metadata charge overflow")?;
         ensure!(
-            charge <= 2 * 1024 * 1024,
+            charge <= 16 * 1024 * 1024,
             "event metadata exceeds preparation budget; retain receipt"
         );
         let added: BTreeSet<_> = event.added_chain_block_hashes.iter().copied().collect();
@@ -189,7 +189,7 @@ mod tests {
     #[test]
     fn ambiguous_or_oversized_metadata_is_rejected_before_join_allocation() {
         let mut e = event();
-        e.removed_chain_block_hashes = Arc::new(vec!["01".repeat(32).parse().unwrap(); 5000]);
+        e.removed_chain_block_hashes = Arc::new(vec!["01".repeat(32).parse().unwrap(); 40000]);
         assert!(cache()
             .prepare_change(&e)
             .unwrap_err()
