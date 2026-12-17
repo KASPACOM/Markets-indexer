@@ -13,6 +13,13 @@ pub async fn matches_page(
         .bind(plan).bind(ordinal).bind(page).fetch_one(&mut **tx).await?)
 }
 
+pub async fn renew_lease(tx: &mut Transaction<'_, Postgres>, epoch:i64, plan:i64) -> Result<()> {
+    let updated=sqlx::query("UPDATE shadow_v2.control SET heartbeat_at=clock_timestamp() WHERE epoch=$1 AND active_plan=$2 AND owner_id IS NOT NULL")
+        .bind(epoch).bind(plan).execute(&mut **tx).await?.rows_affected();
+    ensure!(updated==1,"admission ownership changed");
+    Ok(())
+}
+
 pub async fn begin(
     tx: &mut Transaction<'_, Postgres>,
     epoch: i64,
@@ -100,5 +107,6 @@ pub async fn begin(
         .fetch_one(&mut **tx)
         .await?;
     ensure!(inserted == count, "incomplete durable staged admission");
+    renew_lease(tx,epoch,plan).await?;
     Ok(plan)
 }

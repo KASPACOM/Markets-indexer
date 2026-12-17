@@ -358,9 +358,8 @@ pub async fn reconcile_prepared(
         .map(|(txid, parent, vout)| ((parent, vout), txid))
         .collect();
     if tracked.is_empty() && owners.is_empty() { return Ok(()); }
-    let mut conflict = false;
-    plan.visit_steps(|s| {
-        conflict |= s["kind"] == "apply"
+    let conflict = plan.any_step(|s| {
+        Ok(s["kind"] == "apply"
             && (tracked.iter().any(|(txid, hash)| {
                 s["evidence"]["transaction_id"] == *txid
                     && s["evidence"]["accepting_block_hash"] != *hash
@@ -380,8 +379,7 @@ pub async fn reconcile_prepared(
                         .get(&key)
                         .is_some_and(|owner| s["evidence"]["transaction_id"] != *owner)
                 })
-            }));
-        Ok(())
+            })))
     })?;
     if !conflict {
         return Ok(());

@@ -223,6 +223,7 @@ async fn cycle(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    if let Some(window)=prepared.as_mut() {window.release_committed_spool();}
     let started = std::time::Instant::now();
     apply_with_mode(
         pool,

@@ -175,17 +175,20 @@ impl ShadowPlan {
         self.steps.as_array().map_or(0, Vec::len) + self.spooled.as_ref().map_or(0, |s| s.len())
     }
     pub fn visit_steps(&self, mut visit: impl FnMut(&Value) -> Result<()>) -> Result<()> {
+        self.any_step(|step| {visit(step)?;Ok(false)}).map(|_| ())
+    }
+    pub fn any_step(&self, mut predicate: impl FnMut(&Value) -> Result<bool>) -> Result<bool> {
         for step in self.steps.as_array().context("missing plan prefix")? {
-            visit(step)?;
+            if predicate(step)? {return Ok(true);}
         }
         if let Some(spool) = &self.spooled {
             for page in spool.pages() {
                 for step in page?.as_array().context("missing spooled page")? {
-                    visit(step)?;
+                    if predicate(step)? {return Ok(true);}
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 
