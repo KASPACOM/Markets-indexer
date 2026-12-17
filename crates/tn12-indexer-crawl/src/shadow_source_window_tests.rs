@@ -242,7 +242,7 @@ mod adaptive {
             .err()
             .unwrap();
         assert!(
-            error.is::<WindowCacheEvicted>() || error.is::<WindowBodyBudget>(),
+            error.is::<WindowCacheEvicted>() || error.is::<WindowBodyBudgetExceeded>(),
             "{error:#}"
         );
         drop(source);
