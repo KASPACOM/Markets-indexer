@@ -1,8 +1,17 @@
 #[tokio::test]
 async fn dense_single_block_spools_beyond_cache_and_effect_limits_in_node_order() {
-    const COUNT: usize = 16000;
+    dense_spool_fixture(16000, 800, 1200).await;
+}
+#[tokio::test]
+async fn effects_only_overflow_uses_spool_without_cache_eviction() {
+    // 18 MB of hex payload plus ~3 MB of cache overhead fits the 64 MiB cache,
+    // while resolved effects exceed the independent 16 MiB effect allowance.
+    dense_spool_fixture(300, 100, 30000).await;
+}
+async fn dense_spool_fixture(count: usize, per_body: usize, payload_bytes: usize) {
+    let last_body = 2 + u8::try_from(count.div_ceil(per_body)).unwrap();
     fn transaction_id(n: usize) -> RpcHash {
-        format!("{:064x}", n + 10000).parse().unwrap()
+        format!("{:064x}", 1_000_000 - n).parse().unwrap()
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -32,7 +41,7 @@ async fn dense_single_block_spools_beyond_cache_and_effect_limits_in_node_order(
                             if r.include_accepted_transaction_ids {
                                 vec![RpcAcceptedTransactionIds {
                                     accepting_block_hash: hash(2),
-                                    accepted_transaction_ids: (0..COUNT)
+                                    accepted_transaction_ids: (0..count)
                                         .map(transaction_id)
                                         .collect(),
                                 }]
@@ -46,15 +55,15 @@ async fn dense_single_block_spools_beyond_cache_and_effect_limits_in_node_order(
                     let r = Serializable::<GetBlockRequest>::try_from_slice(wire)
                         .unwrap()
                         .0;
-                    let n = (1..=22).find(|n| hash(*n) == r.hash).unwrap();
+                    let n = (1..=last_body).find(|n| hash(*n) == r.hash).unwrap();
                     let mut b = block(n);
                     if n == 2 {
                         b.verbose_data.as_mut().unwrap().merge_set_blues_hashes =
-                            (3..=22).map(hash).collect();
+                            (3..=last_body).map(hash).collect();
                     }
                     if n >= 3 && r.include_transactions {
-                        for k in (0..800).rev() {
-                            let txid = transaction_id((n as usize - 3) * 800 + k);
+                        for k in (0..per_body).rev() {
+                            let txid = transaction_id((n as usize - 3) * per_body + k);
                             b.transactions.push(RpcTransaction {
                                 version: 1,
                                 inputs: vec![],
@@ -62,7 +71,7 @@ async fn dense_single_block_spools_beyond_cache_and_effect_limits_in_node_order(
                                 lock_time: 0,
                                 subnetwork_id: Default::default(),
                                 gas: 0,
-                                payload: vec![0xab; 1200],
+                                payload: vec![0xab; payload_bytes],
                                 storage_mass: 0,
                                 verbose_data: Some(RpcTransactionVerboseData {
                                     transaction_id: txid,
@@ -91,7 +100,7 @@ async fn dense_single_block_spools_beyond_cache_and_effect_limits_in_node_order(
     };
     let plan = source.prepare(&anchor, 10, 1).await.unwrap().unwrap();
     assert!(plan.spooled.is_some());
-    assert_eq!(plan.step_count(), COUNT + 1);
+    assert_eq!(plan.step_count(), count + 1);
     assert_eq!(plan.target.block_hash, hash(2).to_string());
     assert_eq!(plan.steps.as_array().unwrap().len(), 1);
     let mut seen = 0;
@@ -109,11 +118,13 @@ async fn dense_single_block_spools_beyond_cache_and_effect_limits_in_node_order(
                 hash(2).to_string()
             );
             assert_eq!(step["evidence"]["is_accepted"], true);
+            assert_eq!(step["evidence"]["accepting_block_blue_score"], 2);
+            assert_eq!(step["evidence"]["accepting_block_time"], 2000);
             seen += 1;
         }
     }
-    assert_eq!(seen, COUNT);
-    assert!(total > 32 * 1024 * 1024);
+    assert_eq!(seen, count);
+    assert!(total > crate::durable_join::JOIN_EFFECT_BYTES);
     drop(source);
     task.await.unwrap();
 }
