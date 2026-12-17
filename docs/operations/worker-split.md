@@ -114,3 +114,8 @@ within the 2 GiB preparation allowance instead of loading a 64 MiB JSON file int
 memory. Replay stages ordered records, validates identity and decoder, and admits
 all pages atomically. Install migration 017 on restored older snapshots before
 replay. Current-output imports still require fresh live-node verification.
+
+The preparation directory must share the guarded database filesystem. The shipped
+unit verifies device identity before startup. Preserve this check in local service
+overrides. Constraint replacement commits before the separate validation scan,
+so validation holds no exclusive DDL lock on the live plan table.

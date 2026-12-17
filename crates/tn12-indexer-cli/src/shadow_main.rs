@@ -258,6 +258,11 @@ async fn main() -> Result<()> {
             ensure!(owner,"paged preparation migration requires canonical owner");
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/017_paged_preparation.sql")).execute(&mut *tx).await?;
             tx.commit().await?;
+            let mut validation=pool.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout='5s'").execute(&mut *validation).await?;
+            sqlx::query("SET LOCAL statement_timeout='5min'").execute(&mut *validation).await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/017_paged_preparation_validate.sql")).execute(&mut *validation).await?;
+            validation.commit().await?;
         }
         Command::MigrateSplit => {
             let mut tx = pool.begin().await?;
@@ -273,6 +278,11 @@ async fn main() -> Result<()> {
                 .execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/017_paged_preparation.sql")).execute(&mut *tx).await?;
             tx.commit().await?;
+            let mut validation=pool.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout='5s'").execute(&mut *validation).await?;
+            sqlx::query("SET LOCAL statement_timeout='5min'").execute(&mut *validation).await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/017_paged_preparation_validate.sql")).execute(&mut *validation).await?;
+            validation.commit().await?;
         }
         Command::RunSplit { sync_rest_url, wrpc_url, confirmations, batch_blocks, once } => {
             ensure!((1..=16).contains(&batch_blocks), "batch-blocks must be 1..16");

@@ -60,7 +60,8 @@ impl<'de> Visitor<'de> for Rows<'_> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
         loop {
-            self.remaining.set(RECORD_BYTES);
+            // Legacy Python archives may escape Unicode to up to three times UTF-8 size.
+            self.remaining.set(RECORD_BYTES * 3);
             let Some(step) = seq.next_element::<Value>()? else {
                 return Ok(());
             };

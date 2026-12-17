@@ -9,7 +9,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub const RECORD_BYTES: usize = 8 * 1024 * 1024;
+// PostgreSQL caps evidence itself at 8 MiB; allow bounded record-envelope overhead.
+pub const RECORD_BYTES: usize = 8 * 1024 * 1024 + 64 * 1024;
 const DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 static USED: AtomicU64 = AtomicU64::new(0);
 
