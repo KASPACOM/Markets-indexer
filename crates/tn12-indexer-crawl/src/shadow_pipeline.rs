@@ -21,8 +21,9 @@ pub struct PreparedWindow {
     pub plan: ShadowPlan,
     pub prepared_at: std::time::Instant,
     pub source_epoch: i64,
-    // Reserve a full 32 MiB slot before preparation, not after allocation.
-    // Keep it while applying too, bounding queued + applying payloads to 64 MiB.
+    // Reserve a full 256 MiB serialized-plan slot before preparation.
+    // Two slots bound queued + applying serialized payloads to 512 MiB.
+    // Decoded objects, caches and temporary copies need separate process headroom.
     _slot: OwnedSemaphorePermit,
 }
 

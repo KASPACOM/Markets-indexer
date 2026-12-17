@@ -26,7 +26,7 @@ pub(super) fn validate_change(
     metadata_limit: usize,
 ) -> Result<()> {
     // Cover strings, set/map nodes and the ordered removal list. Body and
-    // hydration allocations retain their separate 16-MiB prepared limit.
+    // hydration allocations retain their separate prepared-effect limit.
     let hashes = event
         .removed_chain_block_hashes
         .len()
@@ -81,7 +81,7 @@ impl DurableJoin {
             if self.spool.is_some() {
                 super::JOIN_CACHE_BYTES
             } else {
-                2 * 1024 * 1024
+                16 * 1024 * 1024
             },
         )?;
         let mut observed: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();

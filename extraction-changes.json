@@ -9,14 +9,12 @@
   "crates/tn12-indexer-cli/Cargo.toml": "6e8e5f2847d7259709bb507aead697785405579f6acb32c120f5f11a832b7863",
   "crates/tn12-indexer-cli/src/shadow_main.rs": "f5effc144867eb4622cb2805f87b788efb3cdc0cfe60be03b9247cfe2238dcb9",
   "crates/tn12-indexer-cli/tests/shadow_replay.rs": "d6720caaac5fcfbbec25dfc22b31b49756a1ce07ec7c63d59dca23df4aec3549",
-  "crates/tn12-indexer-crawl/Cargo.toml": "f348b2fbf793c2459c0c60ef1a884460bcd3ffc9b20d0fd03919bfa18dfa9507",
   "crates/tn12-indexer-crawl/src/bounded_notification.rs": "6eb2451f329abff5c54f1a29894845f5e64b980c489764ffb5d2e7e291096f14",
-  "crates/tn12-indexer-crawl/src/durable_continuity.rs": "52a2b0b470d8a530edbbeb22ace6f68146044fba1222cbeb5ee342dbb537a06c",
-  "crates/tn12-indexer-crawl/src/durable_event.rs": "ed27dec6e1d08ea8ca5789ec398646110f5c3dc2e9dddf9d5202717cf5f2c8de",
-  "crates/tn12-indexer-crawl/src/durable_join.rs": "c2e538d96088b4b270ba04dd9fc7de167dbf7185c4b6920fe0dda2664ebf8d3e",
+  "crates/tn12-indexer-crawl/src/durable_event.rs": "d9df83a75e725cd5b07b3fdc4d69d535020c55779125368fa55587ce2b4a4bc9",
+  "crates/tn12-indexer-crawl/src/durable_join.rs": "139fba2e1fb776ec8216a952ec612153312ece6b3a26e20abfc196cdfd61fdaf",
   "crates/tn12-indexer-crawl/src/lib.rs": "190cf84eb462c7eaaf5406f2ab120b1da92f1ca896e3bf2bb7a1d6b01d5a72ea",
   "crates/tn12-indexer-crawl/src/rpc/rest.rs": "1594cac94d85ed5e3521f802899536eceaf5f1093b6745cba500e2b20d110fc9",
-  "crates/tn12-indexer-crawl/src/shadow_source.rs": "427f3349058cd65bc21dced56e58dd441c0380d93ef1bcaac27652d91b3b9db3",
+  "crates/tn12-indexer-crawl/src/shadow_source.rs": "1371f3af4f31e82779bcbbf9143b02e89cab0bd2e9bf0dbd7db9fd863c47b6a2",
   "crates/tn12-indexer-db/shadow-migrations/001_coordination.sql": "5e0c3e3fab3c91d9374c62854c1b4e91072e3320f4304b3cafab704dca9b6ec4",
   "crates/tn12-indexer-db/src/persist.rs": "49f9a0d7a71ec67293077dce0a8cc221fcb13aba23884b7f70165c767fdb5b00",
   "crates/tn12-indexer-db/src/persist/deferred_decode.rs": "2217ec38e97637ef3f6a3cd80fe853be20db75538f80d10efa0eba50bb5c10d1",
@@ -32,5 +30,7 @@
   "scripts/shadow-v2/snapshot.py": "071b374bc016427b696c2e0a5099f8f1511d5d1e8ff625bb636242303e08f6a2",
   "scripts/shadow-v2/test_archive.py": "4e6afc52159573c8b87fb5531dd0955e38bfcc367c7648b7d4eaff1ed0a85def",
   "scripts/shadow-v2/test_coordination.py": "16f8001f578605a3aed3ef764d1761199bff854091a18e725f65dc05e5d6f935",
-  "scripts/shadow-v2/test_snapshot.py": "1924f046fca4d093be0a54a7618477f4bb8b9d8dc52bea1d9545d20dd23aa394"
+  "scripts/shadow-v2/test_snapshot.py": "1924f046fca4d093be0a54a7618477f4bb8b9d8dc52bea1d9545d20dd23aa394",
+  "crates/tn12-indexer-crawl/Cargo.toml": "f348b2fbf793c2459c0c60ef1a884460bcd3ffc9b20d0fd03919bfa18dfa9507",
+  "crates/tn12-indexer-crawl/src/durable_continuity.rs": "52a2b0b470d8a530edbbeb22ace6f68146044fba1222cbeb5ee342dbb537a06c"
 }

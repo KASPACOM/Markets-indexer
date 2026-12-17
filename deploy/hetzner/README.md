@@ -80,8 +80,8 @@ Plans/removals below that floor fail before execution, and archive export refuse
 retired ranges. Restore/replay beyond that boundary needs a newer base snapshot.
 Batch limits bound work; a scan cursor prevents unknown rows blocking later eligible
 records. Apply `evidence-budget.sql` to set the Hetzner DEV logical budget to
-128 GiB. About 157 MB accumulated in the first 20 minutes; the default 20 GiB
-would stop intake before seven-day retirement starts at that observed rate.
+256 GiB. On December 17, 2026 the logical usage was 108.44 GiB and the host
+had 1.4 TiB free. This raises capacity without enabling retention or deleting data.
 This initial allowance must be remeasured under token workload. Ingestion stops when
 relevant or unclassified evidence exhausts it. This is intentionally conservative:
 metadata and retained relevant history still grow and require capacity monitoring.
@@ -110,6 +110,31 @@ Old AWS alerts remain muted. The operator VPS runs `health_probe.py` through the
 existing Marko cron and retains the independent TN10 source-node monitor.
 Short canonical batches can delay a read for up to one second before the API
 rejects an unavailable generation; lock waits remain subject to the request deadline.
+
+### Dense-window runtime headroom (December 17, 2026)
+
+The writer stopped at the 64 MiB join-cache bound even with a one-block prefix.
+The replacement budgets are 512 MiB join cache, 256 MiB fetched bytes, 2,048
+fetched bodies, 128 MiB prepared effects, 256 MiB serialized plan, 16 MiB event
+metadata and 2,048 removed blocks. The writer container receives 16 GiB RAM.
+Keep canonical ordering, evidence verification, publication fencing, and the
+250 GiB / 80% filesystem guard. These are allowances, not preallocations.
+Decoded objects and temporary copies can exceed the accounted byte totals.
+
+Apply `processing-budget.sql` to the canonical DEV database before the writer
+upgrade. It permits 512 MiB of JSONB plan text (including whitespace expansion)
+and 262,144 steps. Existing migration checksums stay unchanged.
+
+Verify the candidate with the crawl suite (including dense acceptance, body
+overflow and removal-fence tests), import verifier and runtime image smoke.
+After deployment confirm the checkpoint passes the blocked block, measure
+block-time lag and container memory, and check API health and discovery.
+Raising budgets does not implement chunked recovery or guarantee every valid
+future workload fits. Retention and overflow handling remain separate work.
+
+Rollback the writer by restoring the previous systemd override and immutable
+image. The larger logical budget can stay: lowering it is only valid while
+retained bytes fit the old budget. Never delete evidence to force rollback.
 
 ## Dense canonical preparation
 

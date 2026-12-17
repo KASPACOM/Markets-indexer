@@ -50,6 +50,7 @@ jobs:
     - run: python scripts/shadow-v2/test_independent_history.py
     - run: python scripts/shadow-v2/test_history_evidence_backoff.py
     - run: python3 -m unittest discover -s scripts/tests -p test_capacity_report.py -v
+    - run: python scripts/shadow-v2/test_processing_budget.py
     - run: python scripts/shadow-v2/test_worker_split.py
     - run: python scripts/shadow-v2/test_completed_sync.py
     - run: python scripts/shadow-v2/test_serving_retry.py
