@@ -32,6 +32,7 @@ def export(args):
                     'instance_id':instance,'source_plan':plan,'base_hash':base,'target_hash':target,'target_score':score}
             # One server-side cursor and one bounded evidence row at a time.
             with path.open('x') as out,c.cursor(name='archive_steps') as cursor:
+                cursor.itersize=1
                 out.write(json.dumps(header)[:-1]+',"steps":[')
                 cursor.execute('SELECT kind,evidence FROM shadow_v2.steps WHERE plan_id=%s ORDER BY ordinal',(plan,))
                 first=True
@@ -45,6 +46,7 @@ def export(args):
             # from the base snapshot and ordered source bytes using the decoder.
             undo=f'{plan}.undo.jsonl'
             with (directory/undo).open('x') as out,c.cursor(name='archive_undo') as cursor:
+                cursor.itersize=1
                 cursor.execute('SELECT cursor,table_name,operation,before_row,after_row FROM shadow_v2.undo WHERE plan_id=%s ORDER BY id',(plan,))
                 for row in cursor:out.write(json.dumps(row)+'\n')
             manifest['plans'].append({'file':filename,'sha256':digest(path),'base_hash':base,'target_hash':target,

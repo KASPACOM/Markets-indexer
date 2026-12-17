@@ -6,8 +6,6 @@ ALTER TABLE shadow_v2.plans
     DROP CONSTRAINT plans_evidence_bytes_check,
     ADD CONSTRAINT plans_step_count_check CHECK(step_count >= 0) NOT VALID,
     ADD CONSTRAINT plans_evidence_bytes_check CHECK(evidence_bytes >= 0) NOT VALID;
-ALTER TABLE shadow_v2.plans VALIDATE CONSTRAINT plans_step_count_check;
-ALTER TABLE shadow_v2.plans VALIDATE CONSTRAINT plans_evidence_bytes_check;
 
 -- Header identity, total count and evidence charge are fixed before any step is
 -- applied. All pages are inserted by the trusted writer in this same transaction.
