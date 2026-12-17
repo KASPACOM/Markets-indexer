@@ -175,3 +175,50 @@ pub fn load(path: &Path) -> Result<(Value, ShadowPlan, Vec<u8>)> {
     };
     Ok((metadata, plan, input.digest.finalize().to_vec()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    struct Fixture(std::path::PathBuf);
+    impl Fixture {
+        fn new() -> Self { Self(std::env::temp_dir().join(format!("shadow-archive-{}.json",format!("{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())))) }
+    }
+    impl Drop for Fixture { fn drop(&mut self) { let _=std::fs::remove_file(&self.0); } }
+    fn header() -> String { format!(r#"{{"format":"tn10-shadow-plan/1","network":"testnet-10","target_hash":"{}","target_score":20,"steps":["#,"11".repeat(32)) }
+    #[test]
+    fn archive_stream_large_plan_preserves_order_and_receipt() {
+        let fixture=Fixture::new();
+        let mut f=std::io::BufWriter::new(File::create(&fixture.0).unwrap());
+        let mut expected=Blake2b::<U32>::new();
+        let mut write=|bytes:&[u8]| { f.write_all(bytes).unwrap();expected.update(bytes); };
+        write(header().as_bytes());
+        for ordinal in 0..300 {
+            if ordinal>0 {write(b",");}
+            let row=serde_json::to_vec(&serde_json::json!({"kind":"apply","evidence":{"ordinal":ordinal,"payload":"a".repeat(250_000)}})).unwrap();
+            write(&row);
+        }
+        write(b"]}\n");
+        drop(write);f.flush().unwrap();
+        assert!(f.get_ref().metadata().unwrap().len()>64*1024*1024);
+        let (metadata,plan,digest)=load(&fixture.0).unwrap();
+        assert_eq!(metadata["target_score"],20);
+        assert_eq!(digest,expected.finalize().to_vec());
+        let mut ordinal=0;
+        plan.visit_steps(|s| { assert_eq!(s["evidence"]["ordinal"],ordinal);ordinal+=1;Ok(()) }).unwrap();
+        assert_eq!(ordinal,300);
+        assert_eq!(plan.step_count(),300);
+    }
+    #[test]
+    fn archive_stream_rejects_oversized_record_duplicate_header_and_current_import() {
+        let fixture=Fixture::new();
+        for tail in [
+            format!(r#"{{"kind":"apply","evidence":{{"payload":"{}"}}}}]}}"#,"a".repeat(RECORD_BYTES)),
+            r#"] ,"steps":[]}"#.to_owned(),
+            r#"{"kind":"current","evidence":{}}]}"#.to_owned(),
+        ] {
+            std::fs::write(&fixture.0,header()+&tail).unwrap();
+            assert!(load(&fixture.0).is_err());
+        }
+    }
+}

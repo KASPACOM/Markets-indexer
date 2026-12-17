@@ -105,12 +105,13 @@ mod tests {
             .await
             .unwrap();
         sqlx::raw_sql(include_str!(
-            "../../../deploy/hetzner/paged-preparation.sql"
+            "../../tn12-indexer-db/shadow-migrations/017_paged_preparation.sql"
         ))
         .execute(&pool)
         .await
         .unwrap();
         sqlx::raw_sql("UPDATE shadow_v2.control SET checkpoint_hash=decode(repeat('00',32),'hex'),checkpoint_score=10").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001')").execute(&pool).await.unwrap();
         let mut spool = StepSpool::new().unwrap();
         for i in 0..300 {
             spool

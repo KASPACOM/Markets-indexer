@@ -10,7 +10,7 @@ class PagedPreparation(unittest.TestCase):
     scalar = WorkerSplit.scalar
 
     def upgrade(self):
-        self.c.execute((ROOT/'deploy/hetzner/paged-preparation.sql').read_text())
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/017_paged_preparation.sql').read_text())
 
     def header(self, epoch, prefix=None, count=300, size=75_000_000, source_epoch=0):
         return self.scalar('SELECT shadow_v2.begin_paged(%s,%s,%s,20,%s,%s,%s,%s,true)',
@@ -61,6 +61,13 @@ class PagedPreparation(unittest.TestCase):
         self.assertTrue(self.scalar('SELECT invalidation_pending FROM shadow_v2.serving'))
         self.assertEqual(self.scalar('SELECT source_epoch FROM shadow_v2.plans WHERE id=%s',(plan,)),1)
         self.assertEqual(self.scalar('SELECT checkpoint_score FROM shadow_v2.control'),10)
+
+    def test_split_identity_rejects_unsplit_paged_admission(self):
+        self.upgrade()
+        epoch=self.scalar("SELECT shadow_v2.acquire('test')")
+        with self.assertRaisesRegex(psycopg.Error,'format mismatch'):
+            self.c.execute("SELECT shadow_v2.begin_paged(%s,%s,%s,20,'[]',0,2,NULL,false)",(epoch,H0,H1))
+        self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
 
     def test_retained_budget_and_per_row_limits_still_reject(self):
         self.upgrade()

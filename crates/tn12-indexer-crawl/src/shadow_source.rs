@@ -1028,6 +1028,20 @@ impl ShadowSource {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shadow_wire_reservation_survives_queue_and_releases_on_drop() {
+        let budget=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        super::charge_window(&budget,1024).unwrap();
+        let response=(vec![0u8;1024],Some(super::WireCharge(budget.clone(),1024)));
+        let mut queued=std::collections::BTreeMap::new();
+        queued.insert(1,response);
+        assert_eq!(budget.load(std::sync::atomic::Ordering::Relaxed),1024);
+        let held=queued.remove(&1).unwrap();
+        assert_eq!(budget.load(std::sync::atomic::Ordering::Relaxed),1024);
+        drop(held);
+        assert_eq!(budget.load(std::sync::atomic::Ordering::Relaxed),0);
+    }
+
     use super::*;
     use workflow_rpc::messages::borsh::BorshServerMessageHeader;
 
