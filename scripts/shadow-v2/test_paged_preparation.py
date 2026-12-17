@@ -33,17 +33,26 @@ class PagedPreparation(unittest.TestCase):
         self.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(epoch,plan))
         self.assertEqual(self.scalar('SELECT cursor FROM shadow_v2.plans WHERE id=%s',(plan,)),1)
         self.assertEqual(self.scalar('SELECT checkpoint_score FROM shadow_v2.control'),10)
-        with self.assertRaises(psycopg.Error):
-            self.c.execute('SELECT shadow_v2.finish_step(%s,%s,1)',(epoch+1,plan))
+        self.c.execute("UPDATE shadow_v2.control SET heartbeat_at=clock_timestamp()-interval '1 hour'")
+        replacement=self.scalar("SELECT shadow_v2.acquire('replacement')")
+        self.assertGreater(replacement,epoch)
+        with self.assertRaisesRegex(psycopg.Error,'stale owner'):
+            self.c.execute('SELECT shadow_v2.finish_step(%s,%s,1)',(epoch,plan))
+        self.c.execute('SELECT shadow_v2.finish_step(%s,%s,1)',(replacement,plan))
+        self.assertEqual(self.scalar('SELECT cursor FROM shadow_v2.plans WHERE id=%s',(plan,)),2)
+        self.assertEqual(self.scalar('SELECT checkpoint_score FROM shadow_v2.control'),10)
 
     def test_later_page_failure_rolls_back_header_charge_and_invalidation(self):
         self.upgrade()
         epoch=self.scalar("SELECT shadow_v2.acquire('test')")
         self.c.execute('UPDATE shadow_v2.serving SET ready=true')
-        with self.assertRaises(psycopg.Error):
+        with self.assertRaisesRegex(psycopg.errors.CheckViolation,'steps_kind_check'):
             with self.c.transaction():
                 plan=self.header(epoch,[{'kind':'remove','evidence':{}}],source_epoch=None)
                 self.c.execute("INSERT INTO shadow_v2.steps VALUES(%s,1,'apply','{}')",(plan,))
+                self.assertEqual(self.scalar('SELECT retained_bytes FROM shadow_v2.control'),75_000_000)
+                self.assertTrue(self.scalar('SELECT invalidation_pending FROM shadow_v2.serving'))
+                self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.steps WHERE plan_id=%s',(plan,)),2)
                 self.c.execute("INSERT INTO shadow_v2.steps VALUES(%s,2,'invalid','{}')",(plan,))
         self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.plans'),0)
         self.assertEqual(self.scalar('SELECT retained_bytes FROM shadow_v2.control'),0)
@@ -73,11 +82,11 @@ class PagedPreparation(unittest.TestCase):
         self.upgrade()
         epoch=self.scalar("SELECT shadow_v2.acquire('test')")
         self.c.execute('UPDATE shadow_v2.control SET max_retained_bytes=100')
-        with self.assertRaises(psycopg.Error):
+        with self.assertRaisesRegex(psycopg.errors.CheckViolation,'control_check'):
             self.header(epoch)
         self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.plans'),0)
         self.c.execute('UPDATE shadow_v2.control SET max_retained_bytes=100000000')
-        with self.assertRaises(psycopg.Error):
+        with self.assertRaisesRegex(psycopg.errors.CheckViolation,'steps_evidence_check'):
             with self.c.transaction():
                 plan=self.header(epoch)
                 self.c.execute("INSERT INTO shadow_v2.steps VALUES(%s,0,'apply',jsonb_build_object('payload',repeat('a',8388608)))",(plan,))

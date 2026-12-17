@@ -126,7 +126,7 @@ mod tests {
                 block_hash: "11".repeat(32),
                 blue_score: 20,
             },
-            steps: json!([]),
+            steps: json!([{ "kind":"anchor", "evidence":{"hash":"11".repeat(32),"score":20,"time":2000,"daa":20,"parents":[]} }]),
             spooled: Some(spool),
         };
         for commit in [false, true] {
@@ -153,7 +153,7 @@ mod tests {
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap(),
-                300
+                301
             );
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shadow_v2.steps")
@@ -170,7 +170,12 @@ mod tests {
                         .fetch_one(&pool)
                         .await
                         .unwrap();
-                assert_eq!((count, cursor), (300, 0));
+                assert_eq!((count, cursor), (301, 0));
+                let anchor:serde_json::Value=sqlx::query_scalar("SELECT jsonb_build_object('kind',kind,'evidence',evidence) FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=0").bind(id).fetch_one(&pool).await.unwrap();
+                assert_eq!(anchor,source.steps[0]);
+                let matched:i64=sqlx::query_scalar("SELECT count(*) FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal BETWEEN 1 AND 300 AND kind='apply' AND evidence=jsonb_build_object('ordinal',ordinal-1,'payload',repeat('a',250000))").bind(id).fetch_one(&pool).await.unwrap();
+                assert_eq!(matched,300);
+
                 sqlx::query("SELECT shadow_v2.finish_step($1,$2,0)")
                     .bind(epoch)
                     .bind(id)
@@ -200,4 +205,35 @@ mod tests {
             }
         }
     }
+    #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+    async fn staged_real_writer_resumes_after_takeover_without_duplicate_effects(pool: sqlx::PgPool) {
+        sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION).execute(&pool).await.unwrap();
+        sqlx::raw_sql("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001'); UPDATE shadow_v2.control SET checkpoint_hash=decode(repeat('00',32),'hex'),checkpoint_score=10,history_start_hash=decode(repeat('00',32),'hex'),source_validated=true; SELECT shadow_v2.install_guards();").execute(&pool).await.unwrap();
+        let mut spool=StepSpool::new().unwrap();
+        for n in 1..=2 {
+            spool.push(&json!({"kind":"apply","evidence":{
+                "transaction_id":format!("{n:064x}"),"subnetwork_id":"00".repeat(20),"version":0,
+                "payload":"","is_accepted":true,"block_time":2000,
+                "accepting_block_hash":"11".repeat(32),"accepting_block_blue_score":20,"accepting_block_time":2000,
+                "inputs":[{"previous_outpoint_hash":format!("{:064x}",n+10000),"previous_outpoint_index":"0","sig_op_count":"1","signature_script":format!("41{}","22".repeat(65))}],
+                "outputs":[{"index":0,"amount":100,"script_public_key":format!("20{}ac","33".repeat(32))}]
+            }})).unwrap();
+        }
+        let source=ShadowPlan{target:ChainAnchor{network:"testnet-10".into(),block_hash:"11".repeat(32),blue_score:20},steps:json!([{"kind":"anchor","evidence":{"hash":"11".repeat(32),"score":20,"time":2000,"daa":20,"parents":[]}}]),spooled:Some(spool)};
+        let epoch:i64=sqlx::query_scalar("SELECT shadow_v2.acquire('first')").fetch_one(&pool).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();
+        let plan=begin(&mut tx,epoch,&[0;32],&source,None,false).await.unwrap();tx.commit().await.unwrap();
+        let writer=tn12_indexer_db::PgPersister::new(pool.clone()).with_bounded_writer_lock_wait();
+        writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+        writer.apply_shadow_step(epoch,plan,1).await.unwrap();
+        sqlx::query("UPDATE shadow_v2.control SET heartbeat_at=clock_timestamp()-interval '1 hour'").execute(&pool).await.unwrap();
+        let replacement:i64=sqlx::query_scalar("SELECT shadow_v2.acquire('replacement')").fetch_one(&pool).await.unwrap();
+        assert!(replacement>epoch);
+        assert!(format!("{:#}",writer.apply_shadow_step(epoch,plan,2).await.unwrap_err()).contains("stale owner"));
+        assert!(!writer.apply_shadow_step(replacement,plan,1).await.unwrap());
+        writer.apply_shadow_step(replacement,plan,2).await.unwrap();
+        let actual:(i64,i64,i64,i64)=sqlx::query_as("SELECT cursor,(SELECT count(*) FROM shadow_v2.acceptance_events WHERE plan_id=$1),(SELECT count(*) FROM shadow_v2.journal WHERE plan_id=$1 AND phase='step'),(SELECT checkpoint_score FROM shadow_v2.control) FROM shadow_v2.plans WHERE id=$1").bind(plan).fetch_one(&pool).await.unwrap();
+        assert_eq!(actual,(3,2,3,10));
+    }
+
 }
