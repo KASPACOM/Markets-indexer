@@ -42,6 +42,8 @@ pub struct DurableJoin {
     evicted: bool,
     spilled: BTreeMap<String, crate::preparation_spool::Record>,
     spool: Option<crate::preparation_spool::Records>,
+    #[cfg(test)]
+    spool_parent_loads: std::cell::Cell<usize>,
 }
 
 // Parent decoding is shared across accepted children, but cannot grow with the
@@ -113,6 +115,8 @@ impl DurableJoin {
             evicted: false,
             spilled: BTreeMap::new(),
             spool: None,
+            #[cfg(test)]
+            spool_parent_loads: std::cell::Cell::new(0),
         })
     }
 
@@ -133,6 +137,8 @@ impl DurableJoin {
             .as_ref()
             .context("missing disk preparation store")?;
         let mut parents = SpoolParents::default();
+        #[cfg(test)]
+        self.spool_parent_loads.set(0);
         for group in groups {
             let hash = group.accepting_block_hash.to_string();
             let block = self
@@ -163,6 +169,8 @@ impl DurableJoin {
                 );
                 for input in &mut tx.inputs {
                     if let Some(record) = self.spilled.get(&input.previous_outpoint_hash) {
+                        #[cfg(test)]
+                        let before_loads = parents.loads;
                         let parent =
                             parents.get(&input.previous_outpoint_hash, *record, records)?;
                         if let Some(output) = crate::cached_prevout::compatible(input, parent) {
@@ -175,6 +183,8 @@ impl DurableJoin {
                             );
                             crate::cached_prevout::hydrate(input, output);
                         }
+                        #[cfg(test)]
+                        self.spool_parent_loads.set(self.spool_parent_loads.get() + parents.loads - before_loads);
                     }
                 }
                 emit(tx)?;
@@ -576,23 +586,25 @@ mod tests {
     #[test]
     fn spooled_parent_decode_is_reused_and_hydration_is_charged_before_clone() {
         let (parent, mut child) = family(1024 * 1024);
-        child.inputs = vec![child.inputs[0].clone(); JOIN_EFFECT_BYTES / (1024 * 1024) + 1];
+        child.inputs = vec![child.inputs[0].clone(); 2];
+        let mut sibling = child.clone();
+        sibling.transaction_id = tx(3).transaction_id;
         let mut disk = DurableJoin::new_spooled(JOIN_CACHE_BYTES).unwrap();
         block(&mut disk);
         disk.remember_transaction(parent.clone()).unwrap();
         disk.remember_transaction(child.clone()).unwrap();
-        let mut parents = SpoolParents::default();
-        for _ in 0..100 {
-            parents
-                .get(
-                    &parent.transaction_id,
-                    disk.spilled[&parent.transaction_id],
-                    disk.spool.as_ref().unwrap(),
-                )
-                .unwrap();
-        }
-        assert_eq!(parents.loads, 1);
-        assert!(parents.used <= JOIN_EFFECT_BYTES);
+        disk.remember_transaction(sibling.clone()).unwrap();
+        let mut count=0;
+        disk.resolve_spooled(&[group(vec![child.transaction_id.clone(),sibling.transaction_id])],|body| {
+            assert_eq!(body.inputs.len(),2);
+            assert!(body.inputs.iter().all(|i|i.previous_outpoint_amount==Some(17)));
+            count+=1;Ok(())
+        }).unwrap();
+        assert_eq!(count,2);
+        assert_eq!(disk.spool_parent_loads.get(),1);
+        child.transaction_id=tx(4).transaction_id;
+        child.inputs=vec![child.inputs[0].clone(); JOIN_EFFECT_BYTES / (1024 * 1024) + 1];
+        disk.remember_transaction(child.clone()).unwrap();
         let mut emitted = false;
         let error = disk
             .resolve_spooled(&[group(vec![child.transaction_id])], |_| {
