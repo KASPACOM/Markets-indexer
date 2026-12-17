@@ -1,14 +1,27 @@
 #[tokio::test]
 async fn dense_single_block_spools_beyond_cache_and_effect_limits_in_node_order() {
-    dense_spool_fixture(16000, 800, 1200).await;
+    dense_spool_fixture(16000, 800, 1200, 64 * 1024 * 1024, 32 * 1024 * 1024).await;
 }
 #[tokio::test]
 async fn effects_only_overflow_uses_spool_without_cache_eviction() {
-    // 18 MB of hex payload plus ~3 MB of cache overhead fits the 64 MiB cache,
-    // while resolved effects exceed the independent 16 MiB effect allowance.
-    dense_spool_fixture(300, 25, 30000).await;
+    // Fit the normal cache while exceeding the independent aggregate effect allowance.
+    let payload = crate::durable_join::JOIN_EFFECT_BYTES / 600 + 5000;
+    dense_spool_fixture(
+        300,
+        2,
+        payload,
+        JOIN_CACHE_BYTES,
+        crate::durable_join::JOIN_EFFECT_BYTES,
+    )
+    .await;
 }
-async fn dense_spool_fixture(count: usize, per_body: usize, payload_bytes: usize) {
+async fn dense_spool_fixture(
+    count: usize,
+    per_body: usize,
+    payload_bytes: usize,
+    cache_bytes: usize,
+    min_effect_bytes: usize,
+) {
     let last_body = 2 + u8::try_from(count.div_ceil(per_body)).unwrap();
     fn transaction_id(n: usize) -> RpcHash {
         format!("{:064x}", 1_000_000 - n).parse().unwrap()
@@ -98,7 +111,11 @@ async fn dense_spool_fixture(count: usize, per_body: usize, payload_bytes: usize
         block_hash: hash(1).to_string(),
         blue_score: 1,
     };
-    let plan = source.prepare(&anchor, 10, 1).await.unwrap().unwrap();
+    let plan = source
+        .prepare_with_cache_budget(&anchor, 10, 1, cache_bytes)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(plan.spooled.is_some());
     assert_eq!(plan.step_count(), count + 1);
     assert_eq!(plan.target.block_hash, hash(2).to_string());
@@ -124,7 +141,7 @@ async fn dense_spool_fixture(count: usize, per_body: usize, payload_bytes: usize
         }
     }
     assert_eq!(seen, count);
-    assert!(total > crate::durable_join::JOIN_EFFECT_BYTES);
+    assert!(total > min_effect_bytes);
     drop(source);
     task.await.unwrap();
 }

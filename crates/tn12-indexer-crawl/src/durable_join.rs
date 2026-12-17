@@ -549,7 +549,8 @@ mod tests {
         let event = vec![group(vec![id; repeats])];
         assert!(cache
             .resolve(&event)
-            .err().expect("effect overflow must fail before cloning")
+            .err()
+            .expect("effect overflow must fail before cloning")
             .to_string()
             .contains("exceeds budget"));
     }
@@ -574,7 +575,7 @@ mod tests {
     #[test]
     fn spooled_parent_decode_is_reused_and_hydration_is_charged_before_clone() {
         let (parent, mut child) = family(1024 * 1024);
-        child.inputs = vec![child.inputs[0].clone(); 32];
+        child.inputs = vec![child.inputs[0].clone(); JOIN_EFFECT_BYTES / (1024 * 1024) + 1];
         let mut disk = DurableJoin::new_spooled(JOIN_CACHE_BYTES).unwrap();
         block(&mut disk);
         disk.remember_transaction(parent.clone()).unwrap();
@@ -676,7 +677,8 @@ mod tests {
         cache.remember_transaction(child).unwrap();
         assert!(cache
             .resolve(&[group(vec![id; JOIN_EFFECT_BYTES / (64 * 1024) + 1])])
-            .err().expect("effect overflow must fail before cloning")
+            .err()
+            .expect("effect overflow must fail before cloning")
             .to_string()
             .contains("exceeds budget"));
     }
