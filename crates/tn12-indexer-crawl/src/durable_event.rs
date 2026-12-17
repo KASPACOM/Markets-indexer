@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn ambiguous_or_oversized_metadata_is_rejected_before_join_allocation() {
         let mut e = event();
-        e.removed_chain_block_hashes = Arc::new(vec!["01".repeat(32).parse().unwrap(); 5000]);
+        e.removed_chain_block_hashes = Arc::new(vec!["01".repeat(32).parse().unwrap(); 16 * 1024 * 1024 / 512 + 1]);
         assert!(cache()
             .prepare_change(&e)
             .unwrap_err()
