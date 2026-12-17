@@ -1067,13 +1067,15 @@ mod tests {
         let mut first=ShadowSource::connect(&url,"testnet-10").await.unwrap();
         let mut second=ShadowSource::connect(&url,"testnet-10").await.unwrap();
         first.spooling=true;second.spooling=true;second.budget=first.budget.clone();
+        // Connection handshakes predate spool mode and retain their window charge.
         let budget=first.budget.clone();
+        let baseline=budget.load(Ordering::Relaxed);
         let event=VirtualChainChangedNotification{removed_chain_block_hashes:vec![].into(),added_chain_block_hashes:vec![].into(),accepted_transaction_ids:vec![].into()};
         let mut hydration=Hydration::new_mode(JOIN_CACHE_BYTES,&event,&block(1),true).unwrap();
         hydration.queue=VecDeque::from([hash(8),hash(9),hash(10)]);
         let observe=async {
             queued.notified().await; // Request 10 proves reply 9 entered Hydration's ready queue.
-            assert!(budget.load(Ordering::Relaxed)>0,"queued out-of-order reply lost its reservation");
+            assert!(budget.load(Ordering::Relaxed)>baseline,"queued out-of-order reply lost its reservation");
             release.add_permits(2);
         };
         let result=tokio::time::timeout(Duration::from_secs(5),async {
@@ -1081,7 +1083,7 @@ mod tests {
         }).await;
         server.abort();
         result.unwrap().unwrap();
-        assert_eq!(budget.load(Ordering::Relaxed),0);
+        assert_eq!(budget.load(Ordering::Relaxed),baseline);
     }
     use super::*;
     use workflow_rpc::messages::borsh::BorshServerMessageHeader;
