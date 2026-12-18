@@ -166,8 +166,17 @@ The Markets HTTPS server accepts `CF-Connecting-IP` only from the Cloudflare
 IPv4/IPv6 ranges pinned in `nginx.conf`. The rate limiter remains 20 requests per
 second with a burst of 100, keyed by the restored client address. Other virtual
 hosts do not inherit this trust. Direct callers cannot choose their rate bucket
-by supplying the header. Backend replicas sharing one egress IP still share a
-bucket; measure their traffic before changing capacity or routing.
+by supplying the header. DEV backend GETs use a service exemption for the verified NAT gateway address
+`3.77.60.57` (`nat-009b53cb1e91e5780`, VPC `vpc-0982f6dff3deccfa7`).
+Public clients and all non-GET requests retain the public quota. API/database
+admission control still applies to every request. This trusts the DEV egress
+network, not one application; unrelated workloads on that NAT also qualify.
+
+Before changing or releasing this NAT address, remove/update the exemption.
+Verify both AWS gateway ownership and an actual backend egress observation.
+Never exempt a Cloudflare proxy address or trust a client-supplied header from
+an untrusted transport peer. The shared-memory zone has a new name because
+Nginx cannot reuse a rate-limit zone with a different key during reload.
 
 Review ranges against https://www.cloudflare.com/ips-v4 and
 https://www.cloudflare.com/ips-v6 before updating them. Do not trust all peers
