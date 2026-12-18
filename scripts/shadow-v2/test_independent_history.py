@@ -42,6 +42,18 @@ class History(WorkerSplit):
         self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_parent_bodies'),1)
         self.assertTrue(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",other))
 
+    def test_parent_cache_upgrade_preserves_existing_evidence(self):
+        migration=(ROOT/'crates/tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql').read_text()
+        self.c.execute(migration)
+        self.c.execute("ALTER TABLE shadow_v2.history_parent_bodies DROP COLUMN body_bytes")
+        parent=bytes([7])*32
+        body=Jsonb({'transaction_id':parent.hex(),'outputs':[]})
+        self.c.execute("INSERT INTO shadow_v2.history_parent_bodies(txid,body,source) VALUES(%s,%s,'fixture')",(parent,body))
+        self.c.execute(migration)
+        self.c.execute(migration)
+        self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_parent_bodies"),1)
+        self.assertTrue(self.scalar("SELECT body_bytes=octet_length(body::text) FROM shadow_v2.history_parent_bodies"))
+
     def test_parent_frontier_survives_retry_and_rejects_expired_owner(self):
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql').read_text())
         self.enqueue();job,epoch=self.claim()[0]
