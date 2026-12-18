@@ -108,6 +108,9 @@ async fn pruned_node(
 
 async fn prepared_fixture(pool: &PgPool) -> (PgPersister,i64) {prepared_fixture_with_reference(pool,None).await}
 async fn prepared_fixture_with_reference(pool: &PgPool, reference: Option<(String,String)>) -> (PgPersister, i64) {
+    prepared_fixture_with_extra_input(pool,reference,false).await
+}
+async fn prepared_fixture_with_extra_input(pool: &PgPool, reference: Option<(String,String)>, extra_input: bool) -> (PgPersister, i64) {
     sqlx::raw_sql(shadow::MIGRATION)
         .execute(pool)
         .await
@@ -155,6 +158,9 @@ async fn prepared_fixture_with_reference(pool: &PgPool, reference: Option<(Strin
         ..Default::default()
     };
     if let Some((id,vout))=&reference {child.inputs[0].previous_outpoint_hash=id.clone();child.inputs[0].previous_outpoint_index=vout.clone();}
+    if extra_input {
+        child.inputs.push(RestTxInput {previous_outpoint_hash:parent.transaction_id.clone(),previous_outpoint_index:"0".into(),..Default::default()});
+    }
     let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('fixture')")
         .fetch_one(pool)
         .await
@@ -304,7 +310,10 @@ pub(crate) async fn claim_preparation_fixture(pool: &PgPool) -> (PgPersister, (i
     claim_preparation_fixture_with_reference(pool,None).await
 }
 pub(crate) async fn claim_preparation_fixture_with_reference(pool: &PgPool,reference:Option<(String,String)>) -> (PgPersister,(i64,i64,i64,String)) {
-    let (writer, id) = prepared_fixture_with_reference(pool,reference).await;
+    claim_preparation_fixture_with_extra_input(pool,reference,false).await
+}
+pub(crate) async fn claim_preparation_fixture_with_extra_input(pool: &PgPool,reference:Option<(String,String)>,extra_input:bool) -> (PgPersister,(i64,i64,i64,String)) {
+    let (writer, id) = prepared_fixture_with_extra_input(pool,reference,extra_input).await;
     sqlx::query("UPDATE shadow_v2.history_jobs SET state='pending',evidence=NULL,affected=NULL,lease_owner=NULL,lease_until=NULL WHERE id=$1")
         .bind(id).execute(pool).await.unwrap();
     let job = sqlx::query_as("SELECT id,lease_epoch,obligation_sequence,decoder_revision FROM shadow_v2.history_claim('pace',1)")

@@ -84,3 +84,19 @@ async fn parent_identity_mismatch_remains_visible_to_integrity_classifier(pool: 
     assert!(format!("{error:#}").contains("source_identity_mismatch"));
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_parent_bodies").fetch_one(&pool).await.unwrap(),0);
 }
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn failed_first_parent_is_retried_before_known_second_input(pool: PgPool) {
+    let parent:RestTransaction=serde_json::from_str(include_str!("../../tn12-indexer-crawl/tests/fixtures/pruned_funding_parent.json")).unwrap();
+    let (writer,job)=crate::independent_history::admission_tests::claim_preparation_fixture_with_extra_input(&pool,Some((parent.transaction_id.clone(),"4".into())),true).await;
+    sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql")).execute(&pool).await.unwrap();
+    let (failed,server)=source("503 Service Unavailable","{}".into()).await;
+    collect(&pool,&failed,"test-source","pace",&job).await.unwrap_err();server.await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i32>("SELECT parent_scan_offset FROM shadow_v2.history_jobs WHERE id=$1").bind(job.0).fetch_one(&pool).await.unwrap(),0);
+    assert!(writer.prepare_history_job(job.2,&job.3).await.unwrap().is_none());
+    let (recovered,server)=source("200 OK",serde_json::to_string(&parent).unwrap()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5),collect(&pool,&recovered,"test-source","pace",&job)).await.unwrap().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5),server).await.unwrap().unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_parent_bodies").fetch_one(&pool).await.unwrap(),1);
+    assert!(writer.prepare_history_job(job.2,&job.3).await.unwrap().is_some());
+}
