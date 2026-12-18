@@ -43,6 +43,12 @@ pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str
     Ok(false)
 }
 
+fn should_collect_parent(known:bool,id:&str,seen:&mut std::collections::BTreeSet<String>)->bool {
+    // Knowing one output does not establish a missing sibling. Only deduplicate
+    // whole-parent fetch attempts after checking the referenced outpoint.
+    !known && seen.insert(id.to_owned())
+}
+
 #[cfg(test)]
 #[path = "history_parents_tests.rs"]
 mod tests;
