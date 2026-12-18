@@ -21,17 +21,18 @@ pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str
         if !body.needs_input_identity(input) && !input.requires_covenant_identity() {continue;}
         let id=&input.previous_outpoint_hash;
         if !seen.insert(id.clone()) {continue;}
-        let known: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.history_parent_bodies WHERE txid=$1) OR EXISTS(SELECT 1 FROM covenant_utxos WHERE txid=$1 AND vout=$2)")
+        let known: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.history_parent_bodies WHERE txid=$1) OR EXISTS(SELECT 1 FROM covenant_utxos WHERE txid=$1 AND vout=$2) OR EXISTS(SELECT 1 FROM shadow_v2.acceptance_events a JOIN shadow_v2.steps s ON s.plan_id=a.plan_id AND s.ordinal=a.cursor JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block WHERE a.txid=$1 AND a.kind='accepted' AND s.kind='apply')")
             .bind(hex::decode(id)?).bind(input.previous_outpoint_index.parse::<i32>()?).fetch_one(pool).await?;
         if known {continue;}
         // Two jobs run concurrently. Each retains at most two bounded responses
         // per pass; already stored bodies survive lease loss and process restarts.
         fetched+=1;
-        let parent=match rest.get_transaction_with_explicit_acceptance(id).await {
+        let mut parent=match rest.get_transaction_with_explicit_acceptance(id).await {
             Ok(parent)=>parent,
             Err(error)=> {tracing::warn!(job=job.0,parent=%id,error=%error,"history parent fetch unavailable; coverage remains incomplete");continue;}
         };
         ensure!(parent.transaction_id.eq_ignore_ascii_case(id),"history integrity: parent identity mismatch");
+        parent.normalize_missing_output_indexes();
         let parent=authenticated_parent_body(&parent).context("history source_unavailable: parent commitment cannot be authenticated")?;
         let raw=serde_json::to_value(parent)?;
         ensure!(serde_json::to_vec(&raw)?.len()<=1024*1024,"history parent body exceeds evidence capacity");
