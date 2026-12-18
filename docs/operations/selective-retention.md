@@ -89,6 +89,34 @@ It does not certify dependency closure, infer physical savings or populate a
 persistent classification registry. Every reported candidate remains ineligible
 for deletion. This allows auditing real data before implementing mutation paths.
 
+## Bounded parent inspection (report-only follow-up)
+
+The `--resolve-parents` option resolves missing previous-output scripts from
+retained accepted receipts and apply evidence. It uses existing indexes, checks
+that the parent plan completed, rejects later removals, and checks transaction,
+accepting-block and output identities. Conflicting scripts remain unknown.
+Explicit parent contract bindings mark the child relevant. Only an in-memory
+copy is hydrated; stored evidence is unchanged.
+
+Each pass allows at most 64 parent lookups. Parent bodies share the report's
+8 MiB default total byte budget and 1 MiB per-body ceiling. The 10-second default
+pass budget is soft and checked before work admission; an admitted lookup can
+extend it, with each SQL statement limited to 2 seconds. No RPC calls or background jobs are added.
+Keep `classification_parents.py` beside `classification_report.py` when copying
+the report outside the repository.
+
+Ordinary version-0/1 coinbase outputs can become candidates after acceptance and
+plain-script checks. Native version-1 transfers remain unknown. Parent receipt
+matching does not recompute consensus transaction IDs or establish full ancestry
+and reverse dependencies. Candidates still authorize no deletion.
+
+A read-only DEV comparison on 2026-12-18 sampled five ranges of 256 records:
+86 relevant records remained relevant, 606 unknown records became candidates,
+and 588 remained unknown. The report resolved 256 parent inputs; each page took
+0.038–0.110 seconds. These samples do not establish whole-database coverage or
+physical space savings. Missing parents and exhausted lookup budgets still
+produce unknown classifications.
+
 ## Rollout gates
 
 1. Review live report samples and inventory every dependency/referrer.
