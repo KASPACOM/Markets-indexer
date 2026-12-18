@@ -28,8 +28,13 @@ async fn collector_fetches_once_and_reuses_authenticated_body_after_restart(pool
     collect(&pool,&rest,"test-source","pace",&job).await.unwrap();server.await.unwrap();
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_parent_bodies").fetch_one(&pool).await.unwrap(),1);
     assert!(writer.prepare_history_job(job.2,&job.3).await.unwrap().is_some());
-    // The server is gone. A new collector invocation must use durable evidence.
-    collect(&pool,&rest,"test-source","pace",&job).await.unwrap();
+    // A restart must use durable evidence without making another source request.
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let restarted=RestClient::new(format!("http://{}",listener.local_addr().unwrap())).unwrap();
+    tokio::select! {
+        result=collect(&pool,&restarted,"test-source","pace",&job) => {result.unwrap();},
+        _=listener.accept() => panic!("cached parent triggered another REST request"),
+    }
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_parent_bodies").fetch_one(&pool).await.unwrap(),1);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts").fetch_one(&pool).await.unwrap(),0);
 }
