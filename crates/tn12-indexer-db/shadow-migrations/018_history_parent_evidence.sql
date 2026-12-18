@@ -37,3 +37,16 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION shadow_v2.history_parent_cursor(bigint,bigint,text,integer) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION shadow_v2.history_parent_cursor(bigint,bigint,text,integer) TO markets_history_worker;
+-- Yield a partially scanned input page without treating it as missing evidence.
+CREATE OR REPLACE FUNCTION shadow_v2.history_parent_continue(p_job bigint,p_epoch bigint,p_owner text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+ UPDATE shadow_v2.history_jobs SET state='pending',lease_owner=NULL,lease_until=NULL,
+ next_attempt_at=clock_timestamp()+interval '500 milliseconds',updated_at=clock_timestamp(),
+ last_error='parent collection continues from durable input cursor'
+ WHERE id=p_job AND lease_epoch=p_epoch AND lease_owner=p_owner AND state='preparing'
+ AND lease_until>clock_timestamp() AND parent_scan_offset>0;
+ RETURN FOUND;
+END $$;
+REVOKE ALL ON FUNCTION shadow_v2.history_parent_continue(bigint,bigint,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION shadow_v2.history_parent_continue(bigint,bigint,text) TO markets_history_worker;

@@ -4,7 +4,7 @@ use tn12_indexer_core::{authenticated_parent_body, RestTransaction};
 use tn12_indexer_crawl::RestClient;
 
 pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str,
-    job: &(i64,i64,i64,String)) -> Result<()> {
+    job: &(i64,i64,i64,String)) -> Result<bool> {
     let raw: Value=sqlx::query_scalar("SELECT raw_transaction FROM indexer_deferred_decodes WHERE sequence=$1 AND status='pending'")
         .bind(job.2).fetch_one(pool).await?;
     let body: RestTransaction=serde_json::from_value(raw)?;
@@ -13,10 +13,10 @@ pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str
     let mut fetched=0;
     let mut seen=std::collections::BTreeSet::new();
     for (index,input) in body.inputs.iter().enumerate().skip(offset as usize) {
-        if fetched==2 {break;}
+        if fetched==2 {return Ok(true);}
         let next=if index+1==body.inputs.len(){0}else{(index+1) as i32};
         let owned:bool=sqlx::query_scalar("SELECT shadow_v2.history_parent_cursor($1,$2,$3,$4)").bind(job.0).bind(job.1).bind(owner).bind(next).fetch_one(pool).await?;
-        if !owned {return Ok(());}
+        if !owned {return Ok(false);}
 
         if !body.needs_input_identity(input) && !input.requires_covenant_identity() {continue;}
         let id=&input.previous_outpoint_hash;
@@ -39,9 +39,9 @@ pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str
         let saved:bool=sqlx::query_scalar("SELECT shadow_v2.history_store_parent($1,$2,$3,$4,$5,$6)")
             .bind(job.0).bind(job.1).bind(owner).bind(hex::decode(id)?).bind(raw).bind(source)
             .fetch_one(pool).await?;
-        if !saved {return Ok(());}
+        if !saved {return Ok(false);}
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
