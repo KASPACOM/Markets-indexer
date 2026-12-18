@@ -184,10 +184,25 @@ class Database(unittest.TestCase):
         _,reason=Parents(self.c,deadline=0).hydrate(BODY,(1,0),1024*1024,1024*1024)
         self.assertEqual(reason,'parent_time_budget')
 
+    def test_equivalent_parent_script_encodings_remain_candidates(self):
+        from psycopg.types.json import Jsonb
+        self.add_parent()
+        plain = BODY['inputs'][0]['previous_outpoint_script']
+        for supplied, retained in [(plain, '0000'+plain), ('0000'+plain, plain),
+                                   ('0000'+plain.upper(), plain)]:
+            with self.subTest(supplied=supplied, retained=retained):
+                self.c.execute("UPDATE shadow_v2.steps SET evidence=jsonb_set(evidence,'{inputs,0,previous_outpoint_script}',%s) WHERE plan_id=1", (Jsonb(supplied),))
+                self.c.execute("UPDATE shadow_v2.steps SET evidence=jsonb_set(evidence,'{outputs,0,script_public_key}',%s) WHERE plan_id=0", (Jsonb(retained),))
+                report = self.parent_report()
+                self.assertEqual(report['categories'], {'unrelated_candidate': 3})
+                self.assertEqual(report['parent_inputs_resolved'], 3)
+                self.assertEqual(report['retirable_records'], 0)
+                self.assertEqual(self.c.execute("SELECT evidence#>>'{inputs,0,previous_outpoint_script}' FROM shadow_v2.steps WHERE plan_id=1 LIMIT 1").fetchone()[0], supplied)
+
     def test_parent_script_conflict_and_wrong_output_index(self):
         self.add_parent()
         resolver=Parents(self.c)
-        _,reason=resolver.hydrate(dict(BODY, inputs=[dict(BODY['inputs'][0],previous_outpoint_script='different')]),(1,0),1024*1024,1024*1024)
+        _,reason=resolver.hydrate(dict(BODY, inputs=[dict(BODY['inputs'][0],previous_outpoint_script='000020'+'44'*32+'ac')]),(1,0),1024*1024,1024*1024)
         self.assertEqual(reason,'parent_script_conflict')
         self.c.execute("UPDATE shadow_v2.steps SET evidence=jsonb_set(evidence,'{outputs,0,index}','1') WHERE plan_id=0")
         self.assertEqual(self.parent_report()['reasons'], {'parent_output_index_mismatch':3})
