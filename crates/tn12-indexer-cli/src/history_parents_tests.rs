@@ -19,7 +19,9 @@ async fn collector_fetches_once_and_reuses_authenticated_body_after_restart(pool
     let (writer,job)=crate::independent_history::admission_tests::claim_preparation_fixture_with_reference(&pool,Some((parent.transaction_id.clone(),"4".into()))).await;
     sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql")).execute(&pool).await.unwrap();
     assert!(writer.prepare_history_job(job.2,&job.3).await.unwrap().is_none());
-    let (rest,server)=source("200 OK",body.into()).await;
+    let mut response:Value=serde_json::from_str(body).unwrap();
+    for output in response["outputs"].as_array_mut().unwrap() {output.as_object_mut().unwrap().remove("index");}
+    let (rest,server)=source("200 OK",response.to_string()).await;
     collect(&pool,&rest,"test-source","pace",&job).await.unwrap();server.await.unwrap();
     assert!(writer.prepare_history_job(job.2,&job.3).await.unwrap().is_some());
     // The server is gone. A new collector invocation must use durable evidence.
@@ -30,7 +32,7 @@ async fn collector_fetches_once_and_reuses_authenticated_body_after_restart(pool
 
 #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
 async fn absent_parent_remains_unverified_and_does_not_acquire_canonical_owner(pool: PgPool) {
-    let (_,job)=crate::independent_history::admission_tests::claim_preparation_fixture(&pool).await;
+    let (_,job)=crate::independent_history::admission_tests::claim_preparation_fixture_with_reference(&pool,Some(("ff".repeat(32),"0".into()))).await;
     sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql")).execute(&pool).await.unwrap();
     let (rest,server)=source("404 Not Found","{}".into()).await;
     collect(&pool,&rest,"test-source","pace",&job).await.unwrap();server.await.unwrap();

@@ -345,3 +345,12 @@ async fn preparation_error_and_lost_lease_are_not_counted_as_success(pool: PgPoo
         .bind(job.0).fetch_one(&pool).await.unwrap();
     assert_eq!(state, "needs_review");
 }
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn locally_supported_history_does_not_wait_for_rest(pool: PgPool) {
+    let (writer,job)=claim_preparation_fixture(&pool).await;
+    let rest=tn12_indexer_crawl::RestClient::new("http://127.0.0.1:9".to_string()).unwrap();
+    // No parent-evidence table is installed. A local repair must neither query
+    // that optional cache nor require the configured network source to work.
+    assert!(prepare_one(&pool,&writer,"pace",Some(&job),Some(&rest),Some("offline")).await.unwrap());
+}
