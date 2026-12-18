@@ -309,7 +309,7 @@ async fn claim_preparation_fixture(pool: &PgPool) -> (PgPersister, (i64, i64, i6
 #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
 async fn preparation_success_is_counted_for_fast_pacing(pool: PgPool) {
     let (writer, job) = claim_preparation_fixture(&pool).await;
-    assert!(prepare_one(&pool, &writer, "pace", Some(&job)).await.unwrap());
+    assert!(prepare_one(&pool, &writer, "pace", Some(&job), None, None).await.unwrap());
     let state: String = sqlx::query_scalar("SELECT state FROM shadow_v2.history_jobs WHERE id=$1")
         .bind(job.0).fetch_one(&pool).await.unwrap();
     assert_eq!(state, "prepared");
@@ -320,7 +320,7 @@ async fn unavailable_preparation_is_not_counted_as_success(pool: PgPool) {
     let (writer, job) = claim_preparation_fixture(&pool).await;
     // The retained obligation is no longer mature enough for preparation.
     sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=0").execute(&pool).await.unwrap();
-    assert!(!prepare_one(&pool, &writer, "pace", Some(&job)).await.unwrap());
+    assert!(!prepare_one(&pool, &writer, "pace", Some(&job), None, None).await.unwrap());
     let state: String = sqlx::query_scalar("SELECT state FROM shadow_v2.history_jobs WHERE id=$1")
         .bind(job.0).fetch_one(&pool).await.unwrap();
     assert_eq!(state, "retry");
@@ -331,10 +331,10 @@ async fn preparation_error_and_lost_lease_are_not_counted_as_success(pool: PgPoo
     let (writer, mut job) = claim_preparation_fixture(&pool).await;
     sqlx::query("UPDATE shadow_v2.history_jobs SET lease_epoch=lease_epoch+1 WHERE id=$1")
         .bind(job.0).execute(&pool).await.unwrap();
-    assert!(!prepare_one(&pool, &writer, "pace", Some(&job)).await.unwrap());
+    assert!(!prepare_one(&pool, &writer, "pace", Some(&job), None, None).await.unwrap());
     job.1 += 1;
     job.3 = "unapproved-decoder".into();
-    assert!(!prepare_one(&pool, &writer, "pace", Some(&job)).await.unwrap());
+    assert!(!prepare_one(&pool, &writer, "pace", Some(&job), None, None).await.unwrap());
     let state: String = sqlx::query_scalar("SELECT state FROM shadow_v2.history_jobs WHERE id=$1")
         .bind(job.0).fetch_one(&pool).await.unwrap();
     assert_eq!(state, "needs_review");

@@ -5,6 +5,7 @@ mod archive_stream;
 mod direct_sync;
 mod split_repair;
 mod independent_history;
+mod history_parents;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -215,6 +216,7 @@ async fn main() -> Result<()> {
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/012_independent_history.sql")).execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/014_history_ready_claim.sql")).execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/016_history_evidence_backoff.sql")).execute(&mut *tx).await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql")).execute(&mut *tx).await?;
             sqlx::query("SELECT shadow_v2.history_set_decoder($1)")
                 .bind(shadow::repair_decoder_revision()).execute(&mut *tx).await?;
             tx.commit().await?;

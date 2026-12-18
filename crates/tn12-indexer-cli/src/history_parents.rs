@@ -1,0 +1,44 @@
+//! Read-only source collection, separate from canonical mutations.
+use super::*;
+use tn12_indexer_core::{authenticated_parent_body, RestTransaction};
+use tn12_indexer_crawl::RestClient;
+
+pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str,
+    job: &(i64,i64,i64,String)) -> Result<()> {
+    let raw: Value=sqlx::query_scalar("SELECT raw_transaction FROM indexer_deferred_decodes WHERE sequence=$1 AND status='pending'")
+        .bind(job.2).fetch_one(pool).await?;
+    let body: RestTransaction=serde_json::from_value(raw)?;
+    ensure!(body.inputs.len()<=256,"history oversized: parent frontier exceeds 256 inputs");
+    let offset:i32=sqlx::query_scalar("SELECT parent_scan_offset FROM shadow_v2.history_jobs WHERE id=$1").bind(job.0).fetch_one(pool).await?;
+    let mut fetched=0;
+    let mut seen=std::collections::BTreeSet::new();
+    for (index,input) in body.inputs.iter().enumerate().skip(offset as usize) {
+        if fetched==2 {break;}
+        let next=if index+1==body.inputs.len(){0}else{(index+1) as i32};
+        let owned:bool=sqlx::query_scalar("SELECT shadow_v2.history_parent_cursor($1,$2,$3,$4)").bind(job.0).bind(job.1).bind(owner).bind(next).fetch_one(pool).await?;
+        if !owned {return Ok(());}
+
+        if !body.needs_input_identity(input) && !input.requires_covenant_identity() {continue;}
+        let id=&input.previous_outpoint_hash;
+        if !seen.insert(id.clone()) {continue;}
+        let known: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.history_parent_bodies WHERE txid=$1) OR EXISTS(SELECT 1 FROM covenant_utxos WHERE txid=$1 AND vout=$2)")
+            .bind(hex::decode(id)?).bind(input.previous_outpoint_index.parse::<i32>()?).fetch_one(pool).await?;
+        if known {continue;}
+        // Two jobs run concurrently. Each retains at most two bounded responses
+        // per pass; already stored bodies survive lease loss and process restarts.
+        fetched+=1;
+        let parent=match rest.get_transaction_with_explicit_acceptance(id).await {
+            Ok(parent)=>parent,
+            Err(error)=> {tracing::warn!(job=job.0,parent=%id,error=%error,"history parent fetch unavailable; coverage remains incomplete");continue;}
+        };
+        ensure!(parent.transaction_id.eq_ignore_ascii_case(id),"history integrity: parent identity mismatch");
+        let parent=authenticated_parent_body(&parent).context("history source_unavailable: parent commitment cannot be authenticated")?;
+        let raw=serde_json::to_value(parent)?;
+        ensure!(serde_json::to_vec(&raw)?.len()<=1024*1024,"history parent body exceeds evidence capacity");
+        let saved:bool=sqlx::query_scalar("SELECT shadow_v2.history_store_parent($1,$2,$3,$4,$5,$6)")
+            .bind(job.0).bind(job.1).bind(owner).bind(hex::decode(id)?).bind(raw).bind(source)
+            .fetch_one(pool).await?;
+        if !saved {return Ok(());}
+    }
+    Ok(())
+}
