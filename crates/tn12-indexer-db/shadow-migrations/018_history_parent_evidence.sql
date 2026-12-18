@@ -3,6 +3,7 @@ ALTER TABLE shadow_v2.history_jobs ADD COLUMN IF NOT EXISTS parent_scan_offset i
 CREATE TABLE IF NOT EXISTS shadow_v2.history_parent_bodies (
  txid bytea PRIMARY KEY CHECK(octet_length(txid)=32),
  body jsonb NOT NULL CHECK(octet_length(body::text)<=1048576),
+ body_bytes integer GENERATED ALWAYS AS (octet_length(body::text)) STORED,
  source text NOT NULL CHECK(length(source) BETWEEN 1 AND 2048),
  collected_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
@@ -21,7 +22,7 @@ BEGIN
  SELECT body INTO existing FROM shadow_v2.history_parent_bodies WHERE txid=p_txid;
  IF FOUND THEN RETURN existing=p_body; END IF;
  IF (SELECT count(*) FROM shadow_v2.history_parent_bodies)>=4096 OR
- (SELECT coalesce(sum(octet_length(body::text)),0) FROM shadow_v2.history_parent_bodies)+octet_length(p_body::text)>268435456 THEN RAISE EXCEPTION 'history parent evidence capacity reached'; END IF;
+ (SELECT coalesce(sum(body_bytes),0) FROM shadow_v2.history_parent_bodies)+octet_length(p_body::text)>268435456 THEN RAISE EXCEPTION 'history parent evidence capacity reached'; END IF;
  INSERT INTO shadow_v2.history_parent_bodies(txid,body,source) VALUES(p_txid,p_body,p_source);
  RETURN true;
 END $$;
