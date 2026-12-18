@@ -1687,3 +1687,42 @@ async fn history_native_full_burn_preserves_scope_and_reorg_balance(pool:PgPool)
 async fn history_native_first_spend_initializes_only_authenticated_state(pool:PgPool) {
     history_spent_case(pool,true,None,true,false,"null_state").await;
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_cached_plain_parent_unblocks_preparation_without_importing_parent(pool: PgPool) {
+    let (writer,job)=independent_history_fixture(&pool).await;
+    sqlx::raw_sql(include_str!("../shadow-migrations/018_history_parent_evidence.sql")).execute(&pool).await.unwrap();
+    let parent:RestTransaction=serde_json::from_str(include_str!("../../tn12-indexer-crawl/tests/fixtures/pruned_funding_parent.json")).unwrap();
+    let parent=tn12_indexer_core::authenticated_parent_body(&parent).unwrap();
+    let sequence:i64=sqlx::query_scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE id=$1").bind(job).fetch_one(&pool).await.unwrap();
+    let mut raw:Value=sqlx::query_scalar("SELECT raw_transaction FROM indexer_deferred_decodes WHERE sequence=$1").bind(sequence).fetch_one(&pool).await.unwrap();
+    raw["inputs"][0]["previous_outpoint_hash"]=json!(parent.transaction_id);
+    raw["inputs"][0]["previous_outpoint_index"]=json!("4");
+    sqlx::query("UPDATE indexer_deferred_decodes SET raw_transaction=$2 WHERE sequence=$1").bind(sequence).bind(raw).execute(&pool).await.unwrap();
+    assert!(writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().is_none());
+    sqlx::query("INSERT INTO shadow_v2.history_parent_bodies(txid,body,source) VALUES($1,$2,'test')").bind(hex::decode(&parent.transaction_id).unwrap()).bind(json!(parent)).execute(&pool).await.unwrap();
+    let (proof,affected,epoch)=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().unwrap();
+    assert_eq!(proof["evidence"]["parents"][0]["is_accepted"],false);
+    sqlx::query("UPDATE shadow_v2.history_jobs SET evidence=$2,affected=$3,source_epoch=$4 WHERE id=$1").bind(job).bind(proof).bind(affected).bind(epoch).execute(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let (epoch,plan)=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().unwrap();
+    writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();tx.commit().await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1").bind(job).fetch_one(&pool).await.unwrap(),1);
+    assert!(!writer.has_utxo(&parent.transaction_id,4).await.unwrap());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_cache_does_not_authorize_unverified_parent_or_covenant_import(pool: PgPool) {
+    let (writer,job)=independent_history_fixture(&pool).await;
+    sqlx::raw_sql(include_str!("../shadow-migrations/018_history_parent_evidence.sql")).execute(&pool).await.unwrap();
+    let parent:RestTransaction=serde_json::from_str(include_str!("../../tn12-indexer-crawl/tests/fixtures/pruned_funding_parent.json")).unwrap();
+    let sequence:i64=sqlx::query_scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE id=$1").bind(job).fetch_one(&pool).await.unwrap();
+    let mut raw:Value=sqlx::query_scalar("SELECT raw_transaction FROM indexer_deferred_decodes WHERE sequence=$1").bind(sequence).fetch_one(&pool).await.unwrap();
+    raw["inputs"][0]["previous_outpoint_hash"]=json!(parent.transaction_id);raw["inputs"][0]["previous_outpoint_index"]=json!("0");
+    sqlx::query("UPDATE indexer_deferred_decodes SET raw_transaction=$2 WHERE sequence=$1").bind(sequence).bind(raw).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO shadow_v2.history_parent_bodies(txid,body,source) VALUES($1,$2,'test')").bind(hex::decode(&parent.transaction_id).unwrap()).bind(json!(parent)).execute(&pool).await.unwrap();
+    assert!(writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().is_none(),"covenant parent still requires lineage");
+    sqlx::query("UPDATE shadow_v2.history_parent_bodies SET body=jsonb_set(body,'{outputs,4,amount}','1')").execute(&pool).await.unwrap();
+    assert!(writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap_err().to_string().contains("commitment mismatch"));
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts").fetch_one(&pool).await.unwrap(),0);
+}

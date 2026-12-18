@@ -23,6 +23,25 @@ class History(WorkerSplit):
     def claim(self,owner='worker'):
         return self.c.execute("SELECT id,lease_epoch FROM shadow_v2.history_claim(%s,2)",(owner,)).fetchall()
 
+    def test_parent_collection_is_leased_bounded_and_not_canonical(self):
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql').read_text())
+        self.enqueue(1); self.enqueue(2)
+        parent=bytes([7])*32
+        raw={'inputs':[{'previous_outpoint_hash':parent.hex()}]}
+        self.c.execute("UPDATE indexer_deferred_decodes SET raw_transaction=%s WHERE sequence=1",(Jsonb(raw),))
+        (job,epoch),other=self.claim()
+        body=Jsonb({'transaction_id':parent.hex(),'outputs':[]})
+        query="SELECT shadow_v2.history_store_parent(%s,%s,'worker',%s,%s,'https://source.example')"
+        self.assertFalse(self.scalar(query,(job,epoch+1,parent,body)))
+        self.assertTrue(self.scalar(query,(job,epoch,parent,body)))
+        self.assertTrue(self.scalar(query,(job,epoch,parent,body)))
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_parent_bodies'),1)
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_receipts'),0)
+        self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
+        self.scalar("SELECT shadow_v2.history_failed(%s,%s,'worker','source_unavailable','other parent absent')",(job,epoch))
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_parent_bodies'),1)
+        self.assertTrue(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",other))
+
     def test_claim_does_not_spend_leases_on_blocked_family_children(self):
         for n in range(1, 103):
             self.enqueue(n)
