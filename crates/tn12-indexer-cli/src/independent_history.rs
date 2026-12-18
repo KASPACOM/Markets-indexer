@@ -92,7 +92,7 @@ async fn prepare_one(
     let Some((id, epoch, sequence, decoder)) = job else {
         return Ok(false);
     };
-    let result = async {
+    let result: Result<Option<(Value,Value,i64)>> = async {
         // Network availability must not regress a repair already supported locally.
         let local=writer.prepare_history_job(*sequence, decoder).await?;
         if local.is_some() {return Ok(local);}
