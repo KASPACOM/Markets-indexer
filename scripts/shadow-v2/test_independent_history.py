@@ -23,6 +23,61 @@ class History(WorkerSplit):
     def claim(self,owner='worker'):
         return self.c.execute("SELECT id,lease_epoch FROM shadow_v2.history_claim(%s,2)",(owner,)).fetchall()
 
+    def test_parent_collection_is_leased_bounded_and_not_canonical(self):
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql').read_text())
+        self.enqueue(1); self.enqueue(2)
+        parent=bytes([7])*32
+        raw={'inputs':[{'previous_outpoint_hash':parent.hex()}]}
+        self.c.execute("UPDATE indexer_deferred_decodes SET raw_transaction=%s WHERE sequence=1",(Jsonb(raw),))
+        (job,epoch),other=self.claim()
+        body=Jsonb({'transaction_id':parent.hex(),'outputs':[]})
+        query="SELECT shadow_v2.history_store_parent(%s,%s,'worker',%s,%s,'https://source.example')"
+        self.assertFalse(self.scalar(query,(job,epoch+1,parent,body)))
+        self.assertTrue(self.scalar(query,(job,epoch,parent,body)))
+        self.assertTrue(self.scalar(query,(job,epoch,parent,body)))
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_parent_bodies'),1)
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_receipts'),0)
+        self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
+        self.scalar("SELECT shadow_v2.history_failed(%s,%s,'worker','source_unavailable','other parent absent')",(job,epoch))
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_parent_bodies'),1)
+        self.assertTrue(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",other))
+
+    def test_parent_cache_upgrade_preserves_existing_evidence(self):
+        migration=(ROOT/'crates/tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql').read_text()
+        self.c.execute(migration)
+        self.c.execute("ALTER TABLE shadow_v2.history_parent_bodies DROP COLUMN body_bytes")
+        parent=bytes([7])*32
+        body=Jsonb({'transaction_id':parent.hex(),'outputs':[]})
+        self.c.execute("INSERT INTO shadow_v2.history_parent_bodies(txid,body,source) VALUES(%s,%s,'fixture')",(parent,body))
+        self.c.execute(migration)
+        self.c.execute(migration)
+        self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_parent_bodies"),1)
+        self.assertTrue(self.scalar("SELECT body_bytes=octet_length(body::text) FROM shadow_v2.history_parent_bodies"))
+
+    def test_parent_frontier_survives_retry_and_rejects_expired_owner(self):
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql').read_text())
+        self.enqueue();job,epoch=self.claim()[0]
+        q="SELECT shadow_v2.history_parent_cursor(%s,%s,'worker',%s)"
+        self.assertTrue(self.scalar(q,(job,epoch,2)))
+        self.c.execute("UPDATE shadow_v2.history_jobs SET lease_until=clock_timestamp()-interval '1 second'")
+        self.assertFalse(self.scalar(q,(job,epoch,3)))
+        new_job,new_epoch=self.claim()[0]
+        self.assertEqual(new_job,job)
+        self.assertEqual(self.scalar("SELECT parent_scan_offset FROM shadow_v2.history_jobs WHERE id=%s",(job,)),2)
+        self.assertFalse(self.scalar(q,(job,epoch,0)))
+        self.assertTrue(self.scalar(q,(job,new_epoch,0)))
+
+    def test_parent_page_yields_without_failure_backoff(self):
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql').read_text())
+        self.enqueue();job,epoch=self.claim()[0]
+        self.assertFalse(self.scalar("SELECT shadow_v2.history_parent_continue(%s,%s,'worker')",(job,epoch)))
+        self.scalar("SELECT shadow_v2.history_parent_cursor(%s,%s,'worker',2)",(job,epoch))
+        self.assertTrue(self.scalar("SELECT shadow_v2.history_parent_continue(%s,%s,'worker')",(job,epoch)))
+        self.assertFalse(self.scalar("SELECT shadow_v2.history_failed(%s,%s,'worker','source_unavailable','old attempt')",(job,epoch)))
+        self.assertEqual(self.scalar("SELECT state FROM shadow_v2.history_jobs WHERE id=%s",(job,)),'pending')
+        self.assertTrue(self.scalar("SELECT next_attempt_at<clock_timestamp()+interval '1 second' FROM shadow_v2.history_jobs WHERE id=%s",(job,)))
+        self.assertEqual(self.scalar("SELECT parent_scan_offset FROM shadow_v2.history_jobs WHERE id=%s",(job,)),2)
+
     def test_claim_does_not_spend_leases_on_blocked_family_children(self):
         for n in range(1, 103):
             self.enqueue(n)

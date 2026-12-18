@@ -423,12 +423,16 @@ async fn missing_identity_does_not_hide_conflicting_known_script(pool: PgPool) {
 }
 
 async fn pending_plain_funding(pool: &PgPool) -> (RestTransaction, Value) {
+    pending_plain_funding_with_reference(pool,None).await
+}
+async fn pending_plain_funding_with_reference(pool: &PgPool, reference: Option<(String,String)>) -> (RestTransaction, Value) {
     let mut parent = identity_body(1, None);
     parent.version = 0;
     parent.subnetwork_id = "0100000000000000000000000000000000000000".into();
     parent.outputs[0].script_public_key = format!("20{}ac", "71".repeat(32));
     let mut child = identity_body(2, Some(1));
     child.inputs[0].previous_outpoint_script = None;
+    if let Some((id,vout))=&reference { child.inputs[0].previous_outpoint_hash=id.clone();child.inputs[0].previous_outpoint_index=vout.clone(); }
     let mut change=parent.outputs[0].clone();
     change.index=1;
     child.outputs.push(change);
@@ -459,6 +463,7 @@ async fn pending_plain_funding(pool: &PgPool) -> (RestTransaction, Value) {
         .execute(pool)
         .await
         .unwrap();
+    if reference.is_some() {return (child,Value::Null);}
     let step = writer
         .prepare_shadow_funding_repair(&child.transaction_id)
         .await
@@ -936,7 +941,7 @@ async fn independent_history_fixture(pool: &PgPool) -> (PgPersister,i64) {
     let (body, _) = pending_plain_funding(pool).await;
     prepare_history_fixture(pool, &body).await
 }
-async fn prepare_history_fixture(pool: &PgPool, body: &RestTransaction) -> (PgPersister,i64) {
+async fn claim_history_fixture(pool: &PgPool) -> (PgPersister,i64,i64,i64) {
     let mut tx=pool.begin().await.unwrap();
     sqlx::query("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001')").execute(&mut *tx).await.unwrap();
     sqlx::query("UPDATE shadow_v2.control SET seed_manifest='{\"decoder_revision\":\"fixture\"}'").execute(&mut *tx).await.unwrap();
@@ -951,6 +956,10 @@ async fn prepare_history_fixture(pool: &PgPool, body: &RestTransaction) -> (PgPe
     sqlx::query("SELECT shadow_v2.history_discover($1,16)").bind(tn12_indexer_decoder::revision()).execute(pool).await.unwrap();
     let (job,lease,sequence):(i64,i64,i64)=sqlx::query_as("SELECT id,lease_epoch,obligation_sequence FROM shadow_v2.history_claim('fixture',1)").fetch_one(pool).await.unwrap();
     let writer=PgPersister::new(pool.clone());
+    (writer,job,lease,sequence)
+}
+async fn prepare_history_fixture(pool: &PgPool, body: &RestTransaction) -> (PgPersister,i64) {
+    let (writer,job,lease,sequence)=claim_history_fixture(pool).await;
     let (proof,affected,epoch)=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().unwrap();
     assert_eq!(proof["evidence"]["body"]["transaction_id"],body.transaction_id);
     sqlx::query("SELECT shadow_v2.history_prepared($1,$2,'fixture',$3,$4,$5)")
@@ -1686,4 +1695,37 @@ async fn history_native_full_burn_preserves_scope_and_reorg_balance(pool:PgPool)
 #[sqlx::test(migrations = "./migrations")]
 async fn history_native_first_spend_initializes_only_authenticated_state(pool:PgPool) {
     history_spent_case(pool,true,None,true,false,"null_state").await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_cached_plain_parent_unblocks_preparation_without_importing_parent(pool: PgPool) {
+    let parent:RestTransaction=serde_json::from_str(include_str!("../../tn12-indexer-crawl/tests/fixtures/pruned_funding_parent.json")).unwrap();
+    let parent=tn12_indexer_core::authenticated_parent_body(&parent).unwrap();
+    pending_plain_funding_with_reference(&pool,Some((parent.transaction_id.clone(),"4".into()))).await;
+    let (writer,job,lease,sequence)=claim_history_fixture(&pool).await;
+    sqlx::raw_sql(include_str!("../shadow-migrations/018_history_parent_evidence.sql")).execute(&pool).await.unwrap();
+    assert!(writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().is_none());
+    sqlx::query("INSERT INTO shadow_v2.history_parent_bodies(txid,body,source) VALUES($1,$2,'test')").bind(hex::decode(&parent.transaction_id).unwrap()).bind(json!(parent)).execute(&pool).await.unwrap();
+    let (proof,affected,epoch)=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().unwrap();
+    assert_eq!(proof["evidence"]["parents"][0]["is_accepted"],false);
+    sqlx::query("SELECT shadow_v2.history_prepared($1,$2,'fixture',$3,$4,$5)").bind(job).bind(lease).bind(proof).bind(affected).bind(epoch).execute(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let (epoch,plan)=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().unwrap();
+    writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();tx.commit().await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1").bind(job).fetch_one(&pool).await.unwrap(),1);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM covenant_utxos WHERE txid=$1").bind(hex::decode(&parent.transaction_id).unwrap()).fetch_one(&pool).await.unwrap(),0,"no parent output, including covenant siblings, may be imported");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_cache_does_not_authorize_unverified_parent_or_covenant_import(pool: PgPool) {
+    let parent:RestTransaction=serde_json::from_str(include_str!("../../tn12-indexer-crawl/tests/fixtures/pruned_funding_parent.json")).unwrap();
+    let parent=tn12_indexer_core::authenticated_parent_body(&parent).unwrap();
+    pending_plain_funding_with_reference(&pool,Some((parent.transaction_id.clone(),"0".into()))).await;
+    let (writer,job,lease,sequence)=claim_history_fixture(&pool).await;
+    sqlx::raw_sql(include_str!("../shadow-migrations/018_history_parent_evidence.sql")).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO shadow_v2.history_parent_bodies(txid,body,source) VALUES($1,$2,'test')").bind(hex::decode(&parent.transaction_id).unwrap()).bind(json!(parent)).execute(&pool).await.unwrap();
+    assert!(writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().is_none(),"covenant parent still requires lineage");
+    sqlx::query("UPDATE shadow_v2.history_parent_bodies SET body=jsonb_set(body,'{outputs,4,amount}','1')").execute(&pool).await.unwrap();
+    assert!(writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap_err().to_string().contains("commitment mismatch"));
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts").fetch_one(&pool).await.unwrap(),0);
 }

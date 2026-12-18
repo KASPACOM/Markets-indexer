@@ -48,3 +48,7 @@ fn should_collect_parent(known:bool,id:&str,seen:&mut std::collections::BTreeSet
     // whole-parent fetch attempts after checking the referenced outpoint.
     !known && seen.insert(id.to_owned())
 }
+
+#[cfg(test)]
+#[path = "history_parents_tests.rs"]
+mod tests;

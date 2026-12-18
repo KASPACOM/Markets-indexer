@@ -88,3 +88,25 @@ pub fn authenticated_parent_body(tx: &RestTransaction) -> Option<RestTransaction
     }).collect();
     Some(body)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parent() -> RestTransaction {serde_json::from_str(include_str!("../../tn12-indexer-crawl/tests/fixtures/pruned_funding_parent.json")).unwrap()}
+    #[test]
+    fn parent_commitment_and_untrusted_claims() {
+        let mut p=parent(); assert!(output_commitment_matches(&p));
+        p.is_accepted=true; p.accepting_block_hash=Some("ff".repeat(32));
+        p.outputs[4].script_public_key_address=Some("untrusted".into());
+        let verified=authenticated_parent_body(&p).unwrap();
+        assert!(!verified.is_accepted);assert!(verified.accepting_block_hash.is_none());
+        assert!(verified.outputs[4].script_public_key_address.is_none());
+        assert!(output_commitment_matches(&verified));
+    }
+    #[test]
+    fn altered_parent_cannot_supply_a_prevout() {
+        let mut p=parent();p.outputs[4].amount+=1;assert!(authenticated_parent_body(&p).is_none());
+        let mut p=parent();p.inputs[0].previous_outpoint_hash="ff".repeat(32);assert!(authenticated_parent_body(&p).is_none());
+        let mut p=parent();p.outputs[0].index=99;assert!(authenticated_parent_body(&p).is_none());
+    }
+}
