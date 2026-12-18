@@ -35,6 +35,7 @@ name = "tn10-shadow-indexer"
 path = "src/shadow_main.rs"
 
 [dev-dependencies]
+chrono = { workspace = true }
 borsh = { workspace = true }
 futures = { workspace = true }
 kaspa-consensus-core = { workspace = true }

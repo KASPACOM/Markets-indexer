@@ -4,7 +4,8 @@ use tokio::io::{AsyncReadExt,AsyncWriteExt};
 async fn source(status: &str, body: String) -> (RestClient,tokio::task::JoinHandle<()>) {
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rest=RestClient::new(format!("http://{}",listener.local_addr().unwrap())).unwrap();
-    let response=format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+    let date=chrono::Utc::now().to_rfc2822();
+    let response=format!("HTTP/1.1 {status}\r\nDate: {date}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
     let handle=tokio::spawn(async move {
         let (mut socket,_)=listener.accept().await.unwrap();let mut request=[0;8192];socket.read(&mut request).await.unwrap();
         socket.write_all(response.as_bytes()).await.unwrap();
