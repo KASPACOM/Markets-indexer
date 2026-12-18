@@ -74,9 +74,15 @@ indexes and actual reusable/filesystem space. Ordinary deletion and VACUUM often
 make space reusable without shrinking files; do not run VACUUM FULL on live tables
 as routine maintenance. Keep emergency disk guards while adding growth forecasts.
 
-## First implementation: report only
+## Planned first implementation: report only
 
-`classification_report.py` performs a bounded, repeatable-read, READ ONLY scan
+This design PR does not add the audit tool. The implementation is in
+[PR #170](https://github.com/KASPACOM/Markets-indexer/pull/170), with regression
+tests and CI integration in
+[PR #171](https://github.com/KASPACOM/Markets-indexer/pull/171). Rollout gate 1
+requires those follow-up changes to be available and validated.
+
+The proposed `classification_report.py` performs a bounded, repeatable-read, READ ONLY scan
 with no ownership lock, schema changes, RPC requests or deletes. It reports
 record categories, reasons, logical evidence bytes and a continuation cursor.
 It does not certify dependency closure, infer physical savings or populate a
