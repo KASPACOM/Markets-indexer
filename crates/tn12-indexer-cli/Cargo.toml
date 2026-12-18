@@ -15,6 +15,7 @@ name = "covenant-tools"
 path = "src/main.rs"
 
 [dependencies]
+blake2 = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 hex = { workspace = true }
@@ -34,6 +35,7 @@ name = "tn10-shadow-indexer"
 path = "src/shadow_main.rs"
 
 [dev-dependencies]
+chrono = { workspace = true }
 borsh = { workspace = true }
 futures = { workspace = true }
 kaspa-consensus-core = { workspace = true }

@@ -26,14 +26,14 @@ fn candidate(body: &RestTransaction, decoders: &DecoderRegistry) -> bool {
         && body
             .accepting_block_time
             .is_some_and(|s| s > 0 && i64::try_from(s).is_ok())
-        && body.inputs.len() == 1
-        && (1..=2).contains(&body.outputs.len())
+        && !body.inputs.is_empty()
+        && !body.outputs.is_empty()
         && body.inputs.iter().all(|i| {
             hash32(&i.previous_outpoint_hash)
                 && i.previous_outpoint_index
                     .parse::<i32>()
                     .is_ok_and(|v| v >= 0)
-                && i.sig_op_count == "1"
+                && i.sig_op_count.parse::<u8>().is_ok_and(|count| count > 0)
                 && !i.requires_covenant_identity()
                 && i.previous_outpoint_script
                     .as_deref()
@@ -124,11 +124,13 @@ impl PgPersister {
             .collect();
         let parents: Vec<Vec<u8>> = bodies
             .iter()
-            .map(|b| hex::decode(&b.inputs[0].previous_outpoint_hash))
+            .flat_map(|b| b.inputs.iter())
+            .map(|input| hex::decode(&input.previous_outpoint_hash))
             .collect::<std::result::Result<_, _>>()?;
         let vouts: Vec<i32> = bodies
             .iter()
-            .map(|b| b.inputs[0].previous_outpoint_index.parse())
+            .flat_map(|b| b.inputs.iter())
+            .map(|input| input.previous_outpoint_index.parse())
             .collect::<std::result::Result<_, _>>()?;
         // Any stored involvement needs scalar processing, even if the source
         // presents a standard signature and public-key outputs.
@@ -228,6 +230,17 @@ mod tests {
                 "accepted {path}"
             );
         }
+        let mut multi = source.clone();
+        let mut input=multi["inputs"][0].clone();
+        input["sig_op_count"]=serde_json::json!("2");
+        multi["inputs"].as_array_mut().unwrap().push(input);
+        assert!(candidate(&serde_json::from_value(multi.clone()).unwrap(),&registry));
+        for count in ["0","256","not-a-count",""] {
+            let mut bad=multi.clone();bad["inputs"][1]["sig_op_count"]=serde_json::json!(count);
+            assert!(!candidate(&serde_json::from_value(bad).unwrap(),&registry));
+        }
+        multi["inputs"][1]["previous_outpoint_script"]=serde_json::json!(format!("aa20{}87","11".repeat(32)));
+        assert!(!candidate(&serde_json::from_value(multi).unwrap(),&registry));
         let mut bound = source;
         bound["outputs"][0]["covenant_id"] = serde_json::json!("04".repeat(32));
         assert!(!candidate(

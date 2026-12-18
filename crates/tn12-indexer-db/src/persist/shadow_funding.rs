@@ -137,17 +137,26 @@ pub(super) async fn hydrate(
         if !needed {
             continue;
         }
-        let parent = retained_parent(&mut *conn, &input.previous_outpoint_hash).await?;
-        let Some(parent) = parent else { continue };
+        let retained = retained_parent(&mut *conn, &input.previous_outpoint_hash).await?;
+        let cached = if retained.is_none() {
+            let installed: bool = sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_parent_bodies') IS NOT NULL").fetch_one(&mut *conn).await?;
+            if installed {
+                sqlx::query_scalar::<_,Value>("SELECT body FROM shadow_v2.history_parent_bodies WHERE txid=$1")
+                    .bind(hex::decode(&input.previous_outpoint_hash)?).fetch_optional(&mut *conn).await?
+            } else { None }
+        } else { None };
+        let from_cache = retained.is_none();
+        let Some(parent) = retained.or(cached) else { continue };
         let mut proof: RestTransaction = serde_json::from_value(parent.clone())?;
-        proof.normalize_missing_output_indexes();
-        anyhow::ensure!(
-            proof.is_accepted
-                && proof
-                    .transaction_id
-                    .eq_ignore_ascii_case(&input.previous_outpoint_hash),
-            "funding parent identity mismatch"
-        );
+        anyhow::ensure!(proof.transaction_id.eq_ignore_ascii_case(&input.previous_outpoint_hash), "funding parent identity mismatch");
+        if from_cache {
+            // Recompute in the canonical writer too; the worker's cache is not authority.
+            proof = tn12_indexer_core::authenticated_parent_body(&proof)
+                .context("history integrity: cached parent commitment mismatch")?;
+        } else {
+            anyhow::ensure!(proof.is_accepted,"funding parent not accepted");
+            proof.normalize_missing_output_indexes();
+        }
         let index = input.previous_outpoint_index.parse::<u64>()?;
         let Some(output) = proof.outputs.iter().find(|o| o.index == index) else {
             anyhow::bail!("funding output index is absent")

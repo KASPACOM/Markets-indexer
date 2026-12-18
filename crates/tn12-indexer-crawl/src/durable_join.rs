@@ -9,14 +9,15 @@ mod continuity;
 pub use continuity::ContiguousEventPlan;
 use kaspa_addresses::Prefix;
 use kaspa_wrpc_client::prelude::{RpcAcceptedTransactionIds, RpcBlock};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use tn12_indexer_core::{RestTransaction, RestTxInput, RestTxOutput};
 
-// Reserve the rest of the 128 MiB application envelope for decoded frames,
-// prepared effects, serialization and transport. These are cache limits only;
-// the controller must enforce the aggregate envelope before activation.
-pub const JOIN_CACHE_BYTES: usize = 32 * 1024 * 1024;
-pub const JOIN_EFFECT_BYTES: usize = 16 * 1024 * 1024;
+// Dense TN10 merge sets can exceed 32 MiB even for one accepting block.
+// Keep a fixed 512 MiB cache bound; effect, frame, window and process limits
+// remain independent and enforced. This is not a total-process memory bound.
+pub const JOIN_CACHE_BYTES: usize = 512 * 1024 * 1024;
+pub const JOIN_EFFECT_BYTES: usize = 128 * 1024 * 1024;
+pub const JOIN_PLAN_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockCoordinates {
@@ -39,6 +40,63 @@ pub struct DurableJoin {
     used: usize,
     limit: usize,
     evicted: bool,
+    spilled: BTreeMap<String, crate::preparation_spool::Record>,
+    spool: Option<crate::preparation_spool::Records>,
+    #[cfg(test)]
+    spool_parent_loads: std::sync::atomic::AtomicUsize,
+}
+
+// Parent decoding is shared across accepted children, but cannot grow with the
+// full window. Lookup is O(log N); the cached transaction retains output indexes.
+#[derive(Default)]
+struct SpoolParents {
+    values: BTreeMap<String, (RestTransaction, usize)>,
+    order: VecDeque<String>,
+    used: usize,
+    #[cfg(test)]
+    loads: usize,
+}
+impl SpoolParents {
+    fn get<'a>(
+        &'a mut self,
+        id: &str,
+        record: crate::preparation_spool::Record,
+        records: &crate::preparation_spool::Records,
+    ) -> Result<&'a RestTransaction> {
+        if !self.values.contains_key(id) {
+            let parent: RestTransaction = records.read(record)?;
+            ensure!(
+                parent.transaction_id == id,
+                "spooled parent identity mismatch"
+            );
+            let cost = transaction_bytes(&parent)
+                .checked_add(1024)
+                .context("parent charge overflow")?;
+            ensure!(
+                cost <= JOIN_EFFECT_BYTES,
+                "spooled parent exceeds per-transaction memory budget"
+            );
+            while self.used + cost > JOIN_EFFECT_BYTES {
+                let oldest = self
+                    .order
+                    .pop_front()
+                    .context("missing parent cache entry")?;
+                self.used -= self
+                    .values
+                    .remove(&oldest)
+                    .context("missing parent cache value")?
+                    .1;
+            }
+            self.used += cost;
+            self.order.push_back(id.to_owned());
+            self.values.insert(id.to_owned(), (parent, cost));
+            #[cfg(test)]
+            {
+                self.loads += 1;
+            }
+        }
+        Ok(&self.values.get(id).context("missing decoded parent")?.0)
+    }
 }
 
 impl DurableJoin {
@@ -55,7 +113,84 @@ impl DurableJoin {
             used: 0,
             limit,
             evicted: false,
+            spilled: BTreeMap::new(),
+            spool: None,
+            #[cfg(test)]
+            spool_parent_loads: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    pub fn new_spooled(limit: usize) -> Result<Self> {
+        let mut cache = Self::new(limit)?;
+        cache.spool = Some(crate::preparation_spool::Records::new()?);
+        Ok(cache)
+    }
+
+    /// Stream one verified acceptance at a time; the caller owns durable staging.
+    pub fn resolve_spooled(
+        &self,
+        groups: &[RpcAcceptedTransactionIds],
+        mut emit: impl FnMut(RestTransaction) -> Result<()>,
+    ) -> Result<()> {
+        let records = self
+            .spool
+            .as_ref()
+            .context("missing disk preparation store")?;
+        let mut parents = SpoolParents::default();
+        #[cfg(test)]
+        self.spool_parent_loads.store(0, std::sync::atomic::Ordering::Relaxed);
+        for group in groups {
+            let hash = group.accepting_block_hash.to_string();
+            let block = self
+                .blocks
+                .get(&hash)
+                .context("accepting block coordinates missing")?;
+            for id in &group.accepted_transaction_ids {
+                let key = id.to_string();
+                let record = self
+                    .spilled
+                    .get(&key)
+                    .context("accepted transaction body missing")?;
+                let mut tx: RestTransaction = records.read(*record)?;
+                ensure!(
+                    tx.transaction_id == key,
+                    "spooled transaction identity mismatch"
+                );
+                tx.is_accepted = true;
+                tx.accepting_block_hash = Some(hash.clone());
+                tx.accepting_block_blue_score = Some(block.blue_score);
+                tx.accepting_block_time = Some(block.timestamp);
+                let mut charge = transaction_bytes(&tx)
+                    .checked_add(128)
+                    .context("effect charge overflow")?;
+                ensure!(
+                    charge <= JOIN_EFFECT_BYTES,
+                    "spooled transaction exceeds memory budget"
+                );
+                for input in &mut tx.inputs {
+                    if let Some(record) = self.spilled.get(&input.previous_outpoint_hash) {
+                        #[cfg(test)]
+                        let before_loads = parents.loads;
+                        let parent =
+                            parents.get(&input.previous_outpoint_hash, *record, records)?;
+                        if let Some(output) = crate::cached_prevout::compatible(input, parent) {
+                            charge = charge
+                                .checked_add(crate::cached_prevout::added_bytes(input, output))
+                                .context("prevout hydration charge overflow")?;
+                            ensure!(
+                                charge <= JOIN_EFFECT_BYTES,
+                                "spooled hydration exceeds per-transaction memory budget"
+                            );
+                            crate::cached_prevout::hydrate(input, output);
+                        }
+                        #[cfg(test)]
+                        self.spool_parent_loads.fetch_add(parents.loads - before_loads, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                emit(tx)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn charged_bytes(&self) -> usize {
@@ -132,7 +267,18 @@ impl DurableJoin {
     fn remember_transaction(&mut self, tx: RestTransaction) -> Result<()> {
         // A transaction can appear in many DAG blocks. Repeated bodies do not
         // allocate a second FIFO key or let duplicate traffic grow the cache.
-        if self.transactions.contains_key(&tx.transaction_id) {
+        if self.transactions.contains_key(&tx.transaction_id)
+            || self.spilled.contains_key(&tx.transaction_id)
+        {
+            return Ok(());
+        }
+        if self.spool.is_some() {
+            // Fixed-size offset and two owned hash keys; body allocations live on disk.
+            self.reserve(512)?;
+            let record = self.spool.as_mut().unwrap().append(&tx)?;
+            let id = tx.transaction_id;
+            self.spilled.insert(id.clone(), record);
+            self.push_order(Key::Transaction(id))?;
             return Ok(());
         }
         let cost = transaction_bytes(&tx)
@@ -169,11 +315,15 @@ impl DurableJoin {
                 .1
             {
                 Key::Transaction(id) => {
-                    let (_, charge) = self
-                        .transactions
-                        .remove(&id)
-                        .context("missing cached body")?;
-                    self.used -= charge;
+                    if self.spilled.remove(&id).is_some() {
+                        self.used -= 512;
+                    } else {
+                        let (_, charge) = self
+                            .transactions
+                            .remove(&id)
+                            .context("missing cached body")?;
+                        self.used -= charge;
+                    }
                 }
                 Key::Block(hash) => {
                     ensure!(self.blocks.remove(&hash).is_some(), "missing cached block");
@@ -323,6 +473,33 @@ mod tests {
         cache.push_order(Key::Block("aa".repeat(32))).unwrap();
     }
     #[test]
+    fn dense_single_acceptance_fits_without_eviction_and_keeps_source_order() {
+        let mut cache = DurableJoin::new(JOIN_CACHE_BYTES).unwrap();
+        block(&mut cache);
+        let ids: Vec<_> = (0..12000).map(|n| format!("{n:064x}")).collect();
+        for id in ids.iter().rev() {
+            cache
+                .remember_transaction(RestTransaction {
+                    transaction_id: id.clone(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert!(cache.charged_bytes() > 64 * 1024 * 1024);
+        assert!(cache.charged_bytes() <= JOIN_CACHE_BYTES);
+        assert!(!cache.has_evicted());
+        let ready = cache.resolve(&[group(ids.clone())]).unwrap().unwrap();
+        assert_eq!(
+            ready
+                .iter()
+                .map(|t| t.transaction_id.clone())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert!(DurableJoin::new(JOIN_CACHE_BYTES + 1).is_err());
+    }
+
+    #[test]
     fn missing_body_leaves_whole_receipt_unresolved_then_reordered_body_completes() {
         let mut cache = DurableJoin::new(32 * 1024).unwrap();
         block(&mut cache);
@@ -379,10 +556,12 @@ mod tests {
         let a = tx(1);
         let id = a.transaction_id.clone();
         cache.remember_transaction(a).unwrap();
-        let event = vec![group(vec![id; 100_000])];
+        let repeats = JOIN_EFFECT_BYTES / (transaction_bytes(&cache.transactions[&id].0) + 128) + 1;
+        let event = vec![group(vec![id; repeats])];
         assert!(cache
             .resolve(&event)
-            .unwrap_err()
+            .err()
+            .expect("effect overflow must fail before cloning")
             .to_string()
             .contains("exceeds budget"));
     }
@@ -403,6 +582,73 @@ mod tests {
             ..Default::default()
         });
         (parent, child)
+    }
+    #[test]
+    fn spooled_parent_decode_is_reused_and_hydration_is_charged_before_clone() {
+        let (parent, mut child) = family(1024 * 1024);
+        child.inputs = vec![child.inputs[0].clone(); 2];
+        let mut sibling = child.clone();
+        sibling.transaction_id = tx(3).transaction_id;
+        let mut disk = DurableJoin::new_spooled(JOIN_CACHE_BYTES).unwrap();
+        block(&mut disk);
+        disk.remember_transaction(parent.clone()).unwrap();
+        disk.remember_transaction(child.clone()).unwrap();
+        disk.remember_transaction(sibling.clone()).unwrap();
+        let mut count=0;
+        disk.resolve_spooled(&[group(vec![child.transaction_id.clone(),sibling.transaction_id])],|body| {
+            assert_eq!(body.inputs.len(),2);
+            assert!(body.inputs.iter().all(|i|i.previous_outpoint_amount==Some(17)));
+            count+=1;Ok(())
+        }).unwrap();
+        assert_eq!(count,2);
+        assert_eq!(disk.spool_parent_loads.load(std::sync::atomic::Ordering::Relaxed),1);
+        child.transaction_id=tx(4).transaction_id;
+        child.inputs=vec![child.inputs[0].clone(); JOIN_EFFECT_BYTES / (1024 * 1024) + 1];
+        disk.remember_transaction(child.clone()).unwrap();
+        let mut emitted = false;
+        let error = disk
+            .resolve_spooled(&[group(vec![child.transaction_id])], |_| {
+                emitted = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("hydration exceeds"));
+        assert!(!emitted);
+    }
+    #[test]
+    fn spooled_hydration_matches_memory_and_preserves_duplicate_provenance() {
+        let (parent, mut child) = family(1024);
+        child.block_hash = vec!["11".repeat(32)];
+        let mut disk = DurableJoin::new_spooled(JOIN_CACHE_BYTES).unwrap();
+        let mut memory = DurableJoin::new(JOIN_CACHE_BYTES).unwrap();
+        for cache in [&mut disk, &mut memory] {
+            block(cache);
+            cache.remember_transaction(child.clone()).unwrap();
+            cache.remember_transaction(parent.clone()).unwrap();
+            let mut duplicate = child.clone();
+            duplicate.block_hash = vec!["22".repeat(32)];
+            cache.remember_transaction(duplicate).unwrap();
+        }
+        let groups = vec![group(vec![
+            parent.transaction_id.clone(),
+            child.transaction_id.clone(),
+        ])];
+        let expected = memory.resolve(&groups).unwrap().unwrap();
+        let mut actual = Vec::new();
+        disk.resolve_spooled(&groups, |tx| {
+            actual.push(tx);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(actual[1].inputs[0].previous_outpoint_amount, Some(17));
+        assert_eq!(actual[1].block_hash, vec!["11".repeat(32)]);
+        assert!(disk
+            .resolve_spooled(&[group(vec![tx(3).transaction_id])], |_| Ok(()))
+            .is_err());
     }
     #[test]
     fn cached_prevouts_match_legacy_hydration_and_preserve_conflicts() {
@@ -443,8 +689,9 @@ mod tests {
         cache.remember_transaction(parent).unwrap();
         cache.remember_transaction(child).unwrap();
         assert!(cache
-            .resolve(&[group(vec![id; 512])])
-            .unwrap_err()
+            .resolve(&[group(vec![id; JOIN_EFFECT_BYTES / (64 * 1024) + 1])])
+            .err()
+            .expect("effect overflow must fail before cloning")
             .to_string()
             .contains("exceeds budget"));
     }

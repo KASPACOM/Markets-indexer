@@ -21,9 +21,17 @@ pub struct PreparedWindow {
     pub plan: ShadowPlan,
     pub prepared_at: std::time::Instant,
     pub source_epoch: i64,
-    // Reserve a full 32 MiB slot before preparation, not after allocation.
-    // Keep it while applying too, bounding queued + applying payloads to 64 MiB.
+    // Reserve a full 256 MiB serialized-plan slot before preparation.
+    // Two slots bound queued + applying serialized payloads to 512 MiB.
+    // Decoded objects, caches and temporary copies need separate process headroom.
     _slot: OwnedSemaphorePermit,
+}
+
+impl PreparedWindow {
+    /// Call only after admission commits; keep the slot until application ends.
+    pub fn release_committed_spool(&mut self) {
+        self.plan.spooled.take();
+    }
 }
 
 pub struct PreparedWindows {
@@ -70,7 +78,7 @@ impl PreparedWindows {
                     };
                     tracing::info!(
                         elapsed_ms = started.elapsed().as_millis() as u64,
-                        steps = plan.steps.as_array().map_or(0, Vec::len),
+                        steps = plan.step_count(),
                         "split source prepared"
                     );
                     if let Some(epoch) = source.observed_reorg_epoch() {
@@ -117,5 +125,23 @@ impl PreparedWindows {
 impl Drop for PreparedWindows {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+#[cfg(test)]
+mod spool_release_tests {
+    use super::*;
+    #[tokio::test]
+    async fn shadow_committed_spool_release_keeps_application_slot() {
+        let slots=Arc::new(Semaphore::new(1));
+        let anchor=ChainAnchor{network:"testnet-10".into(),block_hash:"00".repeat(32),blue_score:0};
+        let mut spool=crate::preparation_spool::StepSpool::new().unwrap();
+        spool.push(&serde_json::json!({"kind":"apply","evidence":{}})).unwrap();
+        let mut window=PreparedWindow{base:anchor.clone(),plan:ShadowPlan{target:anchor,steps:serde_json::json!([]),spooled:Some(spool)},prepared_at:std::time::Instant::now(),source_epoch:0,_slot:slots.clone().acquire_owned().await.unwrap()};
+        window.release_committed_spool();
+        assert!(window.plan.spooled.is_none());
+        assert_eq!(slots.available_permits(),0);
+        drop(window);
+        assert_eq!(slots.available_permits(),1);
     }
 }

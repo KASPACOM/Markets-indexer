@@ -75,11 +75,12 @@ mod adaptive {
                         let n = n.unwrap_or(20);
                         if matches!(case, Case::BodyBudget) && (n == 2 || n == 3) {
                             b.verbose_data.as_mut().unwrap().merge_set_blues_hashes =
-                                (0..130).map(|i| body_hash(u16::from(n) * 1000 + i)).collect();
+                                (0..(FETCH_BLOCKS / 2 + 2) as u16)
+                                    .map(|i| body_hash(u16::from(n) * 10000 + i)).collect();
                         }
                         if matches!(case, Case::SingleBodyBudget) && n == 2 {
                             b.verbose_data.as_mut().unwrap().merge_set_blues_hashes =
-                                (0..256).map(body_hash).collect();
+                                (0..FETCH_BLOCKS as u16).map(body_hash).collect();
                         }
                         if (matches!(case, Case::Reorg) && n == 3)
                             || (matches!(case, Case::WrongLink) && n == 2)
@@ -114,13 +115,17 @@ mod adaptive {
         let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
         let (first, used) = source
             .prepare_sized_with_cache_budget(&anchor(1), 0, 16, JOIN_CACHE_BYTES)
-            .await.unwrap();
+            .await
+            .unwrap();
         let first = first.unwrap();
         assert_eq!(used, 1);
         assert_eq!(first.target, anchor(2));
         assert_eq!(first.steps.as_array().unwrap().len(), 1);
-        let second = source.prepare_with_cache_budget(&first.target, 0, 1, JOIN_CACHE_BYTES)
-            .await.unwrap().unwrap();
+        let second = source
+            .prepare_with_cache_budget(&first.target, 0, 1, JOIN_CACHE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(second.target, anchor(3));
         assert_eq!(second.steps.as_array().unwrap().len(), 1);
         drop(source);
@@ -128,14 +133,19 @@ mod adaptive {
     }
 
     #[tokio::test]
-    async fn one_block_body_overflow_remains_bounded_and_does_not_skip() {
+    async fn one_block_body_overflow_spools_without_skipping() {
         let (url, server) = busy_node(Case::SingleBodyBudget).await;
         let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
-        let error = source.prepare_with_cache_budget(&anchor(1), 0, 16, JOIN_CACHE_BYTES)
-            .await.err().expect("oversized single block must fail closed");
-        assert!(error.to_string().contains("body hydration block budget exceeded"));
+        let plan = source
+            .prepare_with_cache_budget(&anchor(1), 0, 16, JOIN_CACHE_BYTES)
+            .await
+            .unwrap()
+            .expect("disk-backed single block should fit");
+        assert_eq!(plan.target, anchor(2));
+        assert!(plan.spooled.is_some());
+        assert_eq!(plan.steps.as_array().unwrap().len(), 1);
         drop(source);
-        assert_eq!(server.await.unwrap(), vec![1, 1, 1, 1, 1]);
+        assert_eq!(server.await.unwrap(), vec![1; 6]);
     }
 
     fn anchor(n: u8) -> ChainAnchor {
@@ -223,7 +233,7 @@ mod adaptive {
     }
 
     #[tokio::test]
-    async fn oversized_single_addition_stays_unapplied_after_five_attempts() {
+    async fn metadata_that_exceeds_even_spool_index_budget_stays_unapplied() {
         let (url, server) = busy_node(Case::Oversized).await;
         let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
         let error = source
@@ -231,9 +241,12 @@ mod adaptive {
             .await
             .err()
             .unwrap();
-        assert!(error.is::<WindowCacheEvicted>());
+        assert!(
+            error.is::<WindowCacheEvicted>() || error.is::<WindowBodyBudgetExceeded>(),
+            "{error:#}"
+        );
         drop(source);
-        assert_eq!(server.await.unwrap(), vec![1; 5]);
+        assert_eq!(server.await.unwrap(), vec![1; 6]);
     }
     #[test]
     fn sizing_hint_retains_success_and_probes_growth_within_the_ceiling() {

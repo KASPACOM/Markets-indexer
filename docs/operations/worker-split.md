@@ -5,7 +5,8 @@ Do not migrate the live database until the complete release passes these gates.
 
 The canonical worker has one state committer and a persistent preparation task.
 It fetches up to four bodies concurrently and decodes at most two RPC responses
-at once. Two 32 MiB reservations bound prepared and applying payloads together.
+at once. Two slots bound prepared and applying windows together. Dense windows can use
+private disk staging with a shared 2 GiB process quota.
 These are logical limits; decoded objects, WAL and indexes need separate physical
 measurements. The existing disk reserve guard must protect all three databases.
 
@@ -94,3 +95,27 @@ those guards to extend the test.
 After any format-2 commit, rollback requires the verified pre-migration snapshot
 and retained replay evidence. Reusing an old binary against that database is not
 a rollback procedure. No live cutover or readiness claim follows from fixture tests.
+
+## Paged preparation upgrade
+
+New initialization and `migrate-split` install migration 017. For an existing
+canonical database, run `tn10-shadow-indexer migrate-paged-preparation` as its
+schema owner before deploying the writer. It accepts canonical formats 1 and 2,
+retains per-row and total-evidence checks, and fixes plan metadata before paged
+admission. It does not initialize or duplicate a database.
+
+Set `SHADOW_SPOOL_DIR` to a private writable disk directory owned by the runtime
+UID. For the shipped container this is UID 10001, mode 0700. Preserve active
+`run-split` flags and the retained-parent archive mount when adding the spool
+bind mount to a systemd override.
+
+Archive format 1 remains readable. Export and replay now stream complete plans
+within the 2 GiB preparation allowance instead of loading a 64 MiB JSON file into
+memory. Replay stages ordered records, validates identity and decoder, and admits
+all pages atomically. Install migration 017 on restored older snapshots before
+replay. Current-output imports still require fresh live-node verification.
+
+The preparation directory must share the guarded database filesystem. The shipped
+unit verifies device identity before startup. Preserve this check in local service
+overrides. Constraint replacement commits before the separate validation scan,
+so validation holds no exclusive DDL lock on the live plan table.

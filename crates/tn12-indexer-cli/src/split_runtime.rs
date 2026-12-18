@@ -1,5 +1,8 @@
 //! Opt-in format-2 canonical worker. Serving is a separate consumer.
 use super::*;
+
+#[path = "history_turns.rs"]
+mod history_turns;
 use tn12_indexer_crawl::shadow_pipeline::PreparedWindows;
 
 pub async fn run(
@@ -72,7 +75,7 @@ pub async fn run(
                     direct_turn = true;
                     history_windows = history_windows.saturating_add(1);
                     let idle = source.as_ref().is_some_and(|s|s.is_idle());
-                    if independent_history && (history_windows>=10 || idle) {
+                    if independent_history && history_turns::due(history_windows, idle) {
                         match super::independent_history::apply_one(pool,&writer,&owner,network,endpoint,&mut history_admission).await {
                             Ok(true) => { source=None; history_windows=0; },
                             Ok(false) => {},
@@ -86,7 +89,9 @@ pub async fn run(
         };
         match outcome {
             Ok(completed) => {
-                backoff = 100;
+                if completed {
+                    backoff = 100;
+                }
                 if sync_poll.elapsed() >= Duration::from_secs(5) {
                     sync_poll = std::time::Instant::now();
                     if let Err(error) = shadow::pending_tx_sync(pool).await {
@@ -197,19 +202,19 @@ async fn cycle(
             window.prepared_at.elapsed() <= Duration::from_secs(30),
             "prepared source window expired"
         );
-        sqlx::query_scalar("SELECT shadow_v2.begin_canonical($1,$2,$3,$4,$5,$6)")
-            .bind(epoch)
-            .bind(&hash)
-            .bind(hex::decode(&window.plan.target.block_hash)?)
-            .bind(i64::try_from(window.plan.target.blue_score)?)
-            .bind(&window.plan.steps)
-            .bind(if reconciled {
+        super::staged_steps::begin(
+            &mut tx,
+            epoch,
+            &hash,
+            &window.plan,
+            if reconciled {
                 None
             } else {
                 Some(window.source_epoch)
-            })
-            .fetch_one(&mut *tx)
-            .await?
+            },
+            true,
+        )
+        .await?
     };
     sqlx::query(
         "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp() WHERE active_plan=$1",
@@ -218,6 +223,7 @@ async fn cycle(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    if let Some(window)=prepared.as_mut() {window.release_committed_spool();}
     let started = std::time::Instant::now();
     apply_with_mode(
         pool,

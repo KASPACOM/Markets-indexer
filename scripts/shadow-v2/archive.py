@@ -32,23 +32,33 @@ def export(args):
                     'instance_id':instance,'source_plan':plan,'base_hash':base,'target_hash':target,'target_score':score}
             # One server-side cursor and one bounded evidence row at a time.
             with path.open('x') as out,c.cursor(name='archive_steps') as cursor:
+                cursor.itersize=1
                 out.write(json.dumps(header)[:-1]+',"steps":[')
                 cursor.execute('SELECT kind,evidence FROM shadow_v2.steps WHERE plan_id=%s ORDER BY ordinal',(plan,))
                 first=True
                 for kind,evidence in cursor:
+                    if out.tell()>2*1024*1024*1024:raise ValueError('archive plan exceeds disk preparation quota')
                     if not first:out.write(',')
                     first=False;json.dump({'kind':kind,'evidence':evidence},out)
                 out.write(']}\n')
-            if path.stat().st_size>64*1024*1024:raise ValueError('archive plan exceeds replay budget')
+            if path.stat().st_size>2*1024*1024*1024:raise ValueError('archive plan exceeds replay budget')
             # Preimages are retained separately for audit; replay derives effects
             # from the base snapshot and ordered source bytes using the decoder.
             undo=f'{plan}.undo.jsonl'
             with (directory/undo).open('x') as out,c.cursor(name='archive_undo') as cursor:
+                cursor.itersize=1
                 cursor.execute('SELECT cursor,table_name,operation,before_row,after_row FROM shadow_v2.undo WHERE plan_id=%s ORDER BY id',(plan,))
                 for row in cursor:out.write(json.dumps(row)+'\n')
             manifest['plans'].append({'file':filename,'sha256':digest(path),'base_hash':base,'target_hash':target,
                                       'source_plan':plan,'undo_file':undo,'undo_sha256':digest(directory/undo)})
     atomic_manifest(directory,manifest)
+
+
+def archive_receipt(path):
+    h=hashlib.blake2b(digest_size=32)
+    with path.open('rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
+    return h.digest()
 
 
 def replay(args):
@@ -59,14 +69,14 @@ def replay(args):
     for plan in m['plans']:
         if previous is not None and plan['base_hash']!=previous:raise ValueError('archive continuity mismatch')
         previous=plan['target_hash']
-        if safe_file(directory,plan['file']).stat().st_size>64*1024*1024:raise ValueError('archive plan exceeds byte budget')
+        if safe_file(directory,plan['file']).stat().st_size>2*1024*1024*1024:raise ValueError('archive plan exceeds byte budget')
         for file_key,hash_key in [('file','sha256'),('undo_file','undo_sha256')]:
             if digest(safe_file(directory,plan[file_key]))!=plan[hash_key]:raise ValueError('archive checksum mismatch')
     for plan in m['plans']:
         with psycopg.connect(os.environ['SHADOW_DATABASE_URL']) as c:
             network,instance=c.execute('SELECT network,instance_id::text FROM shadow_v2.identity').fetchone()
             checkpoint=c.execute("SELECT encode(checkpoint_hash,'hex') FROM shadow_v2.control").fetchone()[0]
-            receipt=hashlib.blake2b(safe_file(directory,plan['file']).read_bytes(),digest_size=32).digest()
+            receipt=archive_receipt(safe_file(directory,plan['file']))
             completed=c.execute("SELECT EXISTS(SELECT 1 FROM shadow_v2.plans WHERE archive_digest=%s AND status='completed')",(receipt,)).fetchone()[0]
         if (network,instance)!=(m['network'],m['instance_id']):raise ValueError('archive network or snapshot instance mismatch')
         if completed:continue

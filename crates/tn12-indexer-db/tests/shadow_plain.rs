@@ -13,6 +13,15 @@ fn body(n: u64) -> RestTransaction {
         "outputs":[{"index":0,"amount":100,"script_public_key":format!("20{}ac","22".repeat(32))}]
     })).unwrap()
 }
+fn multi_body(n: u64) -> RestTransaction {
+    let mut b=body(n);
+    let mut second=b.inputs[0].clone();
+    second.previous_outpoint_hash=format!("{:064x}",n+20000);
+    b.inputs.push(second);
+    for input in &mut b.inputs {input.sig_op_count="2".into();}
+    for index in 1..=2 {let mut output=b.outputs[0].clone();output.index=index;b.outputs.push(output);}
+    b
+}
 async fn block(pool: &PgPool) {
     sqlx::query("INSERT INTO blocks(hash,blue_score,timestamp_ms,is_chain_block,indexed_at_ms,daa_score,parent_hashes) VALUES($1,10,1000,true,1000,0,ARRAY[]::bytea[])")
         .bind(vec![0xabu8;32]).execute(pool).await.unwrap();
@@ -96,7 +105,7 @@ async fn publish(pool: &PgPool, epoch: i64, plan: i64) {
 #[sqlx::test(migrations = "./migrations")]
 async fn plain_batch_preserves_scalar_effects_evidence_bounds_and_reorg(pool: PgPool) {
     block(&pool).await;
-    let bodies: Vec<_> = (1..=130).map(body).collect();
+    let bodies: Vec<_> = (1..=130).map(|n| if n%2==0 {multi_body(n)} else {body(n)}).collect();
     let scalar = PgPersister::new(pool.clone()).with_bounded_writer_lock_wait();
     let start = std::time::Instant::now();
     for b in &bodies {
@@ -105,6 +114,7 @@ async fn plain_batch_preserves_scalar_effects_evidence_bounds_and_reorg(pool: Pg
     let scalar_time = start.elapsed();
     let expected:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM covenants),(SELECT count(*) FROM covenant_utxos),(SELECT count(*) FROM covenant_actions)").fetch_one(&pool).await.unwrap();
     let (writer, epoch, plan) = setup(&pool, &bodies).await;
+    let initial_revision = revision(&pool).await;
     let start = std::time::Instant::now();
     assert_eq!(
         writer
@@ -126,6 +136,15 @@ async fn plain_batch_preserves_scalar_effects_evidence_bounds_and_reorg(pool: Pg
         start.elapsed()
     );
     assert_eq!(progress(&pool, plan).await, (130, 130, 130));
+    let events: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT cursor,kind,encode(txid,'hex'),encode(block_hash,'hex') FROM shadow_v2.acceptance_events WHERE plan_id=$1 ORDER BY cursor"
+    ).bind(plan).fetch_all(&pool).await.unwrap();
+    let expected_events: Vec<_> = bodies.iter().enumerate().map(|(i, b)| (
+        i as i64, "accepted".to_owned(), b.transaction_id.clone(), b.accepting_block_hash.clone().unwrap()
+    )).collect();
+    assert_eq!(events, expected_events);
+    let expected_journal: Vec<_> = (1..=130).map(|i| (i, initial_revision+i, epoch, "step".to_owned())).collect();
+    assert_eq!(journal(&pool, plan).await, expected_journal);
     assert!(!writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
     assert!(writer
         .apply_shadow_plain_batch(epoch, plan, 0)
@@ -164,7 +183,7 @@ async fn plain_batch_preserves_scalar_effects_evidence_bounds_and_reorg(pool: Pg
 #[sqlx::test(migrations = "./migrations")]
 async fn plain_batch_midway_failure_rolls_back_events_and_every_cursor(pool: PgPool) {
     block(&pool).await;
-    let (writer, e, p) = setup(&pool, &(1..=8).map(body).collect::<Vec<_>>()).await;
+    let (writer, e, p) = setup(&pool, &(1..=8).map(multi_body).collect::<Vec<_>>()).await;
     let before_revision = revision(&pool).await;
     sqlx::raw_sql("CREATE FUNCTION reject_third_cursor() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.phase='step' AND NEW.cursor=3 THEN RAISE EXCEPTION 'injected third cursor'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_third BEFORE INSERT ON shadow_v2.journal FOR EACH ROW EXECUTE FUNCTION reject_third_cursor();").execute(&pool).await.unwrap();
     assert!(format!(
@@ -184,9 +203,9 @@ async fn plain_batch_midway_failure_rolls_back_events_and_every_cursor(pool: PgP
 #[sqlx::test(migrations = "./migrations")]
 async fn plain_batch_pending_nonidentity_parent_uses_scalar_path(pool: PgPool) {
     block(&pool).await;
-    let b = body(1);
+    let b = multi_body(1);
     sqlx::query("INSERT INTO indexer_deferred_decodes(txid,block_hash,blue_score,covenant_ids,raw_transaction,reason,status,decoder_revision) VALUES($1,$2,10,ARRAY[]::bytea[],$3,'unsupported_decoder','pending','test')")
-        .bind(hex::decode(&b.inputs[0].previous_outpoint_hash).unwrap()).bind(vec![0xabu8;32]).bind(json!(b)).execute(&pool).await.unwrap();
+        .bind(hex::decode(&b.inputs[1].previous_outpoint_hash).unwrap()).bind(vec![0xabu8;32]).bind(json!(b)).execute(&pool).await.unwrap();
     let (writer, e, p) = setup(&pool, &[b]).await;
     assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 0);
     assert_eq!(progress(&pool, p).await, (0, 0, 0));
@@ -201,7 +220,7 @@ async fn plain_batch_pending_nonidentity_parent_uses_scalar_path(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn plain_batch_stored_covenant_input_cannot_be_hidden_by_standard_shape(pool: PgPool) {
     block(&pool).await;
-    let mut parent = body(10001);
+    let mut parent = body(20001);
     parent.inputs.clear();
     parent.outputs[0].script_public_key = format!("aa20{}87", "33".repeat(32));
     PgPersister::new(pool.clone())
@@ -209,7 +228,7 @@ async fn plain_batch_stored_covenant_input_cannot_be_hidden_by_standard_shape(po
         .persist_tx(&parent)
         .await
         .unwrap();
-    let (writer, e, p) = setup(&pool, &[body(1)]).await;
+    let (writer, e, p) = setup(&pool, &[multi_body(1)]).await;
     assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 0);
     assert_eq!(progress(&pool, p).await, (0, 0, 0));
 }

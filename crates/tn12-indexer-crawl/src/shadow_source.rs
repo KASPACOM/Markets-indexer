@@ -6,7 +6,7 @@ mod direct;
 mod history;
 use crate::{
     durable_inbox::ChainAnchor,
-    durable_join::{DurableJoin, JOIN_CACHE_BYTES},
+    durable_join::{DurableJoin, JOIN_CACHE_BYTES, JOIN_PLAN_BYTES as PLAN_BYTES},
 };
 use anyhow::{ensure, Context, Result};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -34,10 +34,21 @@ use workflow_serializer::prelude::Serializable;
 // Accepted-ID replies can exceed 8 MiB before local prefix truncation.
 // Keep a hard transport limit as well as the cumulative fetch budget.
 const FRAME_BYTES: usize = crate::bounded_notification::SHADOW_CHAIN_FRAME_BYTES;
-const FETCH_BYTES: usize = 64 * 1024 * 1024;
-const FETCH_BLOCKS: usize = 256;
+const FETCH_BYTES: usize = 256 * 1024 * 1024;
+const FETCH_BLOCKS: usize = 2048;
+const REMOVAL_BLOCKS: usize = 2048;
 const CURRENT_ADDRESSES: usize = 256;
 static SHADOW_DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+#[derive(Debug, thiserror::Error)]
+#[error("shadow source window byte budget exceeded")]
+struct WindowFetchBudgetExceeded;
+struct WireCharge(Arc<AtomicUsize>, usize);
+impl Drop for WireCharge {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
 
 fn charge_window(budget: &AtomicUsize, bytes: usize) -> Result<()> {
     budget
@@ -45,7 +56,7 @@ fn charge_window(budget: &AtomicUsize, bytes: usize) -> Result<()> {
             used.checked_add(bytes)
                 .filter(|total| *total <= FETCH_BYTES)
         })
-        .map_err(|_| anyhow::anyhow!("shadow source window byte budget exceeded"))?;
+        .map_err(|_| WindowFetchBudgetExceeded)?;
     Ok(())
 }
 
@@ -151,10 +162,49 @@ pub struct ShadowSource {
     budget: Arc<AtomicUsize>,
     serving_coordination: Option<sqlx::PgPool>,
     invalidation_epoch: Option<i64>,
+    spooling: bool,
 }
 pub struct ShadowPlan {
     pub target: ChainAnchor,
     pub steps: Value,
+    pub spooled: Option<crate::preparation_spool::StepSpool>,
+}
+
+impl ShadowPlan {
+    pub fn step_count(&self) -> usize {
+        self.steps.as_array().map_or(0, Vec::len) + self.spooled.as_ref().map_or(0, |s| s.len())
+    }
+    pub fn visit_steps(&self, mut visit: impl FnMut(&Value) -> Result<()>) -> Result<()> {
+        self.any_step(|step| {visit(step)?;Ok(false)}).map(|_| ())
+    }
+    pub fn any_step(&self, mut predicate: impl FnMut(&Value) -> Result<bool>) -> Result<bool> {
+        for step in self.steps.as_array().context("missing plan prefix")? {
+            if predicate(step)? {return Ok(true);}
+        }
+        if let Some(spool) = &self.spooled {
+            for page in spool.pages() {
+                for step in page?.as_array().context("missing spooled page")? {
+                    if predicate(step)? {return Ok(true);}
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn preparation_overflow(error: &anyhow::Error) -> bool {
+    error.is::<WindowCacheEvicted>()
+        || error.is::<WindowBodyBudgetExceeded>()
+        || error.is::<WindowFetchBudgetExceeded>()
+        || error.chain().any(|e| {
+            let text = e.to_string();
+            text == "shadow prepared plan exceeds budget"
+                || text.starts_with("joined effect exceeds budget")
+                || text.starts_with("event metadata exceeds preparation budget")
+                || text.contains("live recovery intent exceeds 32 MiB")
+                || text.contains("live recovery intent exceeds serialized byte budget")
+                || text == "shadow removal window block budget exceeded"
+        })
 }
 
 // Count scheduled bodies, not just completed fetches. Admission happens before
@@ -164,8 +214,16 @@ fn schedule_body(
     scheduled: &mut BTreeSet<RpcHash>,
     hash: RpcHash,
 ) -> Result<()> {
+    schedule_body_limit(queue, scheduled, hash, FETCH_BLOCKS)
+}
+fn schedule_body_limit(
+    queue: &mut VecDeque<RpcHash>,
+    scheduled: &mut BTreeSet<RpcHash>,
+    hash: RpcHash,
+    limit: usize,
+) -> Result<()> {
     if !scheduled.contains(&hash) {
-        if scheduled.len() >= FETCH_BLOCKS {
+        if scheduled.len() >= limit {
             return Err(WindowBodyBudgetExceeded.into());
         }
         scheduled.insert(hash);
@@ -179,26 +237,40 @@ struct Hydration {
     queue: VecDeque<RpcHash>,
     scheduled: BTreeSet<RpcHash>,
     headers: BTreeMap<RpcHash, Value>,
+    body_limit: usize,
 }
 
 impl Hydration {
-    fn new(
+    fn new_mode(
         limit: usize,
         event: &VirtualChainChangedNotification,
         anchor: &RpcBlock,
+        spool: bool,
     ) -> Result<Self> {
         let mut state = Self {
-            cache: DurableJoin::new(limit)?,
+            cache: if spool {
+                DurableJoin::new_spooled(limit)?
+            } else {
+                DurableJoin::new(limit)?
+            },
             queue: VecDeque::new(),
             scheduled: BTreeSet::from([anchor.header.hash]),
             headers: BTreeMap::new(),
+            // Charge admitted block coordinates at the same conservative size
+            // as DurableJoin; body data is staged separately in spill mode.
+            body_limit: if spool { limit / 2048 } else { FETCH_BLOCKS },
         };
         for hash in event
             .removed_chain_block_hashes
             .iter()
             .chain(event.added_chain_block_hashes.iter())
         {
-            schedule_body(&mut state.queue, &mut state.scheduled, *hash)?;
+            schedule_body_limit(
+                &mut state.queue,
+                &mut state.scheduled,
+                *hash,
+                state.body_limit,
+            )?;
         }
         Ok(state)
     }
@@ -218,10 +290,11 @@ impl Hydration {
         if event.added_chain_block_hashes.contains(&hash)
             || event.removed_chain_block_hashes.contains(&hash)
         {
-            schedule_body(
+            schedule_body_limit(
                 &mut self.queue,
                 &mut self.scheduled,
                 verbose.selected_parent_hash,
+                self.body_limit,
             )?;
             if event.added_chain_block_hashes.contains(&hash) {
                 for hash in verbose
@@ -229,7 +302,12 @@ impl Hydration {
                     .iter()
                     .chain(verbose.merge_set_reds_hashes.iter())
                 {
-                    schedule_body(&mut self.queue, &mut self.scheduled, *hash)?;
+                    schedule_body_limit(
+                        &mut self.queue,
+                        &mut self.scheduled,
+                        *hash,
+                        self.body_limit,
+                    )?;
                 }
                 self.headers.insert(hash,json!({"hash":hash.to_string(),"score":block.header.blue_score,"time":block.header.timestamp,"daa":block.header.daa_score,"parents":block.header.parents_by_level.first().map(|v|v.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default()}));
             }
@@ -251,8 +329,12 @@ impl Hydration {
             source: &mut ShadowSource,
             hash: RpcHash,
             ordinal: usize,
-        ) -> (&mut ShadowSource, usize, Result<RpcBlock>) {
-            let result = source.block(&hash.to_string()).await;
+        ) -> (
+            &mut ShadowSource,
+            usize,
+            Result<(RpcBlock, Option<WireCharge>)>,
+        ) {
+            let result = source.block_reserved(&hash.to_string()).await;
             (source, ordinal, result)
         }
         let ahead_limit = idle.len() * 2;
@@ -281,7 +363,7 @@ impl Hydration {
             // plus in-flight replies, all inside the shared window byte cap.
             while let Some(block) = ready.remove(&remembered) {
                 remembered += 1;
-                let result = block.and_then(|block| self.remember(block, event, prefix));
+                let result = block.and_then(|(block, _charge)| self.remember(block, event, prefix));
                 if let Err(mut error) = result {
                     // Cache shrinking reuses these sockets. Drain every issued
                     // reply before retrying, including ones behind the bad row.
@@ -427,6 +509,7 @@ impl ShadowSource {
             budget: Arc::new(AtomicUsize::new(0)),
             serving_coordination: None,
             invalidation_epoch: None,
+            spooling: false,
         };
         let info: Serializable<GetServerInfoResponse> = source
             .call(
@@ -438,7 +521,10 @@ impl ShadowSource {
             info.0.network_id.to_string() == network,
             "shadow source network mismatch"
         );
-        ensure!(info.0.is_synced, "shadow source_unavailable: node is unsynced");
+        ensure!(
+            info.0.is_synced,
+            "shadow source_unavailable: node is unsynced"
+        );
         Ok(source)
     }
 
@@ -501,6 +587,15 @@ impl ShadowSource {
         op: RpcApiOps,
         request: Q,
     ) -> Result<R> {
+        let (reply, _charge) = self.call_reserved(op, request).await?;
+        Ok(reply)
+    }
+
+    async fn call_reserved<Q: BorshSerialize, R: BorshDeserialize + Send + 'static>(
+        &mut self,
+        op: RpcApiOps,
+        request: Q,
+    ) -> Result<(R, Option<WireCharge>)> {
         self.id = self.id.checked_add(1).context("RPC id exhausted")?;
         let id = self.id;
         let mut request_bytes = borsh::to_vec(&BorshReqHeader::new(Some(id), op))?;
@@ -525,12 +620,15 @@ impl ShadowSource {
                 };
                 // Charge every socket to the same window before deserialization.
                 charge_window(&self.budget, bytes.len())?;
+                // Spilled preparation retains bounded replies, not the entire
+                // wire history. The rolling fetch queue bounds decoded bodies.
+                let wire_charge = self.spooling.then(|| WireCharge(self.budget.clone(), bytes.len()));
                 self.bytes = self
                     .bytes
                     .checked_add(bytes.len())
                     .context("source byte overflow")?;
                 ensure!(
-                    self.bytes <= FETCH_BYTES,
+                    self.spooling || self.bytes <= FETCH_BYTES,
                     "shadow source window byte budget exceeded"
                 );
                 let reply: BorshServerMessage<RpcApiOps, u64> = bytes.as_slice().try_into()?;
@@ -550,7 +648,7 @@ impl ShadowSource {
                 let result = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     crate::bounded_notification::validate_shadow_response(op, &payload)?;
-                    Ok(std::result::Result::<R, workflow_rpc::error::ServerError>::try_from_slice(&payload)??)
+                    Ok((std::result::Result::<R, workflow_rpc::error::ServerError>::try_from_slice(&payload)??,wire_charge))
                 }).await?;
                 tracing::debug!(?op, wire_bytes, rpc_wait_us, decode_queue_us,
                     decode_us = decode_started.elapsed().as_micros() as u64,
@@ -564,8 +662,13 @@ impl ShadowSource {
     }
 
     async fn block(&mut self, hash: &str) -> Result<RpcBlock> {
-        let reply: Serializable<GetBlockResponse> = self
-            .call(
+        let (block, _charge) = self.block_reserved(hash).await?;
+        Ok(block)
+    }
+
+    async fn block_reserved(&mut self, hash: &str) -> Result<(RpcBlock, Option<WireCharge>)> {
+        let (reply, charge): (Serializable<GetBlockResponse>, _) = self
+            .call_reserved(
                 RpcApiOps::GetBlock,
                 Serializable(GetBlockRequest::new(hash.parse()?, true)),
             )
@@ -574,7 +677,7 @@ impl ShadowSource {
             reply.0.block.header.hash.to_string() == hash,
             "node returned another block"
         );
-        Ok(reply.0.block)
+        Ok((reply.0.block, charge))
     }
 
     /// Verify an operator-selected anchor for an explicitly incomplete DEV reset.
@@ -693,17 +796,14 @@ impl ShadowSource {
             "batch blocks must be 1..16"
         );
         self.invalidation_epoch = None;
+        self.spooling = false;
         let mut prefix = batch_blocks;
         loop {
             match self
                 .prepare_prefix(anchor, confirmations, prefix, cache_bytes)
                 .await
             {
-                Err(error)
-                    if (error.is::<WindowCacheEvicted>()
-                        || error.is::<WindowBodyBudgetExceeded>())
-                        && prefix > 1 =>
-                {
+                Err(error) if preparation_overflow(&error) && prefix > 1 => {
                     let smaller = prefix / 2;
                     tracing::warn!(
                         batch_blocks = prefix,
@@ -712,6 +812,10 @@ impl ShadowSource {
                         "shadow source budget reached; retrying smaller canonical prefix"
                     );
                     prefix = smaller;
+                }
+                Err(error) if preparation_overflow(&error) && !self.spooling => {
+                    tracing::warn!(reason=%error, "single canonical block requires disk-backed preparation");
+                    self.spooling = true;
                 }
                 result => return result.map(|plan| (plan, prefix)),
             }
@@ -747,7 +851,7 @@ impl ShadowSource {
             self.invalidate_serving().await?;
         }
         ensure!(
-            preview.0.removed_chain_block_hashes.len() <= 128,
+            self.spooling || preview.0.removed_chain_block_hashes.len() <= REMOVAL_BLOCKS,
             "shadow removal window block budget exceeded"
         );
         if preview.0.added_chain_block_hashes.is_empty() {
@@ -803,6 +907,7 @@ impl ShadowSource {
         self.budget.store(0, Ordering::Relaxed);
         for source in &mut self.body_sources {
             source.bytes = 0;
+            source.spooling = self.spooling;
         }
         ensure!(anchor.network == self.network, "anchor network mismatch");
         let started = std::time::Instant::now();
@@ -827,7 +932,7 @@ impl ShadowSource {
             return Ok(None);
         }
         ensure!(
-            r.removed_chain_block_hashes.len() <= 128,
+            self.spooling || r.removed_chain_block_hashes.len() <= REMOVAL_BLOCKS,
             "shadow removal window block budget exceeded"
         );
         // Every addition needs an explicit acceptance group, including empty ones.
@@ -850,7 +955,7 @@ impl ShadowSource {
         };
         let prefix: Prefix = self.network.parse::<NetworkId>()?.into();
         let hydration_started = std::time::Instant::now();
-        let mut hydration = Hydration::new(cache_bytes, &event, &anchor_block)?;
+        let mut hydration = Hydration::new_mode(cache_bytes, &event, &anchor_block, self.spooling)?;
         hydration.remember(anchor_block, &event, prefix)?;
         // Returning a socket to the idle pool as soon as its reply is decoded
         // avoids a four-request barrier. All replies still share the predecode
@@ -871,9 +976,12 @@ impl ShadowSource {
             scheduled,
             ..
         } = hydration;
-        let proof = cache
-            .prepare_contiguous_change(&self.network, anchor, &event)?
-            .context("node window lacks continuous selected-parent path or accepted bodies")?;
+        let proof = if self.spooling {
+            cache.prepare_spooled_change(&self.network, anchor, &event)?
+        } else {
+            cache.prepare_contiguous_change(&self.network, anchor, &event)?
+        }
+        .context("node window lacks continuous selected-parent path or accepted bodies")?;
         let target = proof.next_anchor().clone();
         let mut steps = Vec::new();
         for hash in &proof.event().removed {
@@ -889,9 +997,17 @@ impl ShadowSource {
                 steps.push(json!({"kind":"apply","evidence":tx}));
             }
         }
+        let mut spooled = None;
+        if self.spooling {
+            let mut store = crate::preparation_spool::StepSpool::new()?;
+            cache.resolve_spooled(&event.accepted_transaction_ids, |tx| {
+                store.push(&json!({"kind":"apply","evidence":tx}))
+            })?;
+            spooled = Some(store);
+        }
         let steps = Value::Array(steps);
         ensure!(
-            serde_json::to_vec(&steps)?.len() <= 32 * 1024 * 1024,
+            serde_json::to_vec(&steps)?.len() <= PLAN_BYTES,
             "shadow prepared plan exceeds budget"
         );
         tracing::info!(
@@ -899,18 +1015,76 @@ impl ShadowSource {
             chain_ms,
             hydration_ms,
             total_ms = started.elapsed().as_millis() as u64,
-            wire_bytes = self.budget.load(Ordering::Relaxed),
+            wire_bytes = self.bytes + self.body_sources.iter().map(|s| s.bytes).sum::<usize>(),
             cache_bytes = cache.charged_bytes(),
             bodies = scheduled.len(),
             blocks = event.added_chain_block_hashes.len(),
             "shadow source preparation phases"
         );
-        Ok(Some(ShadowPlan { target, steps }))
+        Ok(Some(ShadowPlan {
+            target,
+            steps,
+            spooled,
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn shadow_wire_reservation_survives_production_reply_queue() {
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("ws://{}",listener.local_addr().unwrap());
+        let queued=Arc::new(tokio::sync::Notify::new());
+        let release=Arc::new(tokio::sync::Semaphore::new(0));
+        let signal=queued.clone();let gate=release.clone();
+        let server=tokio::spawn(async move {
+            let mut peers=tokio::task::JoinSet::new();
+            loop {
+                let (stream,_)=listener.accept().await.unwrap();
+                let signal=signal.clone();let gate=gate.clone();
+                peers.spawn(async move {
+                    let mut socket=tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Binary(bytes)))=socket.next().await {
+                        let mut wire=bytes.as_slice();
+                        let h=BorshReqHeader::<RpcApiOps,u64>::deserialize(&mut wire).unwrap();
+                        let reply=match h.op {
+                            RpcApiOps::GetServerInfo=>response(h.id.unwrap(),h.op,Serializable(info("testnet-10"))),
+                            RpcApiOps::GetBlock=>{
+                                let req=Serializable::<GetBlockRequest>::try_from_slice(wire).unwrap().0;
+                                let n=(8..=10).find(|n|hash(*n)==req.hash).unwrap();
+                                if n==10 {signal.notify_one();}
+                                if n!=9 {gate.acquire().await.unwrap().forget();}
+                                response(h.id.unwrap(),h.op,Serializable(GetBlockResponse{block:block(n)}))
+                            },
+                            _=>panic!("unexpected RPC")
+                        };
+                        if socket.send(Message::Binary(reply)).await.is_err(){break;}
+                    }
+                });
+            }
+        });
+        let mut first=ShadowSource::connect(&url,"testnet-10").await.unwrap();
+        let mut second=ShadowSource::connect(&url,"testnet-10").await.unwrap();
+        first.spooling=true;second.spooling=true;second.budget=first.budget.clone();
+        // Connection handshakes predate spool mode and retain their window charge.
+        let budget=first.budget.clone();
+        let baseline=budget.load(Ordering::Relaxed);
+        let event=VirtualChainChangedNotification{removed_chain_block_hashes:vec![].into(),added_chain_block_hashes:vec![].into(),accepted_transaction_ids:vec![].into()};
+        let mut hydration=Hydration::new_mode(JOIN_CACHE_BYTES,&event,&block(1),true).unwrap();
+        hydration.queue=VecDeque::from([hash(8),hash(9),hash(10)]);
+        let observe=async {
+            queued.notified().await; // Request 10 proves reply 9 entered Hydration's ready queue.
+            assert!(budget.load(Ordering::Relaxed)>baseline,"queued out-of-order reply lost its reservation");
+            release.add_permits(2);
+        };
+        let result=tokio::time::timeout(Duration::from_secs(5),async {
+            let (f,())=tokio::join!(hydration.fetch(vec![&mut first,&mut second],&event,Prefix::Testnet),observe);f
+        }).await;
+        server.abort();
+        result.unwrap().unwrap();
+        assert_eq!(budget.load(Ordering::Relaxed),baseline);
+    }
     use super::*;
     use workflow_rpc::messages::borsh::BorshServerMessageHeader;
 
@@ -919,6 +1093,7 @@ mod tests {
     include!("shadow_source_page_tests.rs");
     include!("shadow_source_direct_tests.rs");
     include!("shadow_source_parallel_tests.rs");
+    include!("shadow_source_spool_tests.rs");
 
     fn hash(n: u8) -> RpcHash {
         hex::encode([n; 32]).parse().unwrap()
@@ -1019,30 +1194,41 @@ mod tests {
     }
     #[tokio::test]
     async fn handshake_distinguishes_unsynced_source_from_wrong_network() {
-        for (network,synced,expected) in [
-            ("testnet-10",false,"source_unavailable"),
-            ("mainnet",true,"network mismatch"),
-            ("mainnet",false,"network mismatch"),
+        for (network, synced, expected) in [
+            ("testnet-10", false, "source_unavailable"),
+            ("mainnet", true, "network mismatch"),
+            ("mainnet", false, "network mismatch"),
         ] {
-            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url=format!("ws://{}",listener.local_addr().unwrap());
-            let task=tokio::spawn(async move {
-                let (stream,_)=listener.accept().await.unwrap();
-                let mut socket=tokio_tungstenite::accept_async(stream).await.unwrap();
-                let Message::Binary(bytes)=socket.next().await.unwrap().unwrap() else { panic!("expected RPC request") };
-                let mut wire=bytes.as_slice();
-                let header=BorshReqHeader::<RpcApiOps,u64>::deserialize(&mut wire).unwrap();
-                assert_eq!(header.op,RpcApiOps::GetServerInfo);
-                let mut status=info(network);
-                status.is_synced=synced;
-                socket.send(Message::Binary(response(header.id.unwrap(),header.op,Serializable(status)))).await.unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() else {
+                    panic!("expected RPC request")
+                };
+                let mut wire = bytes.as_slice();
+                let header = BorshReqHeader::<RpcApiOps, u64>::deserialize(&mut wire).unwrap();
+                assert_eq!(header.op, RpcApiOps::GetServerInfo);
+                let mut status = info(network);
+                status.is_synced = synced;
+                socket
+                    .send(Message::Binary(response(
+                        header.id.unwrap(),
+                        header.op,
+                        Serializable(status),
+                    )))
+                    .await
+                    .unwrap();
             });
-            let error=match ShadowSource::connect(&url,"testnet-10").await {
-                Ok(_)=>panic!("invalid source was accepted"),
-                Err(error)=>format!("{error:#}"),
+            let error = match ShadowSource::connect(&url, "testnet-10").await {
+                Ok(_) => panic!("invalid source was accepted"),
+                Err(error) => format!("{error:#}"),
             };
-            assert!(error.contains(expected),"{error}");
-            if network=="testnet-10" { assert!(!error.contains("mismatch")); }
+            assert!(error.contains(expected), "{error}");
+            if network == "testnet-10" {
+                assert!(!error.contains("mismatch"));
+            }
             task.await.unwrap();
         }
     }
@@ -1052,7 +1238,12 @@ mod tests {
         let mut queue = VecDeque::new();
         let mut scheduled = BTreeSet::new();
         for n in 0..FETCH_BLOCKS {
-            schedule_body(&mut queue, &mut scheduled, hash(n as u8)).unwrap();
+            schedule_body(
+                &mut queue,
+                &mut scheduled,
+                format!("{n:064x}").parse().unwrap(),
+            )
+            .unwrap();
         }
         // Duplicates consume no additional capacity, including after dequeue.
         queue.pop_front();
@@ -1312,10 +1503,10 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn shadow_oversized_removal_fences_serving_before_budget_rejection(pool: sqlx::PgPool) {
-        removal_fences_before_failure(pool, 129).await;
+        removal_fences_before_failure(pool, REMOVAL_BLOCKS + 1).await;
     }
 
-    async fn removal_fences_before_failure(pool: sqlx::PgPool, removals: u8) {
+    async fn removal_fences_before_failure(pool: sqlx::PgPool, removals: usize) {
         sqlx::raw_sql("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.serving(ready boolean,invalidation_pending boolean,reorg_epoch bigint); INSERT INTO shadow_v2.serving VALUES(true,false,0)")
             .execute(&pool).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1342,7 +1533,9 @@ mod tests {
                         id,
                         op,
                         Serializable(GetVirtualChainFromBlockResponse::new(
-                            (1..=removals).map(hash).collect(),
+                            (1..=removals)
+                                .map(|n| format!("{n:064x}").parse::<RpcHash>().unwrap())
+                                .collect(),
                             vec![hash(2)],
                             vec![],
                         )),
@@ -1540,25 +1733,31 @@ mod tests {
     }
     #[tokio::test]
     async fn retained_history_with_pruned_header_still_verifies_current_outputs() {
-        let (url, task)=node_with_options("testnet-10",false,true).await;
-        let mut source=ShadowSource::connect(&url,"testnet-10").await.unwrap();
-        let (output,_)=current_fixture(8);
-        let mut body=tn12_indexer_core::RestTransaction {
-            transaction_id:output.txid,
-            is_accepted:true,
+        let (url, task) = node_with_options("testnet-10", false, true).await;
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        let (output, _) = current_fixture(8);
+        let mut body = tn12_indexer_core::RestTransaction {
+            transaction_id: output.txid,
+            is_accepted: true,
             // The mock has no header 42 and panics if it is requested.
-            accepting_block_hash:Some(hash(42).to_string()),
-            accepting_block_blue_score:Some(1),
-            outputs:vec![tn12_indexer_core::RestTxOutput {
-                index:0, amount:output.amount, script_public_key:output.script_public_key,
-                covenant_id:Some(output.covenant_id), ..Default::default()
-            }], ..Default::default()
+            accepting_block_hash: Some(hash(42).to_string()),
+            accepting_block_blue_score: Some(1),
+            outputs: vec![tn12_indexer_core::RestTxOutput {
+                index: 0,
+                amount: output.amount,
+                script_public_key: output.script_public_key,
+                covenant_id: Some(output.covenant_id),
+                ..Default::default()
+            }],
+            ..Default::default()
         };
         source.verify_history_outputs(&body).await.unwrap();
-        body.outputs[0].amount+=1;
-        assert!(source.verify_history_outputs(&body).await.is_err(),"current output verification remains mandatory");
+        body.outputs[0].amount += 1;
+        assert!(
+            source.verify_history_outputs(&body).await.is_err(),
+            "current output verification remains mandatory"
+        );
         drop(source);
         task.await.unwrap();
     }
-
 }

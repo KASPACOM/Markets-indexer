@@ -4741,7 +4741,9 @@ name = "tn12-indexer-cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "blake2",
  "borsh",
+ "chrono",
  "clap",
  "futures",
  "hex",
@@ -4770,6 +4772,7 @@ dependencies = [
  "anyhow",
  "blake2",
  "hex",
+ "kaspa-consensus-core",
  "secp256k1",
  "serde",
  "serde_json",
@@ -4795,6 +4798,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.20",
  "tn12-indexer-core",
  "tn12-indexer-db",

@@ -2,6 +2,11 @@ name: Markets indexer verification
 permissions:
   contents: read
 jobs:
+  nginx-proxy:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+    - run: python3 scripts/hetzner/test_nginx_proxy.py
   coordination:
     runs-on: ubuntu-latest
     strategy:
@@ -48,6 +53,10 @@ jobs:
     - run: python3 -m unittest discover -s scripts/tests -p test_dev_parity.py -v
     - run: python scripts/ci/verify_serving_inventory.py
     - run: python scripts/shadow-v2/test_independent_history.py
+    - run: python scripts/shadow-v2/test_history_evidence_backoff.py
+    - run: python3 -m unittest discover -s scripts/tests -p test_capacity_report.py -v
+    - run: python scripts/shadow-v2/test_paged_preparation.py
+    - run: python scripts/shadow-v2/test_processing_budget.py
     - run: python scripts/shadow-v2/test_worker_split.py
     - run: python scripts/shadow-v2/test_completed_sync.py
     - run: python scripts/shadow-v2/test_serving_retry.py
@@ -55,14 +64,18 @@ jobs:
     - run: python scripts/shadow-v2/test_serving_replay_role.py
     - run: python scripts/shadow-v2/test_serving_foreign_keys.py
     - run: python scripts/shadow-v2/test_serving_portfolio_undo.py
+    - run: python scripts/shadow-v2/test_serving_token_undo.py
     - run: python scripts/shadow-v2/test_serving_undo_batches.py
     - run: python scripts/shadow-v2/test_serving_bank_key.py
     - run: python scripts/shadow-v2/test_coordination.py
+    - run: python scripts/shadow-v2/test_indexed_fence.py
+    - run: python scripts/shadow-v2/test_indexed_control_writes.py
     - run: python scripts/shadow-v2/test_database_safety.py
     - run: python scripts/shadow-v2/test_direct_sync.py
     - run: python scripts/shadow-v2/test_snapshot.py
     - run: python scripts/shadow-v2/test_archive.py
     - run: python scripts/hetzner/test_retention.py
+    - run: python3 -m unittest discover -s scripts/hetzner -p test_classification_report.py -v
     - run: python3 -m unittest discover -s scripts/tests -p test_hetzner_storage.py -v
     - run: python3 -m unittest discover -s scripts/hetzner -p test_health_probe.py -v
     - run: git rev-parse HEAD
@@ -103,6 +116,8 @@ jobs:
     - run: cargo test --locked -p tn12-indexer-db --test shadow_v2
     - run: cargo test --locked -p tn12-indexer-db --test shadow_direct_sync
     - run: cargo test --locked -p tn12-indexer-crawl bounded_notification
+    - run: cargo test --locked -p tn12-indexer-crawl preparation_spool
+    - run: cargo test --locked -p tn12-indexer-crawl durable_join
     - run: cargo test --locked -p tn12-indexer-crawl shadow_
     - run: cargo test --locked -p tn12-indexer-cli --bin tn10-shadow-indexer
     - run: cargo test --locked -p tn12-indexer-cli --test shadow_replay

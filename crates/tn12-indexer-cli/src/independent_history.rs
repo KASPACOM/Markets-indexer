@@ -1,6 +1,9 @@
 //! Independent history preparation. Only the canonical loop calls apply_one.
 use super::*;
 
+#[path = "history_pacing.rs"]
+mod pacing;
+
 pub async fn installed(pool: &PgPool) -> Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL")
@@ -17,6 +20,11 @@ pub async fn prepare(pool: &PgPool, network: &str, once: bool) -> Result<()> {
         restricted,
         "history worker must use its restricted database login"
     );
+    let source_url=std::env::var("SHADOW_HISTORY_REST_URL").ok();
+    let rest=source_url.as_ref().map(tn12_indexer_crawl::RestClient::new).transpose()?;
+    if rest.is_some() {
+        ensure!(sqlx::query_scalar::<_,bool>("SELECT to_regclass('shadow_v2.history_parent_bodies') IS NOT NULL").fetch_one(pool).await?, "history parent migration required before enabling collection");
+    }
     let owner = format!(
         "history-{}-{}",
         std::process::id(),
@@ -24,20 +32,20 @@ pub async fn prepare(pool: &PgPool, network: &str, once: bool) -> Result<()> {
     );
     let writer = PgPersister::for_wrpc(pool.clone(), network.to_owned())?;
     loop {
-        let result: Result<()> = async {
+        let result: Result<usize> = async {
             sqlx::query("SELECT shadow_v2.history_discover($1,16)").bind(shadow::repair_decoder_revision()).execute(pool).await?;
             let jobs: Vec<(i64,i64,i64,String)> = sqlx::query_as("SELECT id,lease_epoch,obligation_sequence,decoder_revision FROM shadow_v2.history_claim($1,2)").bind(&owner).fetch_all(pool).await?;
-            let (a,b) = tokio::join!(prepare_one(pool,&writer,&owner,jobs.first()),prepare_one(pool,&writer,&owner,jobs.get(1)));
-            a?; b?;
-            Ok(())
+            let (a,b) = tokio::join!(prepare_one(pool,&writer,&owner,jobs.first(),rest.as_ref(),source_url.as_deref()),prepare_one(pool,&writer,&owner,jobs.get(1),rest.as_ref(),source_url.as_deref()));
+            Ok(usize::from(a?) + usize::from(b?))
         }.await;
         if once {
-            return result;
+            return result.map(|_| ());
         }
+        let delay = pacing::delay(result.as_ref().ok().copied());
         if let Err(error) = result {
             tracing::warn!(error=%format!("{error:#}"),"history preparation failed; canonical ingestion independent");
         }
-        tokio::select! { _=tokio::time::sleep(Duration::from_secs(2))=>{}, _=tokio::signal::ctrl_c()=>return Ok(()) }
+        tokio::select! { _=tokio::time::sleep(delay)=>{}, _=tokio::signal::ctrl_c()=>return Ok(()) }
     }
 }
 
@@ -78,25 +86,42 @@ async fn prepare_one(
     writer: &PgPersister,
     owner: &str,
     job: Option<&(i64, i64, i64, String)>,
-) -> Result<()> {
+    rest: Option<&tn12_indexer_crawl::RestClient>,
+    source: Option<&str>,
+) -> Result<bool> {
     let Some((id, epoch, sequence, decoder)) = job else {
-        return Ok(());
+        return Ok(false);
     };
-    let result = writer.prepare_history_job(*sequence, decoder).await;
+    let result: Result<Option<(Value,Value,i64)>> = async {
+        // Network availability must not regress a repair already supported locally.
+        let local=writer.prepare_history_job(*sequence, decoder).await?;
+        if local.is_some() {return Ok(local);}
+        let more = if let (Some(rest),Some(source),Some(job))=(rest,source,job) {
+            super::history_parents::collect(pool,rest,source,owner,job).await?
+        } else {return Ok(None);};
+        let prepared=writer.prepare_history_job(*sequence, decoder).await?;
+        if prepared.is_none() && more {
+            // Retain the page checkpoint and promptly yield to another job. The
+            // subsequent failure report is lease-fenced and cannot overwrite it.
+            sqlx::query("SELECT shadow_v2.history_parent_continue($1,$2,$3)")
+                .bind(id).bind(epoch).bind(owner).execute(pool).await?;
+        }
+        Ok(prepared)
+    }.await;
     let (kind, error) = match result {
         Ok(Some((evidence, affected, source_epoch))) => {
             // A lease lost to another worker cannot publish this preparation.
-            let result = sqlx::query("SELECT shadow_v2.history_prepared($1,$2,$3,$4,$5,$6)")
+            let result: std::result::Result<bool, sqlx::Error> = sqlx::query_scalar("SELECT shadow_v2.history_prepared($1,$2,$3,$4,$5,$6)")
                 .bind(id)
                 .bind(epoch)
                 .bind(owner)
                 .bind(evidence)
                 .bind(affected)
                 .bind(source_epoch)
-                .execute(pool)
+                .fetch_one(pool)
                 .await;
             match result {
-                Ok(_) => return Ok(()),
+                Ok(prepared) => return Ok(prepared),
                 Err(error) => ("database", error.to_string()),
             }
         }
@@ -118,7 +143,7 @@ async fn prepare_one(
         .bind(error)
         .execute(pool)
         .await?;
-    Ok(())
+    Ok(false)
 }
 
 /// The freshness proxy is deliberately conservative, and is not reported as
@@ -143,7 +168,7 @@ impl Drop for Admission {
     }
 }
 
-/// Called after direct-sync priority, at an idle boundary or every ten completed
+/// Called after direct-sync priority, at an idle boundary or every five completed
 /// source windows. All failures are confined to this job and rolled back first.
 pub async fn apply_one(
     pool: &PgPool,
@@ -239,4 +264,4 @@ pub async fn apply_one(
 
 #[cfg(test)]
 #[path = "independent_history_tests.rs"]
-mod admission_tests;
+pub(crate) mod admission_tests;

@@ -23,6 +23,23 @@ impl ContiguousEventPlan {
 }
 
 impl DurableJoin {
+    pub fn prepare_spooled_change(
+        &self,
+        network: &str,
+        previous: &ChainAnchor,
+        change: &VirtualChainChangedNotification,
+    ) -> Result<Option<ContiguousEventPlan>> {
+        super::event::validate_change(change, super::JOIN_CACHE_BYTES)?;
+        // Continuity uses exactly the same selected-parent proof as the memory path.
+        // Accepted bodies are resolved separately, one at a time, before admission.
+        let path = VirtualChainChangedNotification {
+            removed_chain_block_hashes: change.removed_chain_block_hashes.clone(),
+            added_chain_block_hashes: change.added_chain_block_hashes.clone(),
+            accepted_transaction_ids: std::sync::Arc::new(vec![]),
+        };
+        self.prepare_contiguous_change(network, previous, &path)
+    }
+
     /// The controller must obtain `previous` from the durable checkpoint for
     /// this receipt. This proof never establishes initial coverage or permits
     /// replacing a newer checkpoint with an older raw event.
