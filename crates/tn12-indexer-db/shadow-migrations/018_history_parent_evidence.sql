@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS shadow_v2.history_parent_bodies (
  source text NOT NULL CHECK(length(source) BETWEEN 1 AND 2048),
  collected_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+ALTER TABLE shadow_v2.history_parent_bodies ADD COLUMN IF NOT EXISTS body_bytes integer GENERATED ALWAYS AS (octet_length(body::text)) STORED;
 REVOKE ALL ON shadow_v2.history_parent_bodies FROM PUBLIC;
 GRANT SELECT ON shadow_v2.history_parent_bodies TO markets_history_worker;
 CREATE OR REPLACE FUNCTION shadow_v2.history_store_parent(p_job bigint,p_epoch bigint,p_owner text,p_txid bytea,p_body jsonb,p_source text)
