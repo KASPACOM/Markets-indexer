@@ -4,6 +4,13 @@ import re
 import time
 
 HASH = re.compile(r'^[0-9a-fA-F]{64}$')
+PLAIN_SCRIPT = re.compile(r'^(?:0000)?(20[0-9a-f]{64}ac)$', re.IGNORECASE)
+
+
+def comparable_script(value):
+    # Strip version zero only for the supported plain-script shape.
+    match = PLAIN_SCRIPT.fullmatch(value) if isinstance(value, str) else None
+    return match.group(1).lower() if match else value
 
 
 def outpoint(item):
@@ -72,7 +79,7 @@ class Parents:
             if not isinstance(script, str) or not script:
                 return hydrated, 'parent_script_missing'
             supplied = item.get('previous_outpoint_script')
-            if supplied is not None and supplied != script:
+            if supplied is not None and comparable_script(supplied) != comparable_script(script):
                 return hydrated, 'parent_script_conflict'
             item['previous_outpoint_script'] = script
             self.resolved += 1
