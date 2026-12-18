@@ -147,7 +147,13 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
     let source_fresh = source_age.is_some_and(|age| (-5.0..=60.0).contains(&age));
     let consistent =
         row.get::<bool, _>("ready") && row.get::<Option<i64>, _>("active_plan").is_none();
-    let ready = consistent && source_fresh;
+    // A serving bank contains a historical copy of source_checked_at. Its age
+    // is diagnostic, not a reason to reject health on a verified pinned bank.
+    // Canonical health and explicit strict requests retain source freshness.
+    let published_health = state.serving_bank
+        && matches!(request.uri().path(), "/health" | "/health/live" | "/readyz")
+        && request.headers().get("x-indexer-read-policy").is_none_or(|v| v != "strict");
+    let ready = consistent && (source_fresh || published_health);
     let generation = row.get::<i64, _>("generation");
     let manifest = row.get::<Option<serde_json::Value>, _>("seed_manifest");
     let fresh_dev = manifest.as_ref().is_some_and(|m| {
@@ -211,7 +217,7 @@ async fn fenced_read(state: ShadowApi, request: Request, next: Next) -> Response
             "sourceAgeSeconds":source_age,
             "retainedEvidenceBytes":row.get::<i64,_>("retained_bytes"),
             "maxRetainedEvidenceBytes":row.get::<i64,_>("max_retained_bytes"),
-            "reason":if !source_fresh {"source_stale"} else if ready {"ok"} else {"recovery_in_progress"}}),
+            "reason":if ready {"ok"} else if !consistent {"recovery_in_progress"} else {"source_stale"}}),
             ),
         )
             .into_response();

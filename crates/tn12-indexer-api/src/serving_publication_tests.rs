@@ -162,23 +162,77 @@ async fn head_uses_the_same_publication_fence(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn stale_health_still_reports_unavailable(pool: PgPool) {
+async fn published_health_reports_age_without_cutoff_but_keeps_fences(pool: PgPool) {
     fixture(&pool).await;
-    sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=checkpoint_ms-31000")
+    // Exercise both the outer bank selector and the real inner shadow health handler.
+    sqlx::raw_sql("CREATE TABLE shadow_v2.control(ready boolean,generation bigint,active_plan bigint,checkpoint_score bigint,history_start_score bigint,history_start_ms bigint,seed_manifest jsonb,revision bigint,retained_bytes bigint,max_retained_bytes bigint,epoch bigint,source_checked_at timestamptz); INSERT INTO shadow_v2.control VALUES(true,1,NULL,1,1,1,'{}',1,0,100,1,clock_timestamp()-interval '1 hour')")
+        .execute(&pool).await.unwrap();
+    let bank = Router::new()
+        .route(
+            "/health",
+            get(|| async {
+                panic!("health must be handled by fence");
+                #[allow(unreachable_code)]
+                "unused"
+            }),
+        )
+        .route("/health/live", get(|| async { "unused" }))
+        .route("/readyz", get(|| async { "unused" }))
+        .layer(axum::middleware::from_fn_with_state(
+            crate::shadow::ShadowApi::new(pool.clone())
+                .unwrap()
+                .as_serving_bank(),
+            crate::shadow::fence,
+        ));
+    let serving = Serving::new(pool.clone(), [bank.clone(), bank]);
+    sqlx::query("UPDATE shadow_v2.serving SET ready=true,checkpoint_ms=checkpoint_ms-3600000")
         .execute(&pool)
         .await
         .unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let req = Request::builder()
-        .uri("/health")
-        .body(Body::empty())
-        .unwrap();
-    let response =
-        pinned_with_selection_budget(state(&pool, calls.clone()), req, Duration::from_millis(100))
+    for path in ["/health", "/health/live", "/readyz"] {
+        let req = || Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response =
+            pinned_with_selection_budget(serving.clone(), req(), Duration::from_millis(150))
+                .await
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-indexer-serving-freshness"], "stale");
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["ready"], true);
+        assert_eq!(body["historyComplete"], false);
+        assert!(body["sourceAgeSeconds"].as_f64().unwrap() >= 3600.0);
+        for update in [
+            "UPDATE shadow_v2.serving SET invalidation_pending=true",
+            "UPDATE shadow_v2.serving SET invalidation_pending=false,ready=false",
+            "UPDATE shadow_v2.serving SET ready=true; UPDATE shadow_v2.control SET ready=false",
+        ] {
+            sqlx::raw_sql(update).execute(&pool).await.unwrap();
+            assert_eq!(
+                pinned_with_selection_budget(serving.clone(), req(), Duration::from_millis(100))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        sqlx::query("UPDATE shadow_v2.control SET ready=true")
+            .execute(&pool)
             .await
             .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let strict = Request::builder()
+            .uri(path)
+            .header("x-indexer-read-policy", "strict")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            pinned_with_selection_budget(serving.clone(), strict, Duration::from_millis(100))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 }
 
 #[sqlx::test(migrations = false)]

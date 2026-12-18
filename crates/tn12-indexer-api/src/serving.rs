@@ -489,11 +489,9 @@ async fn pinned_with_selection_budget(
         request.method(),
         &axum::http::Method::GET | &axum::http::Method::HEAD
     );
-    // Data reads can use a consistent published snapshot regardless of its age.
-    // Health and mutation paths retain their existing freshness requirement.
-    let allow_lagged_read = wait_for_publication
-        && policy != ReadPolicy::Strict
-        && !matches!(request.uri().path(), "/health" | "/health/live" | "/readyz");
+    // Published reads, including health, report snapshot age without rejecting
+    // a consistent bank. Explicit strict reads and mutations still require freshness.
+    let allow_lagged_read = wait_for_publication && policy != ReadPolicy::Strict;
     // One deadline includes pool acquisition, lock acquisition, queries and waits.
     let selection_deadline = tokio::time::Instant::now() + selection_budget;
     let selection = async {
@@ -544,7 +542,7 @@ async fn pinned_with_selection_budget(
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             }
-            // Keep health/mutation freshness checks and reject invalid timestamps.
+            // Keep strict/mutation freshness checks and reject invalid timestamps.
             // Ordinary reads do not wait for a newer checkpoint.
             let max_selection_age_ms: i64 = if wait_for_publication { 29_500 } else { 30_000 };
             let selectable: bool = sqlx::query_scalar("SELECT COALESCE($1::bigint > 0 AND $1 <= (extract(epoch FROM clock_timestamp())*1000)::bigint+1000 AND ($3::boolean OR $1 >= (extract(epoch FROM clock_timestamp())*1000)::bigint-$2),false)")
