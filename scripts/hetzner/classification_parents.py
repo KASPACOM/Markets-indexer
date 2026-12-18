@@ -81,6 +81,6 @@ class Parents:
             supplied = item.get('previous_outpoint_script')
             if supplied is not None and comparable_script(supplied) != comparable_script(script):
                 return hydrated, 'parent_script_conflict'
-            item['previous_outpoint_script'] = script
+            item['previous_outpoint_script'] = comparable_script(script)
             self.resolved += 1
         return hydrated, None
