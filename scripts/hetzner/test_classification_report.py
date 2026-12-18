@@ -3,7 +3,8 @@ import copy
 import os
 import unittest
 import uuid
-from classification_report import classify, collect
+from classification_report import classify, collect, COINBASE
+from classification_parents import Parents
 
 BODY = {'version': 0, 'transaction_id': 'ab'*32, 'is_accepted': True,
         'subnetwork_id': '00'*20, 'payload': '',
@@ -47,6 +48,13 @@ class Classification(unittest.TestCase):
             body['inputs'][0]['previous_outpoint_index'] = index
             self.assertEqual(classify(body, {})[0], 'unknown')
 
+    def test_coinbase_version_one_is_distinct_from_native_version_one(self):
+        coinbase = dict(BODY, version=1, subnetwork_id=COINBASE, inputs=[], payload='abcd')
+        self.assertEqual(classify(coinbase, {})[0], 'unrelated_candidate')
+        self.assertEqual(classify(dict(coinbase, inputs=BODY['inputs']), {})[0], 'unknown')
+        self.assertEqual(classify(dict(BODY, version=1), {})[0], 'unknown')
+        self.assertEqual(classify(dict(coinbase, outputs=[{'covenant_id': 'aa'}]), {})[0], 'relevant')
+
     def test_bounds_and_unbound_resume_rejected_before_connection(self):
         for kwargs in [{'limit': 0}, {'limit': 257}, {'max_bytes': 0}, {'seconds': 31}, {'after': (1, 0)}]:
             with self.assertRaises(ValueError):
@@ -64,7 +72,7 @@ class Database(unittest.TestCase):
         self.name = 'classification_'+uuid.uuid4().hex
         self.admin.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(self.name)))
         self.c = psycopg.connect(os.environ['SHADOW_TEST_ADMIN_DSN'], dbname=self.name, autocommit=True)
-        self.c.execute("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.identity(instance_id uuid,network text); CREATE TABLE shadow_v2.plans(id bigint PRIMARY KEY,status text,created_at timestamptz); CREATE TABLE shadow_v2.steps(plan_id bigint,ordinal bigint,kind text,evidence jsonb,PRIMARY KEY(plan_id,ordinal)); CREATE TABLE shadow_v2.undo(plan_id bigint,cursor bigint,table_name text); CREATE TABLE covenant_actions(txid bytea); CREATE TABLE covenant_utxos(txid bytea); CREATE TABLE covenants(genesis_txid bytea); CREATE TABLE indexer_deferred_decodes(txid bytea,status text)")
+        self.c.execute("CREATE SCHEMA shadow_v2; CREATE TABLE shadow_v2.identity(instance_id uuid,network text); CREATE TABLE shadow_v2.plans(id bigint PRIMARY KEY,status text,created_at timestamptz); CREATE TABLE shadow_v2.steps(plan_id bigint,ordinal bigint,kind text,evidence jsonb,PRIMARY KEY(plan_id,ordinal)); CREATE TABLE shadow_v2.acceptance_events(plan_id bigint,cursor bigint,kind text,txid bytea,block_hash bytea); CREATE TABLE shadow_v2.undo(plan_id bigint,cursor bigint,table_name text); CREATE TABLE covenant_actions(txid bytea); CREATE TABLE covenant_utxos(txid bytea); CREATE TABLE covenants(genesis_txid bytea); CREATE TABLE indexer_deferred_decodes(txid bytea,status text)")
         self.instance = str(uuid.uuid4())
         self.c.execute('INSERT INTO shadow_v2.identity VALUES(%s,%s)', (self.instance, 'testnet-10'))
         self.c.execute("INSERT INTO shadow_v2.plans VALUES(1,'completed',now()-interval '8 days')")
@@ -126,6 +134,63 @@ class Database(unittest.TestCase):
         self.c.execute("UPDATE shadow_v2.plans SET status='applying'")
         report = collect(self.c)
         self.assertEqual(report['reasons'], {'non_apply_step': 1, 'unfinished_plan': 2})
+
+    def add_parent(self):
+        from psycopg.types.json import Jsonb
+        body = dict(BODY, version=1, transaction_id='ef'*32, subnetwork_id=COINBASE,
+                    inputs=[], outputs=[{'index': 0, 'amount': 100, 'script_public_key': '20'+'11'*32+'ac'}])
+        self.c.execute("INSERT INTO shadow_v2.plans VALUES(0,'completed',now()-interval '8 days')")
+        self.c.execute("INSERT INTO shadow_v2.steps VALUES(0,0,'apply',%s)", (Jsonb(body),))
+        self.c.execute("INSERT INTO shadow_v2.acceptance_events VALUES(0,0,'accepted',%s,%s)", (bytes.fromhex('ef'*32),bytes.fromhex('cd'*32)))
+        self.c.execute("UPDATE shadow_v2.steps SET evidence=evidence#-'{inputs,0,previous_outpoint_script}' WHERE plan_id=1")
+
+    def parent_report(self, **kwargs):
+        return collect(self.c,after=(0,0),expected_instance=self.instance,resolve_parents=True,**kwargs)
+
+    def test_retained_parent_resolves_without_database_mutation(self):
+        self.add_parent()
+        report=self.parent_report()
+        self.assertEqual(report['categories'], {'unrelated_candidate': 3})
+        self.assertEqual(report['parent_inputs_resolved'], 3)
+        self.assertEqual(report['retirable_records'], 0)
+        self.assertIsNone(self.c.execute("SELECT evidence#>'{inputs,0,previous_outpoint_script}' FROM shadow_v2.steps WHERE plan_id=1 LIMIT 1").fetchone()[0])
+
+    def test_removed_parent_stays_unknown(self):
+        self.add_parent()
+        self.c.execute("INSERT INTO shadow_v2.acceptance_events VALUES(2,0,'removed',NULL,%s)",(bytes.fromhex('cd'*32),))
+        self.assertEqual(self.parent_report()['reasons'], {'parent_acceptance_not_current':3})
+
+    def test_parent_contract_output_is_relevant(self):
+        self.add_parent()
+        self.c.execute("UPDATE shadow_v2.steps SET evidence=jsonb_set(evidence,'{outputs,0,covenant_id}','\"aa\"') WHERE plan_id=0")
+        self.assertEqual(self.parent_report()['categories'], {'relevant':3})
+
+    def test_parent_receipt_mismatch_and_absence_stay_unknown(self):
+        self.add_parent()
+        self.c.execute("UPDATE shadow_v2.steps SET evidence=jsonb_set(evidence,'{transaction_id}','null') WHERE plan_id=0")
+        self.assertEqual(self.parent_report()['reasons'], {'parent_receipt_mismatch':3})
+        self.c.execute('DELETE FROM shadow_v2.acceptance_events')
+        self.assertEqual(self.parent_report()['reasons'], {'parent_not_retained':3})
+
+    def test_parent_byte_time_and_lookup_budgets(self):
+        self.add_parent()
+        resolver=Parents(self.c,max_lookups=1)
+        _,reason=resolver.hydrate(BODY,(1,0),0,1024*1024)
+        self.assertEqual(reason,'parent_byte_budget')
+        _,reason=resolver.hydrate(BODY,(1,0),1024*1024,1024*1024)
+        self.assertEqual(reason,'parent_lookup_budget')
+        self.assertEqual(resolver.lookups,1)
+        self.assertEqual(resolver.loaded_bytes,0)
+        _,reason=Parents(self.c,deadline=0).hydrate(BODY,(1,0),1024*1024,1024*1024)
+        self.assertEqual(reason,'parent_time_budget')
+
+    def test_parent_script_conflict_and_wrong_output_index(self):
+        self.add_parent()
+        resolver=Parents(self.c)
+        _,reason=resolver.hydrate(dict(BODY, inputs=[dict(BODY['inputs'][0],previous_outpoint_script='different')]),(1,0),1024*1024,1024*1024)
+        self.assertEqual(reason,'parent_script_conflict')
+        self.c.execute("UPDATE shadow_v2.steps SET evidence=jsonb_set(evidence,'{outputs,0,index}','1') WHERE plan_id=0")
+        self.assertEqual(self.parent_report()['reasons'], {'parent_output_index_mismatch':3})
 
 
 if __name__ == '__main__':
