@@ -55,6 +55,17 @@ class History(WorkerSplit):
         self.assertFalse(self.scalar(q,(job,epoch,0)))
         self.assertTrue(self.scalar(q,(job,new_epoch,0)))
 
+    def test_parent_page_yields_without_failure_backoff(self):
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql').read_text())
+        self.enqueue();job,epoch=self.claim()[0]
+        self.assertFalse(self.scalar("SELECT shadow_v2.history_parent_continue(%s,%s,'worker')",(job,epoch)))
+        self.scalar("SELECT shadow_v2.history_parent_cursor(%s,%s,'worker',2)",(job,epoch))
+        self.assertTrue(self.scalar("SELECT shadow_v2.history_parent_continue(%s,%s,'worker')",(job,epoch)))
+        self.assertFalse(self.scalar("SELECT shadow_v2.history_failed(%s,%s,'worker','source_unavailable','old attempt')",(job,epoch)))
+        self.assertEqual(self.scalar("SELECT state FROM shadow_v2.history_jobs WHERE id=%s",(job,)),'pending')
+        self.assertTrue(self.scalar("SELECT next_attempt_at<clock_timestamp()+interval '1 second' FROM shadow_v2.history_jobs WHERE id=%s",(job,)))
+        self.assertEqual(self.scalar("SELECT parent_scan_offset FROM shadow_v2.history_jobs WHERE id=%s",(job,)),2)
+
     def test_claim_does_not_spend_leases_on_blocked_family_children(self):
         for n in range(1, 103):
             self.enqueue(n)
