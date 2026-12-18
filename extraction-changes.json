@@ -4,7 +4,7 @@
   "Dockerfile.shadow-v2": "b99082d5cbc6e69354a8a318b6e96d0b9f6a6ec7e2a4dcddda55f5c11dffb350",
   "crates/tn12-indexer-api/Cargo.toml": "cf1b70f2832b02793a6ef102059faec1d98ec7b952d8f33318f0eb3a6de5b9ab",
   "crates/tn12-indexer-api/src/main.rs": "962a789997d00b644fcd78d5fbd1d148009b1e774c84ffb236c6b5075a49ba93",
-  "crates/tn12-indexer-api/src/shadow.rs": "84c626bf1aa885a10229718174a6ac8b30f8662b14bf0d139f8af2614f40c8df",
+  "crates/tn12-indexer-api/src/shadow.rs": "fa6151ae1ca9386043d6baa1ff236f1fdeaa5008543382617a9322ad680de41b",
   "crates/tn12-indexer-api/src/shadow_contract_tests.rs": "02f940d3f802de1c259881bf6ebe14b5f4288e48e6097894173e576c34a641e3",
   "crates/tn12-indexer-cli/Cargo.toml": "0042e92e0a3c01dd5dd4d747863986c8faa5e4698ae6f56e6b56b47b6728f5c6",
   "crates/tn12-indexer-cli/src/shadow_main.rs": "a3dfa188b98393fa86452778345b1bdebc6f03c50296ed85442c1d885e9658a4",
