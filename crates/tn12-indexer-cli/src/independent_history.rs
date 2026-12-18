@@ -20,6 +20,11 @@ pub async fn prepare(pool: &PgPool, network: &str, once: bool) -> Result<()> {
         restricted,
         "history worker must use its restricted database login"
     );
+    let source_url=std::env::var("SHADOW_HISTORY_REST_URL").ok();
+    let rest=source_url.as_ref().map(tn12_indexer_crawl::RestClient::new).transpose()?;
+    if rest.is_some() {
+        ensure!(sqlx::query_scalar::<_,bool>("SELECT to_regclass('shadow_v2.history_parent_bodies') IS NOT NULL").fetch_one(pool).await?, "history parent migration required before enabling collection");
+    }
     let owner = format!(
         "history-{}-{}",
         std::process::id(),
@@ -30,7 +35,7 @@ pub async fn prepare(pool: &PgPool, network: &str, once: bool) -> Result<()> {
         let result: Result<usize> = async {
             sqlx::query("SELECT shadow_v2.history_discover($1,16)").bind(shadow::repair_decoder_revision()).execute(pool).await?;
             let jobs: Vec<(i64,i64,i64,String)> = sqlx::query_as("SELECT id,lease_epoch,obligation_sequence,decoder_revision FROM shadow_v2.history_claim($1,2)").bind(&owner).fetch_all(pool).await?;
-            let (a,b) = tokio::join!(prepare_one(pool,&writer,&owner,jobs.first()),prepare_one(pool,&writer,&owner,jobs.get(1)));
+            let (a,b) = tokio::join!(prepare_one(pool,&writer,&owner,jobs.first(),rest.as_ref(),source_url.as_deref()),prepare_one(pool,&writer,&owner,jobs.get(1),rest.as_ref(),source_url.as_deref()));
             Ok(usize::from(a?) + usize::from(b?))
         }.await;
         if once {
@@ -81,11 +86,28 @@ async fn prepare_one(
     writer: &PgPersister,
     owner: &str,
     job: Option<&(i64, i64, i64, String)>,
+    rest: Option<&tn12_indexer_crawl::RestClient>,
+    source: Option<&str>,
 ) -> Result<bool> {
     let Some((id, epoch, sequence, decoder)) = job else {
         return Ok(false);
     };
-    let result = writer.prepare_history_job(*sequence, decoder).await;
+    let result: Result<Option<(Value,Value,i64)>> = async {
+        // Network availability must not regress a repair already supported locally.
+        let local=writer.prepare_history_job(*sequence, decoder).await?;
+        if local.is_some() {return Ok(local);}
+        let more = if let (Some(rest),Some(source),Some(job))=(rest,source,job) {
+            super::history_parents::collect(pool,rest,source,owner,job).await?
+        } else {return Ok(None);};
+        let prepared=writer.prepare_history_job(*sequence, decoder).await?;
+        if prepared.is_none() && more {
+            // Retain the page checkpoint and promptly yield to another job. The
+            // subsequent failure report is lease-fenced and cannot overwrite it.
+            sqlx::query("SELECT shadow_v2.history_parent_continue($1,$2,$3)")
+                .bind(id).bind(epoch).bind(owner).execute(pool).await?;
+        }
+        Ok(prepared)
+    }.await;
     let (kind, error) = match result {
         Ok(Some((evidence, affected, source_epoch))) => {
             // A lease lost to another worker cannot publish this preparation.

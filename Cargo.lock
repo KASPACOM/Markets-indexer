@@ -4771,6 +4771,7 @@ dependencies = [
  "anyhow",
  "blake2",
  "hex",
+ "kaspa-consensus-core",
  "secp256k1",
  "serde",
  "serde_json",

@@ -36,3 +36,6 @@ pub use script::{
     read_push, skip_one_push, template_fingerprint, ScriptReader,
 };
 pub use types::{CovenantUtxo, KnownTemplate, Outpoint, UtxoStatus};
+
+mod transaction_commitment;
+pub use transaction_commitment::{output_commitment_matches, authenticated_parent_body};
