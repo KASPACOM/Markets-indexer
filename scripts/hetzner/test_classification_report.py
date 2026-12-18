@@ -189,7 +189,9 @@ class Database(unittest.TestCase):
         self.add_parent()
         plain = BODY['inputs'][0]['previous_outpoint_script']
         for supplied, retained in [(plain, '0000'+plain), ('0000'+plain, plain),
-                                   ('0000'+plain.upper(), plain)]:
+                                   ('0000'+plain.upper(), plain),
+                                   (plain, '0000'+plain.upper()),
+                                   (plain.upper(), plain.upper())]:
             with self.subTest(supplied=supplied, retained=retained):
                 self.c.execute("UPDATE shadow_v2.steps SET evidence=jsonb_set(evidence,'{inputs,0,previous_outpoint_script}',%s) WHERE plan_id=1", (Jsonb(supplied),))
                 self.c.execute("UPDATE shadow_v2.steps SET evidence=jsonb_set(evidence,'{outputs,0,script_public_key}',%s) WHERE plan_id=0", (Jsonb(retained),))
