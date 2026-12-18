@@ -21,9 +21,12 @@ async fn collector_fetches_once_and_reuses_authenticated_body_after_restart(pool
     sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql")).execute(&pool).await.unwrap();
     assert!(writer.prepare_history_job(job.2,&job.3).await.unwrap().is_none());
     let mut response:Value=serde_json::from_str(body).unwrap();
+    // Parent acceptance is not evidence for the child; only immutable bytes are cached.
+    response["is_accepted"]=serde_json::json!(false);
     for output in response["outputs"].as_array_mut().unwrap() {output.as_object_mut().unwrap().remove("index");}
     let (rest,server)=source("200 OK",response.to_string()).await;
     collect(&pool,&rest,"test-source","pace",&job).await.unwrap();server.await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_parent_bodies").fetch_one(&pool).await.unwrap(),1);
     assert!(writer.prepare_history_job(job.2,&job.3).await.unwrap().is_some());
     // The server is gone. A new collector invocation must use durable evidence.
     collect(&pool,&rest,"test-source","pace",&job).await.unwrap();
