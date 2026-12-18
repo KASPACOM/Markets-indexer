@@ -42,3 +42,7 @@ pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "history_parents_tests.rs"]
+mod tests;

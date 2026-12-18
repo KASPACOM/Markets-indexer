@@ -42,6 +42,19 @@ class History(WorkerSplit):
         self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_parent_bodies'),1)
         self.assertTrue(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",other))
 
+    def test_parent_frontier_survives_retry_and_rejects_expired_owner(self):
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql').read_text())
+        self.enqueue();job,epoch=self.claim()[0]
+        q="SELECT shadow_v2.history_parent_cursor(%s,%s,'worker',%s)"
+        self.assertTrue(self.scalar(q,(job,epoch,2)))
+        self.c.execute("UPDATE shadow_v2.history_jobs SET lease_until=clock_timestamp()-interval '1 second'")
+        self.assertFalse(self.scalar(q,(job,epoch,3)))
+        new_job,new_epoch=self.claim()[0]
+        self.assertEqual(new_job,job)
+        self.assertEqual(self.scalar("SELECT parent_scan_offset FROM shadow_v2.history_jobs WHERE id=%s",(job,)),2)
+        self.assertFalse(self.scalar(q,(job,epoch,0)))
+        self.assertTrue(self.scalar(q,(job,new_epoch,0)))
+
     def test_claim_does_not_spend_leases_on_blocked_family_children(self):
         for n in range(1, 103):
             self.enqueue(n)

@@ -297,7 +297,7 @@ async fn admission_rejects_mismatched_current_output_after_header_pruning(pool: 
     admission_case(pool, true).await;
 }
 
-async fn claim_preparation_fixture(pool: &PgPool) -> (PgPersister, (i64, i64, i64, String)) {
+pub(crate) async fn claim_preparation_fixture(pool: &PgPool) -> (PgPersister, (i64, i64, i64, String)) {
     let (writer, id) = prepared_fixture(pool).await;
     sqlx::query("UPDATE shadow_v2.history_jobs SET state='pending',evidence=NULL,affected=NULL,lease_owner=NULL,lease_until=NULL WHERE id=$1")
         .bind(id).execute(pool).await.unwrap();
