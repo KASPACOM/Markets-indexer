@@ -59,3 +59,28 @@ fn known_sibling_does_not_suppress_parent_fetch() {
     // A third missing sibling shares the same whole-body fetch.
     assert!(!should_collect_parent(false,&parent,&mut seen));
 }
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn parent_source_failure_is_not_silently_reported_as_missing_evidence(pool: PgPool) {
+    let (_,job)=crate::independent_history::admission_tests::claim_preparation_fixture_with_reference(&pool,Some(("ff".repeat(32),"0".into()))).await;
+    sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql")).execute(&pool).await.unwrap();
+    let (rest,server)=source("503 Service Unavailable","{}".into()).await;
+    let error=collect(&pool,&rest,"test-source","pace",&job).await.unwrap_err();
+    server.await.unwrap();
+    let message=format!("{error:#}");
+    assert!(message.contains("source_unavailable"));
+    assert!(message.contains("503"));
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_parent_bodies").fetch_one(&pool).await.unwrap(),0);
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn parent_identity_mismatch_remains_visible_to_integrity_classifier(pool: PgPool) {
+    let (_,job)=crate::independent_history::admission_tests::claim_preparation_fixture_with_reference(&pool,Some(("ff".repeat(32),"0".into()))).await;
+    sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql")).execute(&pool).await.unwrap();
+    let parent:RestTransaction=serde_json::from_str(include_str!("../../tn12-indexer-crawl/tests/fixtures/pruned_funding_parent.json")).unwrap();
+    let (rest,server)=source("200 OK",serde_json::to_string(&parent).unwrap()).await;
+    let error=collect(&pool,&rest,"test-source","pace",&job).await.unwrap_err();
+    server.await.unwrap();
+    assert!(format!("{error:#}").contains("source_identity_mismatch"));
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_parent_bodies").fetch_one(&pool).await.unwrap(),0);
+}

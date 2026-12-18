@@ -28,7 +28,10 @@ pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str
         fetched+=1;
         let mut parent=match rest.get_transaction_with_explicit_acceptance(id).await {
             Ok(parent)=>parent,
-            Err(error)=> {tracing::warn!(job=job.0,parent=%id,error=%error,"history parent fetch unavailable; coverage remains incomplete");continue;}
+            Err(error) if RestClient::is_missing_transaction(&error) => continue,
+            // Preserve source/integrity errors for the job classifier. Treating
+            // them as absent evidence incorrectly selects the hourly backoff.
+            Err(error) => return Err(error.context("history source_unavailable: parent fetch failed")),
         };
         ensure!(parent.transaction_id.eq_ignore_ascii_case(id),"history integrity: parent identity mismatch");
         parent.normalize_missing_output_indexes();
