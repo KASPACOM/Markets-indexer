@@ -1713,7 +1713,7 @@ async fn history_cached_plain_parent_unblocks_preparation_without_importing_pare
     let (epoch,plan)=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().unwrap();
     writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();tx.commit().await.unwrap();
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1").bind(job).fetch_one(&pool).await.unwrap(),1);
-    assert!(!writer.has_utxo(&parent.transaction_id,4).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM covenant_utxos WHERE txid=$1").bind(hex::decode(&parent.transaction_id).unwrap()).fetch_one(&pool).await.unwrap(),0,"no parent output, including covenant siblings, may be imported");
 }
 
 #[sqlx::test(migrations = "./migrations")]
