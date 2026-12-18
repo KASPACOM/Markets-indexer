@@ -96,10 +96,17 @@ async fn prepare_one(
         // Network availability must not regress a repair already supported locally.
         let local=writer.prepare_history_job(*sequence, decoder).await?;
         if local.is_some() {return Ok(local);}
-        if let (Some(rest),Some(source),Some(job))=(rest,source,job) {
-            super::history_parents::collect(pool,rest,source,owner,job).await?;
+        let more = if let (Some(rest),Some(source),Some(job))=(rest,source,job) {
+            super::history_parents::collect(pool,rest,source,owner,job).await?
+        } else {return Ok(None);};
+        let prepared=writer.prepare_history_job(*sequence, decoder).await?;
+        if prepared.is_none() && more {
+            // Retain the page checkpoint and promptly yield to another job. The
+            // subsequent failure report is lease-fenced and cannot overwrite it.
+            sqlx::query("SELECT shadow_v2.history_parent_continue($1,$2,$3)")
+                .bind(id).bind(epoch).bind(owner).execute(pool).await?;
         }
-        writer.prepare_history_job(*sequence, decoder).await
+        Ok(prepared)
     }.await;
     let (kind, error) = match result {
         Ok(Some((evidence, affected, source_epoch))) => {
