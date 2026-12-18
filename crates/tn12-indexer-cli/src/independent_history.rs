@@ -93,6 +93,9 @@ async fn prepare_one(
         return Ok(false);
     };
     let result = async {
+        // Network availability must not regress a repair already supported locally.
+        let local=writer.prepare_history_job(*sequence, decoder).await?;
+        if local.is_some() {return Ok(local);}
         if let (Some(rest),Some(source),Some(job))=(rest,source,job) {
             super::history_parents::collect(pool,rest,source,owner,job).await?;
         }
