@@ -26,15 +26,26 @@ pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str
         // Two jobs run concurrently. Each retains at most two bounded responses
         // per pass; already stored bodies survive lease loss and process restarts.
         fetched+=1;
-        let mut parent=match rest.get_transaction_with_explicit_acceptance(id).await {
-            Ok(parent)=>parent,
-            Err(error)=> {tracing::warn!(job=job.0,parent=%id,error=%error,"history parent fetch unavailable; coverage remains incomplete");continue;}
+        let result: Result<Value> = async {
+            let mut parent=rest.get_transaction_with_explicit_acceptance(id).await?;
+            ensure!(parent.transaction_id.eq_ignore_ascii_case(id),"history integrity: parent identity mismatch");
+            parent.normalize_missing_output_indexes();
+            let parent=authenticated_parent_body(&parent).context("history source_unavailable: parent commitment cannot be authenticated")?;
+            let raw=serde_json::to_value(parent)?;
+            ensure!(serde_json::to_vec(&raw)?.len()<=1024*1024,"history parent body exceeds evidence capacity");
+            Ok(raw)
+        }.await;
+        let raw=match result {
+            Ok(raw)=>raw,
+            Err(error) if RestClient::is_missing_transaction(&error)=>continue,
+            Err(error)=> {
+                // Retry the failed input, not its successor, under the same lease.
+                let owned:bool=sqlx::query_scalar("SELECT shadow_v2.history_parent_cursor($1,$2,$3,$4)")
+                    .bind(job.0).bind(job.1).bind(owner).bind(index as i32).fetch_one(pool).await?;
+                if !owned {return Ok(false);}
+                return Err(error.context("history source_unavailable: parent fetch failed"));
+            }
         };
-        ensure!(parent.transaction_id.eq_ignore_ascii_case(id),"history integrity: parent identity mismatch");
-        parent.normalize_missing_output_indexes();
-        let parent=authenticated_parent_body(&parent).context("history source_unavailable: parent commitment cannot be authenticated")?;
-        let raw=serde_json::to_value(parent)?;
-        ensure!(serde_json::to_vec(&raw)?.len()<=1024*1024,"history parent body exceeds evidence capacity");
         let saved:bool=sqlx::query_scalar("SELECT shadow_v2.history_store_parent($1,$2,$3,$4,$5,$6)")
             .bind(job.0).bind(job.1).bind(owner).bind(hex::decode(id)?).bind(raw).bind(source)
             .fetch_one(pool).await?;
