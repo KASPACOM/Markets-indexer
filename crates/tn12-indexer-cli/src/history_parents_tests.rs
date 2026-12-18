@@ -43,3 +43,14 @@ async fn absent_parent_remains_unverified_and_does_not_acquire_canonical_owner(p
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_parent_bodies").fetch_one(&pool).await.unwrap(),0);
     assert!(sqlx::query_scalar::<_,bool>("SELECT active_plan IS NULL AND owner_id IS NULL FROM shadow_v2.control").fetch_one(&pool).await.unwrap());
 }
+
+#[test]
+fn known_sibling_does_not_suppress_parent_fetch() {
+    let mut seen=std::collections::BTreeSet::new();
+    let parent="ff".repeat(32);
+    // The first input's output exists locally; the second sibling is missing.
+    assert!(!should_collect_parent(true,&parent,&mut seen));
+    assert!(should_collect_parent(false,&parent,&mut seen));
+    // A third missing sibling shares the same whole-body fetch.
+    assert!(!should_collect_parent(false,&parent,&mut seen));
+}
