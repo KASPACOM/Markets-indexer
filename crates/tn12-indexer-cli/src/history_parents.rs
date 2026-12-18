@@ -20,10 +20,9 @@ pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str
 
         if !body.needs_input_identity(input) && !input.requires_covenant_identity() {continue;}
         let id=&input.previous_outpoint_hash;
-        if !seen.insert(id.clone()) {continue;}
         let known: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.history_parent_bodies WHERE txid=$1) OR EXISTS(SELECT 1 FROM covenant_utxos WHERE txid=$1 AND vout=$2) OR EXISTS(SELECT 1 FROM shadow_v2.acceptance_events a JOIN shadow_v2.steps s ON s.plan_id=a.plan_id AND s.ordinal=a.cursor JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block WHERE a.txid=$1 AND a.kind='accepted' AND s.kind='apply')")
             .bind(hex::decode(id)?).bind(input.previous_outpoint_index.parse::<i32>()?).fetch_one(pool).await?;
-        if known {continue;}
+        if !should_collect_parent(known,id,&mut seen) {continue;}
         // Two jobs run concurrently. Each retains at most two bounded responses
         // per pass; already stored bodies survive lease loss and process restarts.
         fetched+=1;
