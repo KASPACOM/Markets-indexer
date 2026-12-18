@@ -14,14 +14,10 @@ async fn source(status: &str, body: String) -> (RestClient,tokio::task::JoinHand
 
 #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
 async fn collector_fetches_once_and_reuses_authenticated_body_after_restart(pool: PgPool) {
-    let (writer,job)=crate::independent_history::admission_tests::claim_preparation_fixture(&pool).await;
-    sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql")).execute(&pool).await.unwrap();
     let body=include_str!("../../tn12-indexer-crawl/tests/fixtures/pruned_funding_parent.json");
     let parent:RestTransaction=serde_json::from_str(body).unwrap();
-    let mut raw:Value=sqlx::query_scalar("SELECT raw_transaction FROM indexer_deferred_decodes WHERE sequence=$1").bind(job.2).fetch_one(&pool).await.unwrap();
-    raw["inputs"][0]["previous_outpoint_hash"]=serde_json::json!(parent.transaction_id);
-    raw["inputs"][0]["previous_outpoint_index"]=serde_json::json!("4");
-    sqlx::query("UPDATE indexer_deferred_decodes SET raw_transaction=$2 WHERE sequence=$1").bind(job.2).bind(raw).execute(&pool).await.unwrap();
+    let (writer,job)=crate::independent_history::admission_tests::claim_preparation_fixture_with_reference(&pool,Some((parent.transaction_id.clone(),"4".into()))).await;
+    sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql")).execute(&pool).await.unwrap();
     assert!(writer.prepare_history_job(job.2,&job.3).await.unwrap().is_none());
     let (rest,server)=source("200 OK",body.into()).await;
     collect(&pool,&rest,"test-source","pace",&job).await.unwrap();server.await.unwrap();
