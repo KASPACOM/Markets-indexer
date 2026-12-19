@@ -432,10 +432,13 @@ async fn missing_last_page_outpoint_cannot_be_certified(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
-async fn lost_parent_on_last_page_rejects_admission_without_receipt(pool: PgPool) {
+async fn tampered_parent_on_last_page_rejects_admission_without_receipt(pool: PgPool) {
     let (writer, job) = prepared_fixture_with_layout(&pool, None, 80, true).await;
-    sqlx::query("DELETE FROM shadow_v2.acceptance_events WHERE txid=$1")
-        .bind(hex::decode(format!("{:064x}", 179)).unwrap()).execute(&pool).await.unwrap();
+    // Retained acceptance is append-only. Corrupt the untrusted preparation
+    // artifact instead; admission must compare the last page with its source.
+    let changed = sqlx::query("UPDATE shadow_v2.history_jobs SET evidence=jsonb_set(evidence,'{evidence,parents,79,outputs,0,amount}','999') WHERE id=$1 AND jsonb_array_length(evidence->'evidence'->'parents')=80")
+        .bind(job).execute(&pool).await.unwrap();
+    assert_eq!(changed.rows_affected(), 1);
     let mut tx = pool.begin().await.unwrap();
     let error = writer.apply_history_job_in(&mut tx, job, "many-parents").await.unwrap_err();
     assert!(error.to_string().contains("dependency proof"), "{error:#}");
