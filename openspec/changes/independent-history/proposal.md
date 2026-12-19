@@ -1,3 +1,8 @@
+> Historical proposal: the read-count bounds below were superseded by
+> [history evidence pages](../history-evidence-pages/proposal.md). Current runtime
+> limits and scheduling are documented in
+> [operations](../../../docs/operations/independent-history.md).
+
 # Independent historical repair in the canonical database
 
 Upgrade markets-repair on the existing DEV host and database. History owns job
