@@ -23,6 +23,7 @@ async fn retained_parent(conn: &mut sqlx::PgConnection, id: &str) -> Result<Opti
 pub(super) async fn dependent_outpoints(
     conn: &mut sqlx::PgConnection,
     bodies: &[RestTransaction],
+    repair: bool,
 ) -> Result<(Vec<Vec<u8>>, Vec<i32>)> {
     let inputs: Vec<_> = bodies.iter().flat_map(|b| &b.inputs).collect();
     let ids: Vec<Vec<u8>> = inputs
@@ -41,27 +42,49 @@ pub(super) async fn dependent_outpoints(
     if !any {
         return Ok((ids, vouts));
     }
-    let rows: Vec<Value> = sqlx::query_scalar(
+    // Live preparation keeps its one-query allowance. Historical admission
+    // must inspect all bounded inputs, including parents beyond the first page.
+    anyhow::ensure!(
+        !repair || inputs.len() <= 256,
+        "repair input lookup budget exceeded"
+    );
+    let distinct = ids
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let pages: Vec<&[Vec<u8>]> = if repair {
+        distinct.chunks(32).collect()
+    } else {
+        vec![&ids]
+    };
+    let mut outputs = Vec::new();
+    let mut bytes = 0usize;
+    for page in pages {
+        if bytes >= 2 * 1024 * 1024 {
+            break;
+        }
+        let rows: Vec<Value> = sqlx::query_scalar(
         "WITH candidates AS MATERIALIZED (SELECT d.sequence,d.raw_transaction \
          FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block \
          WHERE d.txid=ANY($1) AND d.status='pending' ORDER BY d.sequence LIMIT 32), \
          bounded AS (SELECT raw_transaction,sequence, \
          sum(octet_length(raw_transaction::text)) OVER (ORDER BY sequence) AS bytes FROM candidates) \
-         SELECT raw_transaction FROM bounded WHERE bytes<=2097152 ORDER BY sequence",
-    ).bind(&ids).fetch_all(&mut *conn).await?;
-    let mut outputs = Vec::new();
-    let mut bytes = 0usize;
-    for raw in rows {
-        bytes = bytes.saturating_add(serde_json::to_vec(&raw)?.len());
-        if bytes > 2 * 1024 * 1024 {
-            break;
-        }
-        let mut body: RestTransaction = serde_json::from_value(raw)?;
-        anyhow::ensure!(body.is_accepted, "pending funding parent is not accepted");
-        body.normalize_missing_output_indexes();
-        let id = hex::decode(&body.transaction_id)?;
-        for output in body.outputs {
-            outputs.push((id.clone(), i32::try_from(output.index)?, output));
+         SELECT raw_transaction FROM bounded WHERE bytes<=$2 ORDER BY sequence",
+    ).bind(page).bind((2 * 1024 * 1024 - bytes) as i64).fetch_all(&mut *conn).await?;
+        for raw in rows {
+            bytes = bytes.saturating_add(serde_json::to_vec(&raw)?.len());
+            if bytes > 2 * 1024 * 1024 {
+                break;
+            }
+            let mut body: RestTransaction = serde_json::from_value(raw)?;
+            anyhow::ensure!(body.is_accepted, "pending funding parent is not accepted");
+            body.normalize_missing_output_indexes();
+            let id = hex::decode(&body.transaction_id)?;
+            for output in body.outputs {
+                outputs.push((id.clone(), i32::try_from(output.index)?, output));
+            }
         }
     }
     let mut dependent_ids = Vec::new();

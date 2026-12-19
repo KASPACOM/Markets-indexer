@@ -63,7 +63,7 @@ pub(super) async fn pending_dependency(
         .iter()
         .map(|tx| hex::decode(&tx.transaction_id))
         .collect::<std::result::Result<_, _>>()?;
-    let (parents, vouts) = shadow_funding::dependent_outpoints(conn, txs).await?;
+    let (parents, vouts) = shadow_funding::dependent_outpoints(conn, txs, before_sequence.is_some()).await?;
     let mut ids = family_ids.to_vec();
     for output in txs.iter().flat_map(|tx| &tx.outputs) {
         if let Some(id) = output.canonical_covenant_id() {
