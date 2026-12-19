@@ -14,6 +14,7 @@ class History(WorkerSplit):
         self.c.execute("CREATE TABLE indexer_deferred_decodes(sequence bigint PRIMARY KEY,txid bytea,block_hash bytea,blue_score bigint,status text,reason text,raw_transaction jsonb,covenant_ids bytea[] NOT NULL DEFAULT '{}',attempts integer DEFAULT 0,next_retry_at_ms bigint DEFAULT 0,last_error text,decoded_at_ms bigint)")
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/012_independent_history.sql').read_text())
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/014_history_ready_claim.sql').read_text())
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/019_history_active_capacity.sql').read_text())
         self.c.execute("UPDATE shadow_v2.history_control SET mode='prepare',decoder_revision='fixture'")
 
     def enqueue(self,n=1):
@@ -191,15 +192,18 @@ class History(WorkerSplit):
         for query in ["SELECT shadow_v2.history_discover('fixture',NULL)","SELECT * FROM shadow_v2.history_claim('worker',NULL)","SELECT shadow_v2.history_discover('unapproved',16)"]:
             with self.assertRaises(psycopg.Error):self.c.execute(query)
 
-    def test_global_lease_cap_and_metadata_cap(self):
+    def test_global_lease_cap_does_not_limit_durable_backlog(self):
         for n in range(1,5):self.enqueue(n)
         self.assertEqual(len(self.claim()),2)
         self.assertEqual(self.claim('another-worker'),[])
         self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_jobs WHERE state='preparing'"),2)
         self.c.execute('UPDATE shadow_v2.history_control SET job_limit=4')
         self.enqueue(5)
-        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_jobs'),4)
-        self.assertEqual(self.scalar('SELECT last_error FROM shadow_v2.history_control'),'history job capacity reached')
+        self.assertEqual(self.scalar('SELECT count(*) FROM shadow_v2.history_jobs'),5)
+        self.assertIsNone(self.scalar('SELECT last_error FROM shadow_v2.history_control'))
+        status=self.scalar('SELECT shadow_v2.history_status()')
+        self.assertEqual(status['workLimit'],4)
+        self.assertEqual(status['activeWork'],2)
 
     def test_admission_failures_survive_repreparation_and_need_review(self):
         self.enqueue()
