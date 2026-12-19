@@ -22,7 +22,10 @@ Canonical admission re-reads every page and compares the complete snapshot.
 Read distinct retained and cached parent bodies in SQL pages of 32. Parse and
 verify each parent once per verification pass. Replace the 32-parent proof count
 ceiling with the existing byte budget. Preserve full parent bodies and all
-acceptance, identity, reorg, and canonical ownership checks.
+acceptance, identity, reorg, and canonical ownership checks. Historical dependency
+checks inspect all bounded pages of pending parents. Only authenticated ordinary
+change can be excluded from a dependency; parent ancestry remains unresolved.
+Live preparation keeps its existing single-query allowance.
 
 Allow the history parent verifier to verify ordinary version-0 bodies with the
 existing consensus library. Reject covenant bindings on version-0 evidence,

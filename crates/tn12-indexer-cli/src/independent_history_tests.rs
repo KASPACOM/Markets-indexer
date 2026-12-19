@@ -182,7 +182,7 @@ async fn prepared_fixture_with_pending(pool: &PgPool, reference: Option<(String,
                 p.version = 1;
                 p.subnetwork_id = "00".repeat(20);
                 p.inputs = vec![RestTxInput {
-                    previous_outpoint_hash: "ee".repeat(32),
+                    previous_outpoint_hash: format!("{:064x}", index + 1000),
                     previous_outpoint_index: "0".into(), ..Default::default()
                 }];
             }

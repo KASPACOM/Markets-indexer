@@ -10,7 +10,10 @@ Enable collection only with an explicit `SHADOW_HISTORY_REST_URL` after migratio
 018. Each of the two preparation jobs fetches at most two parent responses per
 pass. The existing bounded REST reader limits transport. Store bodies only after
 recomputing their consensus transaction ID. The zero reconstruction candidate
-must match exactly; unsupported versions or unavailable fields remain unverified.
+must match exactly. History accepts ordinary version-0 and version-1 bodies;
+version-0 covenant bindings are rejected because that ID does not commit to them.
+Unsupported versions or unavailable fields remain unverified. The direct-sync
+version-1-only commitment helper is unchanged.
 Discard REST acceptance, address, timestamp and witness claims from cached bodies.
 
 Store candidates separately from canonical tables. A lease-fenced per-job input

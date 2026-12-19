@@ -44,8 +44,12 @@ choose arbitrary decoder identities or expand its limits.
 
 ## Admission and limits
 
-Each job references one retained obligation and decoder revision. A job may
-prepare at most 32 outpoints, 32 parent bodies and 2 MiB of evidence. The queue
+Each job references one retained obligation and decoder revision. Repair reads
+outpoints and distinct parents in pages of 32, with at most 256 inputs, 32 output
+mutations and 2 MiB of complete evidence. Pending-parent dependency checks also
+page through every bounded repair input; verified ordinary change does not inherit
+an unrelated parent ancestry blocker. Live preparation keeps its existing read
+allowance. Missing or covenant ancestry stays unverified. The queue
 allows two active preparation leases, at most 10,000 prepared jobs plus live
 preparation leases, and 1 GiB of prepared evidence. Migration 019 removes the
 lifetime job-count ceiling from discovery. Pending, retry, review and completed
