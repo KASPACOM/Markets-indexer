@@ -3,9 +3,16 @@ use super::*;
 
 /// Retained canonical ingestion is the historical acceptance proof. Old node
 /// headers may be pruned. A later removal retires the receipt until reacceptance.
-pub(super) async fn retained_acceptance(conn: &mut sqlx::PgConnection, body: &RestTransaction) -> Result<bool> {
-    let id=hex::decode(&body.transaction_id)?;
-    let block=hex::decode(body.accepting_block_hash.as_deref().context("history acceptance hash missing")?)?;
+pub(super) async fn retained_acceptance(
+    conn: &mut sqlx::PgConnection,
+    body: &RestTransaction,
+) -> Result<bool> {
+    let id = hex::decode(&body.transaction_id)?;
+    let block = hex::decode(
+        body.accepting_block_hash
+            .as_deref()
+            .context("history acceptance hash missing")?,
+    )?;
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events a \
          JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block \
@@ -13,7 +20,11 @@ pub(super) async fn retained_acceptance(conn: &mut sqlx::PgConnection, body: &Re
          AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events r \
          WHERE r.block_hash=a.block_hash AND r.kind='removed' \
          AND (r.plan_id,r.cursor)>(a.plan_id,a.cursor)))",
-    ).bind(id).bind(block).fetch_one(conn).await?)
+    )
+    .bind(id)
+    .bind(block)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// Snapshot only the bounded read/write set, not the global checkpoint revision.
@@ -22,8 +33,8 @@ async fn affected(conn: &mut sqlx::PgConnection, raw: &Value) -> Result<Value> {
     let mut body: RestTransaction = serde_json::from_value(raw.clone())?;
     body.normalize_missing_output_indexes();
     anyhow::ensure!(
-        body.inputs.len() + body.outputs.len() <= 32,
-        "history oversized: more than 32 outpoints"
+        body.inputs.len() <= 256 && body.outputs.len() <= 32,
+        "history oversized: input frontier exceeds 256 or mutation outputs exceed 32"
     );
     let spent = shadow_history_spends::witnesses(conn, &body).await?;
     let mut keys = std::collections::BTreeSet::new();
@@ -39,28 +50,54 @@ async fn affected(conn: &mut sqlx::PgConnection, raw: &Value) -> Result<Value> {
     }
     let mut rows = Vec::new();
     let mut families = std::collections::BTreeSet::new();
-    for (txid, vout) in keys {
-        let row: Option<Value> = sqlx::query_scalar(
-            "SELECT to_jsonb(u) FROM covenant_utxos u WHERE txid=$1 AND vout=$2",
+    // 32 is a read-page size, not a transaction rejection threshold. A single
+    // repeatable-read snapshot covers every page; admission repeats all pages.
+    let keys: Vec<_> = keys.into_iter().collect();
+    let mut snapshot_bytes = 0usize;
+    for page in keys.chunks(32) {
+        let ids: Vec<_> = page.iter().map(|(id, _)| id.clone()).collect();
+        let vouts: Vec<_> = page.iter().map(|(_, vout)| *vout).collect();
+        let page_rows: Vec<(Vec<u8>, i32, Option<Value>)> = sqlx::query_as(
+            "SELECT k.txid,k.vout,CASE WHEN u.txid IS NULL THEN NULL ELSE to_jsonb(u) END \
+             FROM unnest($1::bytea[],$2::integer[]) WITH ORDINALITY AS k(txid,vout,position) \
+             LEFT JOIN covenant_utxos u ON u.txid=k.txid AND u.vout=k.vout ORDER BY k.position",
         )
-        .bind(&txid)
-        .bind(vout)
-        .fetch_optional(&mut *conn)
+        .bind(ids)
+        .bind(vouts)
+        .fetch_all(&mut *conn)
         .await?;
-        if let Some(ref row) = row {
-            let spent_by = row["spent_by_txid"].as_str();
-            anyhow::ensure!(
-                spent_by.is_none()
-                    || (txid == id && spent.as_array().unwrap().iter().any(|w| w["vout"].as_i64()==Some(i64::from(vout)) && row["spent_by_txid"].as_str()==Some(format!("\\x{}",w["txid"].as_str().unwrap()).as_str()) && row["spent_block"].as_str()==Some(format!("\\x{}",w["block"].as_str().unwrap()).as_str())))
-                    || (txid != id
-                        && spent_by == Some(format!("\\x{}", body.transaction_id).as_str())),
-                "history integrity: newer spend conflicts with repair"
-            );
-            if let Some(family) = row["covenant_id"].as_str() {
-                families.insert(family.to_owned());
+        for (txid, vout, row) in page_rows {
+            if let Some(ref row) = row {
+                let spent_by = row["spent_by_txid"].as_str();
+                anyhow::ensure!(
+                    spent_by.is_none()
+                        || (txid == id
+                            && spent.as_array().unwrap().iter().any(|w| w["vout"].as_i64()
+                                == Some(i64::from(vout))
+                                && row["spent_by_txid"].as_str()
+                                    == Some(
+                                        format!("\\x{}", w["txid"].as_str().unwrap()).as_str()
+                                    )
+                                && row["spent_block"].as_str()
+                                    == Some(
+                                        format!("\\x{}", w["block"].as_str().unwrap()).as_str()
+                                    )))
+                        || (txid != id
+                            && spent_by == Some(format!("\\x{}", body.transaction_id).as_str())),
+                    "history integrity: newer spend conflicts with repair"
+                );
+                if let Some(family) = row["covenant_id"].as_str() {
+                    families.insert(family.to_owned());
+                }
             }
+            let entry = serde_json::json!({"txid":hex::encode(txid),"vout":vout,"row":row});
+            snapshot_bytes = snapshot_bytes.saturating_add(serde_json::to_vec(&entry)?.len());
+            anyhow::ensure!(
+                snapshot_bytes <= 2 * 1024 * 1024,
+                "history oversized: affected state exceeds proof budget"
+            );
+            rows.push(entry);
         }
-        rows.push(serde_json::json!({"txid":hex::encode(txid),"vout":vout,"row":row}));
     }
     for output in &body.outputs {
         if let Some(family) = output.canonical_covenant_id() {
@@ -140,7 +177,9 @@ impl PgPersister {
         // reader or preparation worker must not consume this job's retry budget.
         let history_available: Option<bool> = sqlx::query_scalar(
             "SELECT true FROM shadow_v2.history_control WHERE singleton FOR UPDATE SKIP LOCKED",
-        ).fetch_optional(&mut **tx).await?;
+        )
+        .fetch_optional(&mut **tx)
+        .await?;
         if history_available.is_none() {
             return Ok(None);
         }
@@ -170,17 +209,19 @@ impl PgPersister {
         // A direct request may arrive during the asynchronous node check.
         // Serialize this final admission decision with canonical mutations, but
         // leave ownership and durable state unchanged when direct work is due.
-        let canonical_available: Option<bool> = sqlx::query_scalar(
-            "SELECT true FROM shadow_v2.control FOR UPDATE SKIP LOCKED",
-        ).fetch_optional(&mut **tx).await?;
+        let canonical_available: Option<bool> =
+            sqlx::query_scalar("SELECT true FROM shadow_v2.control FOR UPDATE SKIP LOCKED")
+                .fetch_optional(&mut **tx)
+                .await?;
         if canonical_available.is_none() {
             return Ok(None);
         }
         // request_tx_sync uses this transaction lock for admission. Hold it
         // through ownership acquisition so no request can slip past the check.
-        let admission_available: bool = sqlx::query_scalar(
-            "SELECT pg_try_advisory_xact_lock(1415074642,1)",
-        ).fetch_one(&mut **tx).await?;
+        let admission_available: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(1415074642,1)")
+                .fetch_one(&mut **tx)
+                .await?;
         if !admission_available {
             return Ok(None);
         }
@@ -219,7 +260,11 @@ impl PgPersister {
             "history evidence changed: retained acceptance"
         );
         anyhow::ensure!(
-            retained_acceptance(&mut **tx, &serde_json::from_value(evidence["evidence"]["body"].clone())?).await?,
+            retained_acceptance(
+                &mut **tx,
+                &serde_json::from_value(evidence["evidence"]["body"].clone())?
+            )
+            .await?,
             "history evidence changed: canonical acceptance receipt missing or removed"
         );
         anyhow::ensure!(
@@ -229,7 +274,9 @@ impl PgPersister {
         let mut checked = self
             .preview_shadow_identity_repair_in(tx, &hex::encode(&id))
             .await?;
-        if let Some(ref mut proof) = checked { proof["evidence"]["spentOutputs"] = snapshot["spentOutputs"].clone(); }
+        if let Some(ref mut proof) = checked {
+            proof["evidence"]["spentOutputs"] = snapshot["spentOutputs"].clone();
+        }
         anyhow::ensure!(
             checked.as_ref() == Some(&evidence),
             "history evidence changed: dependency proof"

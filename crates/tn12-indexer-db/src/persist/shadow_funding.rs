@@ -23,45 +23,87 @@ async fn retained_parent(conn: &mut sqlx::PgConnection, id: &str) -> Result<Opti
 pub(super) async fn dependent_outpoints(
     conn: &mut sqlx::PgConnection,
     bodies: &[RestTransaction],
+    repair: bool,
 ) -> Result<(Vec<Vec<u8>>, Vec<i32>)> {
     let inputs: Vec<_> = bodies.iter().flat_map(|b| &b.inputs).collect();
-    let ids: Vec<Vec<u8>> = inputs.iter().map(|i| hex::decode(&i.previous_outpoint_hash))
+    let ids: Vec<Vec<u8>> = inputs
+        .iter()
+        .map(|i| hex::decode(&i.previous_outpoint_hash))
         .collect::<std::result::Result<_, _>>()?;
-    let vouts: Vec<i32> = inputs.iter().map(|i| i.previous_outpoint_index.parse())
+    let vouts: Vec<i32> = inputs
+        .iter()
+        .map(|i| i.previous_outpoint_index.parse())
         .collect::<std::result::Result<_, _>>()?;
-    let any: bool = sqlx::query_scalar("SELECT pending_count>0 FROM indexer_deferred_decode_capacity WHERE singleton")
-        .fetch_one(&mut *conn).await?;
-    if !any { return Ok((ids, vouts)); }
-    let rows: Vec<Value> = sqlx::query_scalar(
+    let any: bool = sqlx::query_scalar(
+        "SELECT pending_count>0 FROM indexer_deferred_decode_capacity WHERE singleton",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !any {
+        return Ok((ids, vouts));
+    }
+    // Live preparation keeps its one-query allowance. Historical admission
+    // must inspect all bounded inputs, including parents beyond the first page.
+    anyhow::ensure!(
+        !repair || inputs.len() <= 256,
+        "repair input lookup budget exceeded"
+    );
+    let distinct = ids
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let pages: Vec<&[Vec<u8>]> = if repair {
+        distinct.chunks(32).collect()
+    } else {
+        vec![&ids]
+    };
+    let mut outputs = Vec::new();
+    let mut bytes = 0usize;
+    for page in pages {
+        if bytes >= 2 * 1024 * 1024 {
+            break;
+        }
+        let rows: Vec<Value> = sqlx::query_scalar(
         "WITH candidates AS MATERIALIZED (SELECT d.sequence,d.raw_transaction \
          FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block \
          WHERE d.txid=ANY($1) AND d.status='pending' ORDER BY d.sequence LIMIT 32), \
          bounded AS (SELECT raw_transaction,sequence, \
          sum(octet_length(raw_transaction::text)) OVER (ORDER BY sequence) AS bytes FROM candidates) \
-         SELECT raw_transaction FROM bounded WHERE bytes<=2097152 ORDER BY sequence",
-    ).bind(&ids).fetch_all(&mut *conn).await?;
-    let mut outputs = Vec::new();
-    let mut bytes=0usize;
-    for raw in rows {
-        bytes=bytes.saturating_add(serde_json::to_vec(&raw)?.len());
-        if bytes>2*1024*1024 { break; }
-        let mut body: RestTransaction=serde_json::from_value(raw)?;
-        anyhow::ensure!(body.is_accepted,"pending funding parent is not accepted");
-        body.normalize_missing_output_indexes();
-        let id=hex::decode(&body.transaction_id)?;
-        for output in body.outputs { outputs.push((id.clone(),i32::try_from(output.index)?,output)); }
+         SELECT raw_transaction FROM bounded WHERE bytes<=$2 ORDER BY sequence",
+    ).bind(page).bind((2 * 1024 * 1024 - bytes) as i64).fetch_all(&mut *conn).await?;
+        for raw in rows {
+            bytes = bytes.saturating_add(serde_json::to_vec(&raw)?.len());
+            if bytes > 2 * 1024 * 1024 {
+                break;
+            }
+            let mut body: RestTransaction = serde_json::from_value(raw)?;
+            anyhow::ensure!(body.is_accepted, "pending funding parent is not accepted");
+            body.normalize_missing_output_indexes();
+            let id = hex::decode(&body.transaction_id)?;
+            for output in body.outputs {
+                outputs.push((id.clone(), i32::try_from(output.index)?, output));
+            }
+        }
     }
     let mut dependent_ids = Vec::new();
     let mut dependent_vouts = Vec::new();
     for ((input, id), vout) in inputs.into_iter().zip(ids).zip(vouts) {
-        let output = outputs.iter().find(|(txid, index, _)| txid == &id && *index == vout);
+        let output = outputs
+            .iter()
+            .find(|(txid, index, _)| txid == &id && *index == vout);
         let ordinary = if let Some((_, _, output)) = output {
             if plain(output) {
                 // Reuse the same conflict checks as canonical funding hydration.
                 hydrate_input(&mut (*input).clone(), output)?;
                 true
-            } else { false }
-        } else { false };
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if !ordinary {
             dependent_ids.push(id);
             dependent_vouts.push(vout);
@@ -77,43 +119,129 @@ pub(super) async fn hydrate_live(
     conn: &mut sqlx::PgConnection,
     body: &mut RestTransaction,
 ) -> Result<()> {
-    let needs: Vec<bool> = body.inputs.iter().map(|i| body.needs_input_identity(i)).collect();
+    let needs: Vec<bool> = body
+        .inputs
+        .iter()
+        .map(|i| body.needs_input_identity(i))
+        .collect();
     let mut reads = 0usize;
     let mut bytes = 0usize;
     for (input, needed) in body.inputs.iter_mut().zip(needs) {
-        if !needed { continue; }
-        if reads >= 32 { break; }
+        if !needed {
+            continue;
+        }
+        if reads >= 32 {
+            break;
+        }
         reads += 1;
         let parent = retained_parent(&mut *conn, &input.previous_outpoint_hash).await?;
         let Some(parent) = parent else { continue };
         bytes = bytes.saturating_add(serde_json::to_vec(&parent)?.len());
-        if bytes > 2 * 1024 * 1024 { break; }
+        if bytes > 2 * 1024 * 1024 {
+            break;
+        }
         let mut proof: RestTransaction = serde_json::from_value(parent)?;
         proof.normalize_missing_output_indexes();
-        anyhow::ensure!(proof.is_accepted && proof.transaction_id.eq_ignore_ascii_case(&input.previous_outpoint_hash),
-            "funding parent identity mismatch");
+        anyhow::ensure!(
+            proof.is_accepted
+                && proof
+                    .transaction_id
+                    .eq_ignore_ascii_case(&input.previous_outpoint_hash),
+            "funding parent identity mismatch"
+        );
         let index = input.previous_outpoint_index.parse::<u64>()?;
-        let output = proof.outputs.iter().find(|o| o.index == index)
+        let output = proof
+            .outputs
+            .iter()
+            .find(|o| o.index == index)
             .context("funding output index is absent")?;
-        if plain(output) { hydrate_input(input, output)?; }
+        if plain(output) {
+            hydrate_input(input, output)?;
+        }
     }
     Ok(())
 }
 
 fn hydrate_input(input: &mut tn12_indexer_core::RestTxInput, output: &RestTxOutput) -> Result<()> {
     if let Some(script) = input.previous_outpoint_script.as_deref() {
-        anyhow::ensure!(hex::decode(script.strip_prefix("0000").unwrap_or(script))?
-            == hex::decode(&output.script_public_key)?, "funding input script conflicts with canonical parent");
+        anyhow::ensure!(
+            hex::decode(script.strip_prefix("0000").unwrap_or(script))?
+                == hex::decode(&output.script_public_key)?,
+            "funding input script conflicts with canonical parent"
+        );
     }
-    anyhow::ensure!(input.previous_outpoint_amount.is_none_or(|a| a == output.amount),
-        "funding input amount conflicts with canonical parent");
-    if let (Some(a), Some(b)) = (&input.previous_outpoint_address, &output.script_public_key_address) {
-        anyhow::ensure!(a == b, "funding input address conflicts with canonical parent");
+    anyhow::ensure!(
+        input
+            .previous_outpoint_amount
+            .is_none_or(|a| a == output.amount),
+        "funding input amount conflicts with canonical parent"
+    );
+    if let (Some(a), Some(b)) = (
+        &input.previous_outpoint_address,
+        &output.script_public_key_address,
+    ) {
+        anyhow::ensure!(
+            a == b,
+            "funding input address conflicts with canonical parent"
+        );
     }
     input.previous_outpoint_script = Some(output.script_public_key.clone());
     input.previous_outpoint_amount = Some(output.amount);
     input.previous_outpoint_address = output.script_public_key_address.clone();
     Ok(())
+}
+
+// Fetch each distinct body once in bounded SQL pages. Keep the provenance bit:
+// cached bodies require commitment verification again in the canonical writer.
+async fn repair_parents(
+    conn: &mut sqlx::PgConnection,
+    ids: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeMap<String, (Value, bool)>> {
+    let cached: bool =
+        sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_parent_bodies') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await?;
+    let ids: Vec<Vec<u8>> = ids
+        .iter()
+        .map(hex::decode)
+        .collect::<std::result::Result<_, _>>()?;
+    let mut result = std::collections::BTreeMap::new();
+    let mut bytes = 0usize;
+    for page in ids.chunks(32) {
+        let retained: Vec<(String, Value)> = sqlx::query_as(
+            "SELECT encode(k.txid,'hex'),p.evidence FROM unnest($1::bytea[]) AS k(txid) \
+             JOIN LATERAL (SELECT s.evidence FROM shadow_v2.acceptance_events a \
+             JOIN shadow_v2.steps s ON s.plan_id=a.plan_id AND s.ordinal=a.cursor \
+             JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block \
+             WHERE a.txid=k.txid AND a.kind='accepted' AND s.kind='apply' \
+             ORDER BY a.plan_id DESC,a.cursor DESC LIMIT 1) p ON true",
+        )
+        .bind(page)
+        .fetch_all(&mut *conn)
+        .await?;
+        let missing: Vec<_> = page
+            .iter()
+            .filter(|id| !retained.iter().any(|(key, _)| key == &hex::encode(id)))
+            .cloned()
+            .collect();
+        let external: Vec<(String, Value)> = if cached && !missing.is_empty() {
+            sqlx::query_as("SELECT encode(txid,'hex'),body FROM shadow_v2.history_parent_bodies WHERE txid=ANY($1)")
+                .bind(missing).fetch_all(&mut *conn).await?
+        } else {
+            Vec::new()
+        };
+        for (from_cache, rows) in [(false, retained), (true, external)] {
+            for (id, body) in rows {
+                bytes = bytes.saturating_add(serde_json::to_vec(&body)?.len());
+                anyhow::ensure!(
+                    bytes <= 2 * 1024 * 1024,
+                    "history oversized: funding bodies exceed 2 MiB evidence budget"
+                );
+                result.insert(id, (body, from_cache));
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// The proof retains the whole accepted parent body even if unrelated transport
@@ -132,31 +260,42 @@ pub(super) async fn hydrate(
         .iter()
         .map(|i| body.needs_input_identity(i))
         .collect();
+    let ids = body
+        .inputs
+        .iter()
+        .zip(&needs)
+        .filter(|(_, needed)| **needed)
+        .map(|(input, _)| input.previous_outpoint_hash.to_ascii_lowercase())
+        .collect();
+    let parents = repair_parents(conn, &ids).await?;
+    let mut verified = std::collections::BTreeMap::new();
+    for (id, (parent, from_cache)) in &parents {
+        let mut proof: RestTransaction = serde_json::from_value(parent.clone())?;
+        anyhow::ensure!(
+            proof.transaction_id.eq_ignore_ascii_case(id),
+            "funding parent identity mismatch"
+        );
+        if *from_cache {
+            // Recompute once per distinct parent in the canonical writer too.
+            proof = tn12_indexer_core::authenticated_parent_body(&proof)
+                .context("history integrity: cached parent commitment mismatch")?;
+        } else {
+            anyhow::ensure!(proof.is_accepted, "funding parent not accepted");
+            proof.normalize_missing_output_indexes();
+        }
+        verified.insert(id.clone(), proof);
+    }
     let mut proofs = Vec::new();
+    let mut included = std::collections::BTreeSet::new();
     for (input, needed) in body.inputs.iter_mut().zip(needs) {
         if !needed {
             continue;
         }
-        let retained = retained_parent(&mut *conn, &input.previous_outpoint_hash).await?;
-        let cached = if retained.is_none() {
-            let installed: bool = sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_parent_bodies') IS NOT NULL").fetch_one(&mut *conn).await?;
-            if installed {
-                sqlx::query_scalar::<_,Value>("SELECT body FROM shadow_v2.history_parent_bodies WHERE txid=$1")
-                    .bind(hex::decode(&input.previous_outpoint_hash)?).fetch_optional(&mut *conn).await?
-            } else { None }
-        } else { None };
-        let from_cache = retained.is_none();
-        let Some(parent) = retained.or(cached) else { continue };
-        let mut proof: RestTransaction = serde_json::from_value(parent.clone())?;
-        anyhow::ensure!(proof.transaction_id.eq_ignore_ascii_case(&input.previous_outpoint_hash), "funding parent identity mismatch");
-        if from_cache {
-            // Recompute in the canonical writer too; the worker's cache is not authority.
-            proof = tn12_indexer_core::authenticated_parent_body(&proof)
-                .context("history integrity: cached parent commitment mismatch")?;
-        } else {
-            anyhow::ensure!(proof.is_accepted,"funding parent not accepted");
-            proof.normalize_missing_output_indexes();
-        }
+        let id = input.previous_outpoint_hash.to_ascii_lowercase();
+        let Some(proof) = verified.get(&id) else {
+            continue;
+        };
+        let parent = &parents[&id].0;
         let index = input.previous_outpoint_index.parse::<u64>()?;
         let Some(output) = proof.outputs.iter().find(|o| o.index == index) else {
             anyhow::bail!("funding output index is absent")
@@ -169,19 +308,19 @@ pub(super) async fn hydrate(
                 .as_array()
                 .context("funding proof must be an array")?;
             anyhow::ensure!(
-                entries.iter().any(|e| e == &parent),
+                entries.iter().any(|e| e == parent),
                 "funding proof changed since admission"
             );
         }
         hydrate_input(input, output)?;
-        if !proofs.contains(&parent) {
-            proofs.push(parent);
+        if included.insert(id) {
+            proofs.push(parent.clone());
         }
-        anyhow::ensure!(
-            proofs.len() <= 32 && serde_json::to_vec(&proofs)?.len() <= 2 * 1024 * 1024,
-            "funding proof exceeds bounded evidence budget"
-        );
     }
+    anyhow::ensure!(
+        serde_json::to_vec(&proofs)?.len() <= 2 * 1024 * 1024,
+        "funding proof exceeds bounded evidence budget"
+    );
     Ok(proofs)
 }
 
@@ -281,10 +420,14 @@ impl PgPersister {
         original.normalize_missing_output_indexes();
         let witnessed = evidence.get("spentOutputs");
         let undo_start = if let Some(spent) = witnessed {
-            anyhow::ensure!(shadow_history_spends::witnesses(&mut **conn,&original).await? == *spent,
-                "history evidence changed: retained spenders");
+            anyhow::ensure!(
+                shadow_history_spends::witnesses(&mut **conn, &original).await? == *spent,
+                "history evidence changed: retained spenders"
+            );
             Some(shadow_history_spends::guard_coverage(&mut **conn).await?)
-        } else { None };
+        } else {
+            None
+        };
         let mut body = original;
         hydrate(&mut **conn, &mut body, Some(&evidence["parents"])).await?;
         anyhow::ensure!(
@@ -299,10 +442,18 @@ impl PgPersister {
         // A historical transfer decodes its authenticated reveal locally. It
         // must not replace an already-known family's newer constructor view.
         let metadata_policy: Option<String> = if witnessed.is_some() {
-            let previous: Option<String> = sqlx::query_scalar("SELECT current_setting('shadow_v2.history_metadata_preserve',true)").fetch_one(&mut **conn).await?;
-            sqlx::query("SELECT set_config('shadow_v2.history_metadata_preserve','on',true)").execute(&mut **conn).await?;
+            let previous: Option<String> = sqlx::query_scalar(
+                "SELECT current_setting('shadow_v2.history_metadata_preserve',true)",
+            )
+            .fetch_one(&mut **conn)
+            .await?;
+            sqlx::query("SELECT set_config('shadow_v2.history_metadata_preserve','on',true)")
+                .execute(&mut **conn)
+                .await?;
             Some(previous.unwrap_or_default())
-        } else {None};
+        } else {
+            None
+        };
         match self.persist_tx_effects(conn, &body, None, true, None).await {
             Err(error)
                 if error
@@ -332,8 +483,11 @@ impl PgPersister {
                 other?;
             }
         }
-        if let Some(previous)=metadata_policy {
-            sqlx::query("SELECT set_config('shadow_v2.history_metadata_preserve',$1,true)").bind(previous).execute(&mut **conn).await?;
+        if let Some(previous) = metadata_policy {
+            sqlx::query("SELECT set_config('shadow_v2.history_metadata_preserve',$1,true)")
+                .bind(previous)
+                .execute(&mut **conn)
+                .await?;
         }
         sqlx::query("RELEASE SAVEPOINT shadow_repair_decode")
             .execute(&mut **conn)
@@ -344,8 +498,8 @@ impl PgPersister {
             changed == 1,
             "funding repair did not decode exactly one obligation"
         );
-        if let (Some(spent),Some(start)) = (witnessed,undo_start) {
-            shadow_history_spends::finish(conn,&body,spent,start).await?;
+        if let (Some(spent), Some(start)) = (witnessed, undo_start) {
+            shadow_history_spends::finish(conn, &body, spent, start).await?;
         }
         Ok(())
     }
