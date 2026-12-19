@@ -32,6 +32,19 @@ that constraint instead. Release its tracked keys and byte accounting, fully
 validate that FK, and preserve independent proofs. Global event/byte exhaustion,
 missing evidence and schema drift still request full validation.
 
+## Keep repeated refresh undo compact
+
+The first canary restored fast publication but appended roughly 9 MiB of undo
+in five minutes, mostly repeated owner-order and market-summary refreshes.
+Migration 020 extends the existing reversible net-effect compaction to those
+FK-free tables and projection watermarks. Text primary keys require deterministic
+collation; foreign keys, extra unique constraints and key moves retain raw undo.
+Reapplication clears compaction tags before new events can join old records.
+
+Rollback of migration 020 must clear the three new tables' compaction tags under
+the bank lock, then restore migration 015's trigger function without deleting
+undo rows. This preserves reversal order across downgrade and reapplication.
+
 ## Validation and rollout
 
 Run serving tests for both PostgreSQL versions in CI. Cover the observed overlay
