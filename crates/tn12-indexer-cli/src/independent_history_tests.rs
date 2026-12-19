@@ -116,6 +116,10 @@ async fn prepared_fixture_with_input_count(pool: &PgPool, reference: Option<(Str
 }
 
 async fn prepared_fixture_with_layout(pool: &PgPool, reference: Option<(String,String)>, count: usize, distinct: bool) -> (PgPersister, i64) {
+    prepared_fixture_with_pending(pool, reference, count, distinct, false).await
+}
+
+async fn prepared_fixture_with_pending(pool: &PgPool, reference: Option<(String,String)>, count: usize, distinct: bool, pending_parents: bool) -> (PgPersister, i64) {
     sqlx::raw_sql(shadow::MIGRATION)
         .execute(pool)
         .await
@@ -174,13 +178,22 @@ async fn prepared_fixture_with_layout(pool: &PgPool, reference: Option<(String,S
             let mut p = parent.clone();
             p.transaction_id = format!("{:064x}", index + 100);
             p.outputs.truncate(1);
+            if pending_parents {
+                p.version = 1;
+                p.subnetwork_id = "00".repeat(20);
+                p.inputs = vec![RestTxInput {
+                    previous_outpoint_hash: "ee".repeat(32),
+                    previous_outpoint_index: "0".into(), ..Default::default()
+                }];
+            }
             child.inputs[index].previous_outpoint_hash = p.transaction_id.clone();
             child.inputs[index].previous_outpoint_index = "0".into();
             p
         }).collect::<Vec<_>>()
     } else { vec![parent] };
-    let mut steps = vec![serde_json::json!({"kind":"apply","evidence":child})];
-    steps.extend(parents.into_iter().map(|p| serde_json::json!({"kind":"apply","evidence":p})));
+    let child_step = serde_json::json!({"kind":"apply","evidence":child});
+    let mut steps = parents.into_iter().map(|p| serde_json::json!({"kind":"apply","evidence":p})).collect::<Vec<_>>();
+    if pending_parents { steps.push(child_step); } else { steps.insert(0, child_step); }
     let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('fixture')")
         .fetch_one(pool)
         .await
@@ -237,6 +250,14 @@ async fn prepared_fixture_with_layout(pool: &PgPool, reference: Option<(String,S
         .execute(pool)
         .await
         .unwrap();
+    if pending_parents {
+        for _ in 0..(count / 16 + 1) {
+            sqlx::query("SELECT shadow_v2.history_discover($1,16)")
+                .bind(shadow::repair_decoder_revision()).execute(pool).await.unwrap();
+        }
+        sqlx::query("UPDATE shadow_v2.history_jobs SET next_attempt_at=clock_timestamp()+interval '1 day' WHERE txid<>$1")
+            .bind(vec![2u8;32]).execute(pool).await.unwrap();
+    }
     let (job, lease, sequence): (i64, i64, i64) = sqlx::query_as(
         "SELECT id,lease_epoch,obligation_sequence FROM shadow_v2.history_claim('fixture',1)",
     )
@@ -445,4 +466,19 @@ async fn tampered_parent_on_last_page_rejects_admission_without_receipt(pool: Pg
     tx.rollback().await.unwrap();
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts")
         .fetch_one(&pool).await.unwrap(), 0);
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn eighty_pending_parents_do_not_block_verified_ordinary_change(pool: PgPool) {
+    let (writer, job) = prepared_fixture_with_pending(&pool, None, 80, true, true).await;
+    let mut tx = pool.begin().await.unwrap();
+    let (epoch, plan) = writer.apply_history_job_in(&mut tx, job, "pending-parents").await.unwrap().unwrap();
+    writer.finish_history_job_in(&mut tx, job, epoch, plan).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'")
+        .fetch_one(&pool).await.unwrap(), 80, "parent ancestry must remain unverified");
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1")
+        .bind(job).fetch_one(&pool).await.unwrap(), 1);
+    assert!(!writer.has_utxo(&format!("{:064x}", 179), 0).await.unwrap(),
+        "ordinary parent evidence must not import parent state");
 }
