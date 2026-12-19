@@ -181,8 +181,15 @@ async fn prepared_fixture_with_pending(pool: &PgPool, reference: Option<(String,
             if pending_parents {
                 p.version = 1;
                 p.subnetwork_id = "00".repeat(20);
+                // The unresolved contract output keeps parent ancestry pending;
+                // the child references only the separate ordinary change output.
+                p.outputs.push(RestTxOutput {
+                    index: 1, amount: 1,
+                    script_public_key: format!("aa20{}87", "72".repeat(32)),
+                    ..Default::default()
+                });
                 p.inputs = vec![RestTxInput {
-                    previous_outpoint_hash: "ee".repeat(32),
+                    previous_outpoint_hash: format!("{:064x}", index + 1000),
                     previous_outpoint_index: "0".into(), ..Default::default()
                 }];
             }
@@ -203,6 +210,11 @@ async fn prepared_fixture_with_pending(pool: &PgPool, reference: Option<(String,
     let writer = PgPersister::new(pool.clone());
     for ordinal in 0..steps.len() {
         writer.apply_shadow_step(epoch, plan, ordinal as i64).await.unwrap();
+    }
+    if pending_parents {
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending' AND txid<>$1")
+            .bind(vec![2u8;32]).fetch_one(pool).await.unwrap(), count as i64,
+            "fixture must retain genuinely unresolved contract parents");
     }
     for consumer in ["ingestor", "projection"] {
         sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
