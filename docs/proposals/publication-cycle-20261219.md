@@ -23,6 +23,15 @@ reorgs or later journal growth still require reversal. Retention and deletion
 are outside this change. Log reuse decisions and full publication duration and
 checkpoint age so future budget churn is observable.
 
+## Foreign-key proof fallback
+
+A read-only probe identified a second bottleneck: the 129th distinct key for
+`covenant_active_output_order_txid_vout_fkey` invalidated the entire proof and
+forced all 39 constraints through full validation. Scope key-count overflow to
+that constraint instead. Release its tracked keys and byte accounting, fully
+validate that FK, and preserve independent proofs. Global event/byte exhaustion,
+missing evidence and schema drift still request full validation.
+
 ## Validation and rollout
 
 Run serving tests for both PostgreSQL versions in CI. Cover the observed overlay
