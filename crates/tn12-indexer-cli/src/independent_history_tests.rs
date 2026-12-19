@@ -404,12 +404,18 @@ async fn eighty_input_history_prepares_complete_snapshot_and_commits_once(pool: 
 
 #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
 async fn eighty_distinct_funding_parents_are_all_retained_in_history_proof(pool: PgPool) {
-    let (_, job) = prepared_fixture_with_layout(&pool, None, 80, true).await;
+    let (writer, job) = prepared_fixture_with_layout(&pool, None, 80, true).await;
     let evidence: Value = sqlx::query_scalar("SELECT evidence FROM shadow_v2.history_jobs WHERE id=$1")
         .bind(job).fetch_one(&pool).await.unwrap();
     assert_eq!(evidence["evidence"]["parents"].as_array().unwrap().len(), 80);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts")
         .fetch_one(&pool).await.unwrap(), 0, "preparation must not certify coverage");
+    let mut tx = pool.begin().await.unwrap();
+    let (epoch, plan) = writer.apply_history_job_in(&mut tx, job, "many-parents").await.unwrap().unwrap();
+    writer.finish_history_job_in(&mut tx, job, epoch, plan).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1")
+        .bind(job).fetch_one(&pool).await.unwrap(), 1);
 }
 
 #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
@@ -420,6 +426,19 @@ async fn missing_last_page_outpoint_cannot_be_certified(pool: PgPool) {
     let mut tx = pool.begin().await.unwrap();
     let error = writer.apply_history_job_in(&mut tx, job, "large-history").await.unwrap_err();
     assert!(error.to_string().contains("affected state"), "{error:#}");
+    tx.rollback().await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts")
+        .fetch_one(&pool).await.unwrap(), 0);
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn lost_parent_on_last_page_rejects_admission_without_receipt(pool: PgPool) {
+    let (writer, job) = prepared_fixture_with_layout(&pool, None, 80, true).await;
+    sqlx::query("DELETE FROM shadow_v2.acceptance_events WHERE txid=$1")
+        .bind(hex::decode(format!("{:064x}", 179)).unwrap()).execute(&pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let error = writer.apply_history_job_in(&mut tx, job, "many-parents").await.unwrap_err();
+    assert!(error.to_string().contains("dependency proof"), "{error:#}");
     tx.rollback().await.unwrap();
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts")
         .fetch_one(&pool).await.unwrap(), 0);
