@@ -108,6 +108,10 @@ async fn pruned_node(
 
 async fn prepared_fixture(pool: &PgPool) -> (PgPersister,i64) {prepared_fixture_with_reference(pool,None).await}
 async fn prepared_fixture_with_reference(pool: &PgPool, reference: Option<(String,String)>) -> (PgPersister, i64) {
+    prepared_fixture_with_input_count(pool, reference, 1).await
+}
+
+async fn prepared_fixture_with_input_count(pool: &PgPool, reference: Option<(String,String)>, count: usize) -> (PgPersister, i64) {
     sqlx::raw_sql(shadow::MIGRATION)
         .execute(pool)
         .await
@@ -118,7 +122,7 @@ async fn prepared_fixture_with_reference(pool: &PgPool, reference: Option<(Strin
         .execute(pool)
         .await
         .unwrap();
-    let parent = RestTransaction {
+    let mut parent = RestTransaction {
         transaction_id: hex::encode([1u8; 32]),
         version: 0,
         is_accepted: true,
@@ -154,6 +158,12 @@ async fn prepared_fixture_with_reference(pool: &PgPool, reference: Option<(Strin
         }],
         ..Default::default()
     };
+    parent.outputs = (0..count).map(|index| RestTxOutput {
+        index: index as u64, ..parent.outputs[0].clone()
+    }).collect();
+    child.inputs = (0..count).map(|index| RestTxInput {
+        previous_outpoint_index: index.to_string(), ..child.inputs[0].clone()
+    }).collect();
     if let Some((id,vout))=&reference {child.inputs[0].previous_outpoint_hash=id.clone();child.inputs[0].previous_outpoint_index=vout.clone();}
     let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('fixture')")
         .fetch_one(pool)
@@ -353,4 +363,24 @@ async fn locally_supported_history_does_not_wait_for_rest(pool: PgPool) {
     // No parent-evidence table is installed. A local repair must neither query
     // that optional cache nor require the configured network source to work.
     assert!(prepare_one(&pool,&writer,"pace",Some(&job),Some(&rest),Some("offline")).await.unwrap());
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn eighty_input_history_prepares_complete_snapshot_and_commits_once(pool: PgPool) {
+    let (writer, job) = prepared_fixture_with_input_count(&pool, None, 80).await;
+    let snapshot: Value = sqlx::query_scalar("SELECT affected FROM shadow_v2.history_jobs WHERE id=$1")
+        .bind(job).fetch_one(&pool).await.unwrap();
+    assert_eq!(snapshot["outpoints"].as_array().unwrap().len(), 81);
+    // An absent row at the end of the last page must remain part of the proof.
+    assert!(snapshot["outpoints"].as_array().unwrap().iter()
+        .any(|r| r["vout"] == 79 && r["row"].is_null()));
+    let mut tx = pool.begin().await.unwrap();
+    let (epoch, plan) = writer.apply_history_job_in(&mut tx, job, "large-history").await.unwrap().unwrap();
+    writer.finish_history_job_in(&mut tx, job, epoch, plan).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1")
+        .bind(job).fetch_one(&pool).await.unwrap(), 1);
+    let mut tx = pool.begin().await.unwrap();
+    assert!(writer.apply_history_job_in(&mut tx, job, "large-history").await.unwrap().is_none());
+    tx.rollback().await.unwrap();
 }
