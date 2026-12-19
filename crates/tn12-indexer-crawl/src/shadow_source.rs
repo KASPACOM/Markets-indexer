@@ -1651,6 +1651,30 @@ mod tests {
         server.await.unwrap();
     }
     #[tokio::test]
+    async fn shadow_history_source_accepts_paged_inputs_and_preserves_output_bound() {
+        let (url, server) = node("testnet-10").await;
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        let mut body = tn12_indexer_core::RestTransaction::default();
+        body.outputs = vec![tn12_indexer_core::RestTxOutput {
+            script_public_key: format!("20{}ac", "71".repeat(32)),
+            ..Default::default()
+        }];
+        for count in [80, 256] {
+            body.inputs = (0..count).map(|_| Default::default()).collect();
+            source.verify_history_outputs(&body).await.unwrap();
+        }
+        body.inputs.push(Default::default());
+        assert!(source.verify_history_outputs(&body).await.unwrap_err()
+            .to_string().contains("history oversized"));
+        body.inputs.clear();
+        body.outputs = vec![body.outputs[0].clone(); 33];
+        assert!(source.verify_history_outputs(&body).await.unwrap_err()
+            .to_string().contains("history oversized"));
+        drop(source);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn shadow_source_rejects_another_network() {
         let (url, server) = node("testnet-11").await;
         assert!(ShadowSource::connect(&url, "testnet-10").await.is_err());

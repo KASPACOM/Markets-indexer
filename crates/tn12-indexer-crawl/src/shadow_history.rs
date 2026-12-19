@@ -16,8 +16,8 @@ impl ShadowSource {
         normalized.normalize_missing_output_indexes();
         let body = &normalized;
         ensure!(
-            body.inputs.len() + body.outputs.len() <= 32,
-            "history oversized: outpoint budget"
+            body.inputs.len() <= 256 && body.outputs.len() <= 32,
+            "history oversized: input frontier exceeds 256 or mutation outputs exceed 32"
         );
         let mut wanted = Vec::new();
         let mut addresses = BTreeSet::new();
