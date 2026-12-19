@@ -83,6 +83,8 @@ class Impact:
             return
         self.children.add(table)
         for r in self.constraints:
+            if r['oid'] in self.full:
+                continue
             if table == r['child_table'] and after is not None:
                 names = r['child_columns']
                 if any(name not in after for name in names):
@@ -95,7 +97,9 @@ class Impact:
                     # other new keys against the final parent state, including
                     # updates whose FK value did not change.
                     self.remember(self.child_keys[r['oid']],
-                                  {name: after[name] for name in names})
+                                  {name: after[name] for name in names}, r['oid'])
+            if r['oid'] in self.full:
+                continue
             if table != r['parent_table'] or before is None:
                 continue  # Inserting a parent cannot invalidate an existing FK.
             names = r['parent_columns']
@@ -108,15 +112,21 @@ class Impact:
                 self.full.add(r['oid'])
                 continue
             key = {name: before[name] for name in names}
-            self.remember(self.parent_keys[r['oid']], key)
+            self.remember(self.parent_keys[r['oid']], key, r['oid'])
 
-    def remember(self, keys, key):
+    def remember(self, keys, key, constraint):
         encoded = json.dumps(key, sort_keys=True)
         if encoded not in keys:
             self.key_bytes += len(encoded.encode())
             keys[encoded] = key
-        if len(keys) > MAX_KEYS or self.key_bytes > MAX_KEY_BYTES:
+        if self.key_bytes > MAX_KEY_BYTES:
             self.complete = False
+        elif len(keys) > MAX_KEYS:
+            # This FK needs the full validator; unrelated proofs remain valid.
+            self.full.add(constraint)
+            for tracked in (self.child_keys[constraint], self.parent_keys[constraint]):
+                self.key_bytes -= sum(len(value.encode()) for value in tracked)
+                tracked.clear()
 
     def required(self, bank, current):
         if not self.complete or current != self.constraints:
