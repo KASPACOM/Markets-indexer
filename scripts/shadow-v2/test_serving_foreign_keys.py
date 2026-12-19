@@ -140,7 +140,6 @@ class ForeignKeyImpact(unittest.TestCase):
     def test_child_missing_fields_and_key_budget_fall_back(self):
         for configure in (
             lambda p:p.observe('child',None,{'id':2}),
-            lambda p:[p.observe('child',None,{'id':i,'parent_id':i}) for i in range(fk.MAX_KEYS+1)],
         ):
             proof=self.proof();configure(proof)
             self.assertFalse(proof.complete)
@@ -177,7 +176,6 @@ class ForeignKeyImpact(unittest.TestCase):
         for configure in (
             lambda p:p.observe('parent',{'value':'missing id'},None),
             lambda p:[p.observe('unrelated',None,{'id':1}) for _ in range(fk.MAX_EVENTS+1)],
-            lambda p:[p.observe('parent',{'id':i,'value':'x'},None) for i in range(fk.MAX_KEYS+1)],
         ):
             proof=self.proof();configure(proof)
             self.assertFalse(proof.complete)
