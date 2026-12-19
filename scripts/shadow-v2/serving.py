@@ -268,8 +268,12 @@ def verify_constraints(bank, fk_impact=None):
         rows = foreign_keys.catalog(bank)
         foreign_keys.lock_relations(bank,rows)
         rows = foreign_keys.catalog(bank)
+        total = len(rows)
         if fk_impact is not None:
             rows = fk_impact.required(bank,rows)
+        print(json.dumps({'stage':'constraint_scope','total':total,'full_validation':len(rows),
+                          'proof_complete':fk_impact.complete if fk_impact else False,
+                          'events':fk_impact.events if fk_impact else None}), flush=True)
         for row in rows:
             table = sql.Identifier(row['child_schema'],row['child_table'])
             bank.execute(sql.SQL('ALTER TABLE {} DROP CONSTRAINT {}').format(table,sql.Identifier(row['conname'])))
