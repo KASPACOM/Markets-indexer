@@ -98,7 +98,7 @@ class ProjectionReuse(unittest.TestCase):
         with serving.connect(self.fixture.keys[1]) as bank:
             state=serving.one(bank,'SELECT * FROM serving_v2.bank')
         target=serving.eligible_target(self.fixture.source)
-        self.assertFalse(serving.can_keep_projection(None,None,dict(state,projection_bytes=67108864),target))
+        self.assertFalse(serving.can_keep_projection(None,None,{k:v for k,v in dict(state,projection_bytes=67108864).items() if k!='projection_limit_bytes'},target))
 
     def header_completion(self, extra=None):
         f=self.fixture.fixture

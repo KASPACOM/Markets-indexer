@@ -33,6 +33,8 @@ PORTFOLIO_UNDO_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/009_servin
 UNDO_BATCH_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/010_serving_undo_batches.sql'
 BANK_KEY_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/011_serving_bank_key.sql'
 TOKEN_UNDO_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/015_serving_token_undo.sql'
+BUDGET_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/019_serving_projection_budget.sql'
+REFRESH_UNDO_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/020_serving_refresh_undo.sql'
 # Decode the candidate, never the indexed column. Invalid or uppercase evidence
 # did not match encode(bytea, 'hex') before and must not acquire new matches.
 GENESIS_MATCH = "c.genesis_txid=CASE WHEN s.evidence->>'transaction_id' ~ '^([0-9a-f][0-9a-f])*$' THEN decode(s.evidence->>'transaction_id','hex') END"
@@ -74,6 +76,8 @@ def migrate(source_env, bank_envs):
                 bank.execute(UNDO_BATCH_SQL.read_text())
                 bank.execute(BANK_KEY_SQL.read_text())
                 bank.execute(TOKEN_UNDO_SQL.read_text())
+                bank.execute(BUDGET_SQL.read_text())
+                bank.execute(REFRESH_UNDO_SQL.read_text())
 
 
 def require(value, message):
@@ -168,6 +172,8 @@ def seed(source_env, bank_envs):
                         bank.execute('INSERT INTO serving_v2.bank(bank,instance_id,network,decoder_revision,checkpoint_hash,revision) VALUES(%s,%s,%s,%s,%s,%s)',
                             (label,ident['instance_id'],ident['network'],control['metadata']['seed_manifest']['decoder_revision'],control['checkpoint_hash'],control['revision']))
                         bank.execute('INSERT INTO shadow_v2.identity(network,instance_id,format_version) VALUES(%s,%s,3)', (ident['network'],ident['instance_id']))
+                        bank.execute(BUDGET_SQL.read_text())
+                        bank.execute(REFRESH_UNDO_SQL.read_text())
                     subprocess.run([pg_tool('pg_restore',major), '--dbname='+db, '--no-owner','--no-acl','--exit-on-error',str(archive)],
                                    env=pg_environment(env), check=True, timeout=3600)
                     with bank.transaction():
@@ -265,8 +271,12 @@ def verify_constraints(bank, fk_impact=None):
         rows = foreign_keys.catalog(bank)
         foreign_keys.lock_relations(bank,rows)
         rows = foreign_keys.catalog(bank)
+        total = len(rows)
         if fk_impact is not None:
             rows = fk_impact.required(bank,rows)
+        print(json.dumps({'stage':'constraint_scope','total':total,'full_validation':len(rows),
+                          'proof_complete':fk_impact.complete if fk_impact else False,
+                          'events':fk_impact.events if fk_impact else None}), flush=True)
         for row in rows:
             table = sql.Identifier(row['child_schema'],row['child_table'])
             bank.execute(sql.SQL('ALTER TABLE {} DROP CONSTRAINT {}').format(table,sql.Identifier(row['conname'])))
@@ -285,9 +295,9 @@ def eligible_target(source):
 
 
 def can_keep_projection(source, bank, state, target):
-    # Undo stays intact and keeps capturing. Fall back before half of the hard
-    # 128 MiB journal limit; the database still enforces the full limit.
-    if state['sequence'] <= 0 or state['building'] or not state['verified'] or state['projection_bytes'] >= 67108864:
+    # Undo stays intact. Reserve half of the bank's database-enforced budget
+    # for the next refresh; unmigrated banks retain their 128 MiB limit.
+    if state['sequence'] <= 0 or state['building'] or not state['verified'] or state['projection_bytes'] >= state.get('projection_limit_bytes', 134217728)//2:
         return False
     # A sealed bank can still have failed final publication. Require the exact
     # last successful acknowledgement, not its local verified flag alone.
@@ -312,6 +322,7 @@ def can_keep_projection(source, bank, state, target):
 
 
 def build_once(source, bank_envs, binary):
+    cycle_started = time.monotonic()
     require(identity(source)['format_version'] == 2, 'wrong canonical format')
     require(one(source,'SELECT pg_try_advisory_lock(%s) AS locked',(BUILDER_LOCK,))['locked'], 'another serving builder owns the network')
     label = None
@@ -327,7 +338,11 @@ def build_once(source, bank_envs, binary):
             state = one(bank, 'SELECT * FROM serving_v2.bank')
             require(state['bank'] == label and state['instance_id'] == identity(source)['instance_id'], 'bank identity mismatch')
             require(state['sequence'] <= target['sequence'], 'bank ahead of canonical completion')
-            keep_projection = can_keep_projection(source,bank,state,target)
+            with stage('reuse_check', bank=label, sequence=state['sequence']):
+                keep_projection = can_keep_projection(source,bank,state,target)
+            print(json.dumps({'stage':'reuse_decision','bank':label,'reuse':keep_projection,
+                              'projection_bytes':state['projection_bytes'],
+                              'projection_limit_bytes':state.get('projection_limit_bytes',134217728)}), flush=True)
             fk_impact = foreign_keys.Impact(foreign_keys.catalog(bank)) if keep_projection else None
             projection_cursor = one(bank,'SELECT coalesce(max(id),0) AS cursor FROM serving_v2.projection_undo')['cursor'] if keep_projection else 0
             epoch = one(bank, 'UPDATE serving_v2.bank SET building=true,verified=false,capture_projection=false,build_epoch=build_epoch+1 RETURNING build_epoch')['build_epoch']
@@ -383,6 +398,10 @@ def build_once(source, bank_envs, binary):
                                (target['sequence'],target['revision'],target['target_hash'],target['reorg_epoch'],label))
                 source.execute('UPDATE shadow_v2.serving SET bank=%s,sequence=%s,generation=%s,ready=true,checkpoint_hash=%s,checkpoint_score=%s,checkpoint_ms=%s,verified_at=clock_timestamp()',
                                (label,target['sequence'],target['sequence'],target['target_hash'],target['target_score'],checkpoint))
+            print(json.dumps({'stage':'publication_cycle','bank':label,'sequence':target['sequence'],
+                              'elapsed_ms':round((time.monotonic()-cycle_started)*1000),
+                              'checkpoint_age_ms':round(time.time()*1000-checkpoint),
+                              'reused_projection':keep_projection,'succeeded':True}), flush=True)
             return True
     except SupersededTarget as error:
         print(json.dumps({'stage':'projection_superseded','bank':label,'reason':str(error)}), flush=True)
