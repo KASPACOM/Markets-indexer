@@ -157,6 +157,38 @@ class History(WorkerSplit):
         self.assertEqual(self.scalar('SELECT state FROM shadow_v2.history_jobs'),'retry')
         self.assertIsNone(self.scalar('SELECT active_plan FROM shadow_v2.control'))
 
+    def test_completed_and_missing_jobs_do_not_block_discovery(self):
+        self.c.execute("UPDATE shadow_v2.history_control SET job_limit=1")
+        self.enqueue(1)
+        self.c.execute("UPDATE shadow_v2.history_jobs SET state='complete' WHERE obligation_sequence=1")
+        self.c.execute("UPDATE indexer_deferred_decodes SET status='resolved' WHERE sequence=1")
+        self.enqueue(2)
+        self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_jobs"),2)
+        self.c.execute("UPDATE shadow_v2.history_jobs SET state='retry',error_kind='evidence_pending' WHERE obligation_sequence=2")
+        self.enqueue(3)
+        self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_jobs"),3)
+        self.assertEqual(self.scalar("SELECT status FROM indexer_deferred_decodes WHERE sequence=2"),'pending')
+        self.assertEqual(self.scalar("SELECT state FROM shadow_v2.history_jobs WHERE obligation_sequence=1"),'complete')
+        self.assertIsNone(self.scalar("SELECT active_plan FROM shadow_v2.control"))
+
+    def test_work_limit_counts_prepared_and_live_leases_only(self):
+        self.enqueue(1); self.enqueue(2); self.enqueue(3)
+        self.c.execute("UPDATE shadow_v2.history_control SET job_limit=1")
+        claimed=self.claim(); self.assertEqual(len(claimed),1)
+        self.assertEqual(self.claim('other'),[])
+        self.assertTrue(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",claimed[0]))
+        self.assertEqual(self.claim('other'),[])
+        self.c.execute("UPDATE shadow_v2.history_jobs SET state='retry',next_attempt_at=clock_timestamp()+interval '1 hour' WHERE id=%s",(claimed[0][0],))
+        self.assertEqual(len(self.claim('other')),1)
+
+    def test_expired_preparation_frees_work_slot_without_losing_job(self):
+        self.enqueue(); self.c.execute("UPDATE shadow_v2.history_control SET job_limit=1")
+        job,epoch=self.claim()[0]
+        self.c.execute("UPDATE shadow_v2.history_jobs SET lease_until=clock_timestamp()-interval '1 second'")
+        replacement,new_epoch=self.claim('replacement')[0]
+        self.assertEqual(replacement,job);self.assertGreater(new_epoch,epoch)
+        self.assertFalse(self.scalar("SELECT shadow_v2.history_prepared(%s,%s,'worker','{}','{}',0)",(job,epoch)))
+
     def test_capacity_stops_preparation_without_deleting_jobs(self):
         self.enqueue();job,epoch=self.claim()[0]
         self.c.execute('UPDATE shadow_v2.history_control SET byte_limit=1024')
