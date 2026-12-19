@@ -46,7 +46,13 @@ choose arbitrary decoder identities or expand its limits.
 
 Each job references one retained obligation and decoder revision. A job may
 prepare at most 32 outpoints, 32 parent bodies and 2 MiB of evidence. The queue
-allows two active preparation leases, 10,000 jobs and 1 GiB of prepared evidence.
+allows two active preparation leases, at most 10,000 prepared jobs plus live
+preparation leases, and 1 GiB of prepared evidence. Migration 019 removes the
+lifetime job-count ceiling from discovery. Pending, retry, review and completed
+records remain durable and do not consume execution slots. Missing evidence
+stays unverified; no receipts, obligations or cursors are discarded.
+`/health/history` exposes `workLimit` and `activeWork` alongside queue states.
+This changes scheduling capacity only; it cannot supply unavailable parent evidence.
 `migrate-history` also installs `014_history_ready_claim.sql`. It avoids leasing
 children while an earlier pending obligation in a known token family remains.
 Those children retain their status, attempts, and retry dates. They become
