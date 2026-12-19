@@ -100,6 +100,27 @@ class ProjectionReuse(unittest.TestCase):
         target=serving.eligible_target(self.fixture.source)
         self.assertFalse(serving.can_keep_projection(None,None,{k:v for k,v in dict(state,projection_bytes=67108864).items() if k!='projection_limit_bytes'},target))
 
+    def test_migrated_budget_reuses_large_verified_overlay_but_keeps_reserve(self):
+        self.warm()
+        self.fixture.complete('third')
+        with serving.connect(self.fixture.keys[1]) as bank:
+            bank.execute(serving.BUDGET_SQL.read_text())
+            state = serving.one(bank, 'SELECT * FROM serving_v2.bank')
+            target = serving.eligible_target(self.fixture.source)
+            self.assertEqual(state['projection_limit_bytes'], 536870912)
+            self.assertTrue(serving.can_keep_projection(self.fixture.source, bank,
+                dict(state, projection_bytes=132106761), target))
+            self.assertFalse(serving.can_keep_projection(None, None,
+                dict(state, projection_bytes=268435456), target))
+            # Migration is repeatable and cannot bypass the hard database bound.
+            bank.execute(serving.BUDGET_SQL.read_text())
+            for value in (-1, 536870913):
+                with self.assertRaises(psycopg.errors.CheckViolation):
+                    bank.execute('UPDATE serving_v2.bank SET projection_bytes=%s', (value,))
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                bank.execute('UPDATE serving_v2.bank SET projection_limit_bytes=2147483648')
+            self.assertEqual(serving.one(bank, 'SELECT projection_bytes FROM serving_v2.bank')['projection_bytes'], state['projection_bytes'])
+
     def header_completion(self, extra=None):
         f=self.fixture.fixture
         epoch=f.scalar("SELECT shadow_v2.acquire('headers')")

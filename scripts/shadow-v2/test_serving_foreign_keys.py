@@ -137,6 +137,25 @@ class ForeignKeyImpact(unittest.TestCase):
                 self.apply(proof,'parent',{'id':1,'value':'a'},None)
                 serving.verify_constraints(self.c,proof)
 
+    def test_one_key_overflow_does_not_revalidate_unrelated_tables(self):
+        self.c.execute('CREATE TABLE other_parent(id integer PRIMARY KEY); CREATE TABLE other_child(id integer PRIMARY KEY,parent_id integer REFERENCES other_parent(id))')
+        proof = self.proof()
+        for i in range(fk.MAX_KEYS+10):
+            proof.observe('child', None, {'id': i, 'parent_id': i})
+        self.assertTrue(proof.complete)
+        self.assertEqual([r['child_table'] for r in self.required(proof)], ['child'])
+        self.assertEqual(proof.key_bytes, 0)
+        self.assertTrue(all(not keys for keys in proof.child_keys.values()))
+        serving.verify_constraints(self.c, proof)
+        # Full fallback must still reject an actual orphan in the overflowed FK.
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            with self.c.transaction():
+                proof = self.proof()
+                for i in range(fk.MAX_KEYS+1):
+                    proof.observe('child', None, {'id': i, 'parent_id': i})
+                self.apply(proof, 'child', {'id':1,'parent_id':1}, {'id':1,'parent_id':999})
+                serving.verify_constraints(self.c, proof)
+
     def test_child_missing_fields_and_key_budget_fall_back(self):
         for configure in (
             lambda p:p.observe('child',None,{'id':2}),
@@ -184,6 +203,14 @@ class ForeignKeyImpact(unittest.TestCase):
         with patch.object(fk,'MAX_KEY_BYTES',1):
             proof.observe('parent',{'id':2},None)
         self.assertFalse(proof.complete)
+
+    def test_parent_key_overflow_preserves_other_proofs(self):
+        proof=self.proof()
+        for i in range(fk.MAX_KEYS+1):
+            proof.observe('parent',{'id':i,'value':'x'},None)
+        self.assertTrue(proof.complete)
+        self.assertEqual(len(self.required(proof)),1)
+        self.assertEqual(proof.key_bytes,0)
 
     def test_schema_change_not_valid_and_missing_index_fall_back(self):
         proof=self.proof()
