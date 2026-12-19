@@ -9,7 +9,7 @@ pub(super) async fn pending_raw_dependency(
     if !any {
         return Ok(false);
     }
-    let (parents, _) = shadow_funding::dependent_outpoints(conn, std::slice::from_ref(body)).await?;
+    let (parents, _) = shadow_funding::dependent_outpoints(conn, std::slice::from_ref(body), false).await?;
     let ids = deferred_decode::families(conn, std::slice::from_ref(body)).await?;
     Ok(sqlx::query_scalar(include_str!("queries/pending_raw_dependency.sql"))
         .bind(hex::decode(&body.transaction_id)?).bind(parents).bind(ids).fetch_one(conn).await?)
