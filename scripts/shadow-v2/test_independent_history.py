@@ -15,6 +15,7 @@ class History(WorkerSplit):
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/012_independent_history.sql').read_text())
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/014_history_ready_claim.sql').read_text())
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/019_history_active_capacity.sql').read_text())
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/020_history_ready_frontier.sql').read_text())
         self.c.execute("UPDATE shadow_v2.history_control SET mode='prepare',decoder_revision='fixture'")
 
     def enqueue(self,n=1):
@@ -23,6 +24,31 @@ class History(WorkerSplit):
 
     def claim(self,owner='worker'):
         return self.c.execute("SELECT id,lease_epoch FROM shadow_v2.history_claim(%s,2)",(owner,)).fetchall()
+
+    def test_large_blocked_family_does_not_hide_unrelated_ready_jobs(self):
+        # A missing root and 60,000 descendants must not prevent unrelated work.
+        self.c.execute("INSERT INTO indexer_deferred_decodes(sequence,txid,block_hash,blue_score,status,reason,raw_transaction,covenant_ids) SELECT n,decode(lpad(to_hex(n),64,'0'),'hex'),%s,1,'pending','identity_dependency:parent','{}',CASE WHEN n<=60001 THEN ARRAY[%s] ELSE '{}'::bytea[] END FROM generate_series(1,60003) n",(H0,H1))
+        self.c.execute("INSERT INTO shadow_v2.history_jobs(obligation_sequence,decoder_revision,txid,block_hash) SELECT sequence,'fixture',txid,block_hash FROM indexer_deferred_decodes")
+        self.c.execute("UPDATE shadow_v2.history_jobs SET state='retry',next_attempt_at=clock_timestamp()+interval '1 hour' WHERE obligation_sequence=1")
+        self.c.execute("ANALYZE indexer_deferred_decodes; ANALYZE shadow_v2.history_jobs")
+        self.c.execute("SET statement_timeout='10s'")
+        try:
+            self.assertEqual(len(self.claim()),2)
+        finally:
+            self.c.execute("SET statement_timeout=0")
+        self.assertEqual(self.c.execute("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing' ORDER BY obligation_sequence").fetchall(),[(60002,),(60003,)])
+        self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_jobs WHERE state='pending'"),60000)
+        self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_receipts"),0)
+
+    def test_multiple_families_require_all_predecessors_and_ignore_resolved_ones(self):
+        for n in range(1,6):self.enqueue(n)
+        self.c.execute("UPDATE indexer_deferred_decodes SET covenant_ids=CASE WHEN sequence=1 THEN ARRAY[%s] WHEN sequence=2 THEN ARRAY[%s] WHEN sequence=3 THEN ARRAY[%s,%s,%s] ELSE '{}'::bytea[] END",(H0,H1,H0,H1,H1))
+        self.c.execute("UPDATE indexer_deferred_decodes SET status='resolved' WHERE sequence=1")
+        self.c.execute("UPDATE shadow_v2.history_jobs SET state='complete' WHERE obligation_sequence=1")
+        self.c.execute("UPDATE shadow_v2.history_jobs SET next_attempt_at=clock_timestamp()+interval '1 hour' WHERE obligation_sequence=2")
+        self.assertEqual(len(self.claim()),2)
+        self.assertEqual(self.c.execute("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing' ORDER BY obligation_sequence").fetchall(),[(4,),(5,)])
+        self.assertEqual(self.scalar("SELECT state FROM shadow_v2.history_jobs WHERE obligation_sequence=3"),'pending')
 
     def test_parent_collection_is_leased_bounded_and_not_canonical(self):
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql').read_text())
