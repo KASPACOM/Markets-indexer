@@ -162,7 +162,7 @@ pub(super) async fn hydrate_live(
     Ok(())
 }
 
-fn hydrate_input(input: &mut tn12_indexer_core::RestTxInput, output: &RestTxOutput) -> Result<()> {
+pub(super) fn hydrate_input(input: &mut tn12_indexer_core::RestTxInput, output: &RestTxOutput) -> Result<()> {
     if let Some(script) = input.previous_outpoint_script.as_deref() {
         anyhow::ensure!(
             hex::decode(script.strip_prefix("0000").unwrap_or(script))?
@@ -193,7 +193,7 @@ fn hydrate_input(input: &mut tn12_indexer_core::RestTxInput, output: &RestTxOutp
 
 // Fetch each distinct body once in bounded SQL pages. Keep the provenance bit:
 // cached bodies require commitment verification again in the canonical writer.
-async fn repair_parents(
+pub(super) async fn repair_parents(
     conn: &mut sqlx::PgConnection,
     ids: &std::collections::BTreeSet<String>,
 ) -> Result<std::collections::BTreeMap<String, (Value, bool)>> {
@@ -352,7 +352,7 @@ impl PgPersister {
         let mut tx = self.pool.begin().await?;
         Self::set_persist_query_limits(&mut tx).await?;
         let result = self
-            .preview_shadow_identity_repair_in(&mut tx, txid)
+            .preview_shadow_identity_repair_in(&mut tx, txid, false)
             .await?;
         tx.rollback().await?;
         Ok(result)
@@ -362,18 +362,7 @@ impl PgPersister {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         txid: &str,
-    ) -> Result<Option<Value>> {
-        self.preview_identity_repair_policy(tx, txid, false).await
-    }
-
-    pub(super) async fn preview_scoped_history_repair_in(
-        &self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, txid: &str,
-    ) -> Result<Option<Value>> {
-        self.preview_identity_repair_policy(tx, txid, true).await
-    }
-
-    async fn preview_identity_repair_policy(
-        &self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, txid: &str, history: bool,
+        allow_covenant_parents: bool,
     ) -> Result<Option<Value>> {
         let candidate: Option<(Value, i64)> = sqlx::query_as("SELECT d.raw_transaction,d.sequence FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block WHERE d.txid=$1 AND d.status='pending' AND d.reason LIKE 'identity_dependency:%'")
             .bind(hex::decode(txid)?).fetch_optional(&mut **tx).await?;
@@ -382,19 +371,24 @@ impl PgPersister {
         };
         let mut body: RestTransaction = serde_json::from_value(raw.clone())?;
         let proofs = hydrate(&mut **tx, &mut body, None).await?;
+        let (historical_inputs, covenant_parents) = if allow_covenant_parents {
+            let Some(proof) = shadow_history_inputs::collect(&mut **tx, &mut body).await? else { return Ok(None); };
+            proof
+        } else { (HashMap::new(), Vec::new()) };
         // A descendant can become replayable after its covenant parent is
         // repaired without needing any additional ordinary funding proof.
         if shadow_identity::missing_parent(&mut **tx, &body)
             .await?
-            .is_some()
+            .is_some() && historical_inputs.is_empty()
         {
             return Ok(None);
         }
-        let families = deferred_decode::families(&mut **tx, std::slice::from_ref(&body)).await?;
+        let mut families = deferred_decode::families(&mut **tx, std::slice::from_ref(&body)).await?;
+        families.extend(historical_inputs.values().map(|p| p.family.clone()));
         let blocked = deferred_decode::pending_dependency(
             &mut **tx, std::slice::from_ref(&body), &families, Some(sequence),
         ).await?;
-        let scoped = if blocked && history {
+        let scoped = if blocked && allow_covenant_parents && historical_inputs.is_empty() {
             match shadow_history_scope::qualify(&mut **tx, &body).await? {
                 Some(scope) => !scope.pending_dependency(&mut **tx, &body, sequence).await?,
                 None => false,
@@ -403,9 +397,10 @@ impl PgPersister {
         if (blocked && !scoped) || deferred_decode::unsupported_reason(&body, &self.decoders).is_some() {
             return Ok(None);
         }
-        let mut evidence = serde_json::json!({"kind":"funding_repair","evidence":{"body":raw,"parents":proofs}});
-        if scoped { evidence["evidence"]["historyInputScope"] = serde_json::json!(1); }
-        Ok(Some(evidence))
+        let mut step = serde_json::json!({"kind":"funding_repair","evidence":{"body":raw,"parents":proofs}});
+        if !covenant_parents.is_empty() { step["evidence"]["covenantParents"] = serde_json::to_value(covenant_parents)?; }
+        if scoped { step["evidence"]["historyInputScope"] = serde_json::json!(1); }
+        Ok(Some(step))
     }
 
     pub(super) async fn apply_shadow_funding_repair(
@@ -443,15 +438,24 @@ impl PgPersister {
         };
         let mut body = original;
         hydrate(&mut **conn, &mut body, Some(&evidence["parents"])).await?;
+        let (historical_inputs, covenant_parents) = if evidence.get("covenantParents").is_some() {
+            anyhow::ensure!(witnessed.is_some(), "historical covenant input requires history admission");
+            let proof = shadow_history_inputs::collect(&mut **conn, &mut body).await?
+                .context("history evidence changed: covenant parent unavailable")?;
+            anyhow::ensure!(serde_json::to_value(&proof.1)? == evidence["covenantParents"],
+                "history evidence changed: covenant parent proof");
+            proof
+        } else { (HashMap::new(), Vec::new()) };
+        let _ = covenant_parents;
         anyhow::ensure!(
-            shadow_identity::missing_parent(&mut **conn, &body)
+            !historical_inputs.is_empty() || shadow_identity::missing_parent(&mut **conn, &body)
                 .await?
                 .is_none(),
             "repair still has unresolved covenant identity"
         );
         let scope = if evidence.get("historyInputScope").is_some() {
-            anyhow::ensure!(witnessed.is_some() && evidence["historyInputScope"] == 1,
-                "history scope requires retained spender proof");
+            anyhow::ensure!(witnessed.is_some() && historical_inputs.is_empty() && evidence["historyInputScope"] == 1,
+                "history scope requires indexed inputs and retained spender proof");
             Some(shadow_history_scope::qualify(&mut **conn, &body).await?
                 .context("history input scope changed")?)
         } else { None };
@@ -473,7 +477,7 @@ impl PgPersister {
         } else {
             None
         };
-        match self.persist_tx_effects(conn, &body, None, true, None, scope.as_ref()).await {
+        match self.persist_tx_effects_with_history_inputs(conn, &body, None, true, None, &historical_inputs, scope.as_ref()).await {
             Err(error)
                 if error
                     .downcast_ref::<tn12_indexer_decoder::InterpretationFailure>()
@@ -518,7 +522,7 @@ impl PgPersister {
             "funding repair did not decode exactly one obligation"
         );
         if let (Some(spent), Some(start)) = (witnessed, undo_start) {
-            shadow_history_spends::finish(conn, &body, spent, start).await?;
+            shadow_history_spends::finish(conn, &body, spent, start, &historical_inputs).await?;
         }
         Ok(())
     }

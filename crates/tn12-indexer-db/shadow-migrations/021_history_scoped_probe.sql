@@ -32,7 +32,7 @@ BEGIN
   SELECT q.id,q.next_attempt_at,d.sequence,d.covenant_ids
   FROM shadow_v2.history_jobs q JOIN public.indexer_deferred_decodes d ON d.sequence=q.obligation_sequence
   CROSS JOIN shadow_v2.history_control c
-  WHERE q.decoder_revision=c.decoder_revision AND ((q.state IN ('pending','retry') AND q.next_attempt_at<=clock_timestamp()) OR (q.state='preparing' AND q.lease_until<clock_timestamp()))
+  WHERE d.status='pending' AND q.decoder_revision=c.decoder_revision AND ((q.state IN ('pending','retry') AND q.next_attempt_at<=clock_timestamp()) OR (q.state='preparing' AND q.lease_until<clock_timestamp()))
  ), blocked AS MATERIALIZED (
   SELECT DISTINCT c.id FROM candidates c CROSS JOIN LATERAL unnest(c.covenant_ids) family
   JOIN heads h USING(family) WHERE h.first_sequence<c.sequence
