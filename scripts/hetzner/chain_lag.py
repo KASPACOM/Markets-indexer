@@ -80,6 +80,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--metrics-file', required=True)
     args = parser.parse_args()
+    # A timeout or process death must not leave the previous success exposed.
+    write_metrics(args.metrics_file, [
+        'markets_lag_probe_success 0',
+        f'markets_lag_probe_checked_at_seconds {int(time.time())}',
+    ])
     try:
         lines = collect()
         success = 1
