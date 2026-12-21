@@ -1729,3 +1729,80 @@ async fn history_cache_does_not_authorize_unverified_parent_or_covenant_import(p
     assert!(writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap_err().to_string().contains("commitment mismatch"));
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts").fetch_one(&pool).await.unwrap(),0);
 }
+
+// Real public TN10 bodies; acceptance coordinates below are synthetic isolated
+// fixtures. No fixture RPC response is treated as live acceptance evidence.
+async fn missing_covenant_history_fixture(pool: &PgPool) -> (PgPersister,i64,i64,i64,RestTransaction) {
+    let fixture:Value=serde_json::from_str(include_str!("fixtures/history-covenant-parent.json")).unwrap();
+    let mut child:RestTransaction=serde_json::from_value(fixture["child"].clone()).unwrap();
+    child.accepting_block_blue_score=Some(2);
+    child.accepting_block_time=Some(1002);
+    let parents:Vec<RestTransaction>=serde_json::from_value(fixture["parents"].clone()).unwrap();
+    let parent=parents.iter().find(|p|p.transaction_id==child.inputs[0].previous_outpoint_hash).unwrap();
+    let vout=child.inputs[0].previous_outpoint_index.parse::<usize>().unwrap();
+    let output=&parent.outputs[vout];
+    let family=hex::decode(output.canonical_covenant_id().unwrap()).unwrap();
+    let script=hex::decode(&output.script_public_key).unwrap();
+    sqlx::query("INSERT INTO blocks(hash,blue_score,timestamp_ms,daa_score,parent_hashes,is_chain_block,indexed_at_ms) VALUES($1,1,1001,0,ARRAY[]::bytea[],true,1001)").bind(vec![55u8;32]).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO covenants(covenant_id,address,script_version,script_hash,genesis_txid,genesis_vout,genesis_block,created_at_ms,classification_kind,classification_status) VALUES($1,'fixture',0,$2,$3,0,$4,1001,'unknown','unmatched')")
+        .bind(family).bind(tn12_indexer_core::p2sh_script_hash(&script).unwrap().to_vec()).bind(vec![56u8;32]).bind(vec![55u8;32]).execute(pool).await.unwrap();
+    let (epoch,plan)=identity_plan(pool,&[child.clone()]).await;
+    let writer=PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch,plan,0).await.unwrap();
+    for c in ["ingestor","projection"] {sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)").bind(epoch).bind(plan).bind(c).execute(pool).await.unwrap();}
+    sqlx::query("SELECT shadow_v2.publish($1,$2,(SELECT revision FROM shadow_v2.control))").bind(epoch).bind(plan).execute(pool).await.unwrap();
+    sqlx::query("SELECT shadow_v2.release($1,$2)").bind(epoch).bind(plan).execute(pool).await.unwrap();
+    let (writer,job,lease,sequence)=claim_history_fixture(pool).await;
+    sqlx::raw_sql(include_str!("../shadow-migrations/018_history_parent_evidence.sql")).execute(pool).await.unwrap();
+    for parent in parents {
+        let parent=tn12_indexer_core::authenticated_parent_body(&parent).unwrap();
+        sqlx::query("INSERT INTO shadow_v2.history_parent_bodies(txid,body,source) VALUES($1,$2,'test')")
+            .bind(hex::decode(&parent.transaction_id).unwrap()).bind(json!(parent)).execute(pool).await.unwrap();
+    }
+    (writer,job,lease,sequence,child)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_accepted_spend_uses_parent_proof_without_inventing_parent_state(pool:PgPool) {
+    let (writer,job,lease,sequence,child)=missing_covenant_history_fixture(&pool).await;
+    let (proof,affected,epoch)=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().expect("cached covenant parent is sufficient for existing generic family input");
+    assert_eq!(proof["evidence"]["covenantParents"].as_array().unwrap().len(),1);
+    sqlx::query("SELECT shadow_v2.history_prepared($1,$2,'fixture',$3,$4,$5)").bind(job).bind(lease).bind(proof).bind(affected).bind(epoch).execute(&pool).await.unwrap();
+    let before=independent_history_state(&pool).await;
+    for commit in [false,true] {
+        let mut tx=pool.begin().await.unwrap();
+        let (epoch,plan)=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().unwrap();
+        writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();
+        if commit {tx.commit().await.unwrap();verify_history_serving_delta(&pool,plan).await;}
+        else {tx.rollback().await.unwrap();assert_eq!(before,independent_history_state(&pool).await);}
+    }
+    let parent=hex::decode(&child.inputs[0].previous_outpoint_hash).unwrap();
+    let invented:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM covenant_utxos WHERE txid=$1),(SELECT count(*) FROM covenant_actions WHERE txid=$1),(SELECT count(*) FROM shadow_v2.acceptance_events WHERE txid=$1)").bind(parent).fetch_one(&pool).await.unwrap();
+    assert_eq!(invented,(0,0,0));
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM indexer_deferred_decodes WHERE sequence=$1").bind(sequence).fetch_one(&pool).await.unwrap(),"resolved");
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM covenant_actions WHERE txid=$1 AND action='deploy'").bind(hex::decode(&child.transaction_id).unwrap()).fetch_one(&pool).await.unwrap(),0,"input family is continuation, never fabricated genesis");
+    let mut retry=pool.begin().await.unwrap();
+    assert!(writer.apply_history_job_in(&mut retry,job,"writer").await.unwrap().is_none());
+    retry.rollback().await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_covenant_parent_changed_after_preparation_is_rejected(pool:PgPool) {
+    let (writer,job,lease,sequence,child)=missing_covenant_history_fixture(&pool).await;
+    let (proof,affected,epoch)=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().unwrap();
+    sqlx::query("SELECT shadow_v2.history_prepared($1,$2,'fixture',$3,$4,$5)").bind(job).bind(lease).bind(proof).bind(affected).bind(epoch).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.history_parent_bodies SET body=jsonb_set(body,'{outputs,2,amount}','1') WHERE txid=$1").bind(hex::decode(&child.inputs[0].previous_outpoint_hash).unwrap()).execute(&pool).await.unwrap();
+    let before=independent_history_state(&pool).await;
+    let mut tx=pool.begin().await.unwrap();
+    let error=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap_err();
+    assert!(format!("{error:#}").contains("commitment mismatch"),"{error:#}");
+    tx.rollback().await.unwrap();assert_eq!(before,independent_history_state(&pool).await);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_covenant_parent_does_not_override_removed_child_acceptance(pool:PgPool) {
+    let (writer,_,_,sequence,child)=missing_covenant_history_fixture(&pool).await;
+    sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,block_hash) SELECT max(id),100,'removed',$1 FROM shadow_v2.plans")
+        .bind(hex::decode(child.accepting_block_hash.unwrap()).unwrap()).execute(&pool).await.unwrap();
+    assert!(writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().is_none());
+}

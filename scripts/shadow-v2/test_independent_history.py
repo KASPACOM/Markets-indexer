@@ -15,6 +15,7 @@ class History(WorkerSplit):
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/012_independent_history.sql').read_text())
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/014_history_ready_claim.sql').read_text())
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/019_history_active_capacity.sql').read_text())
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/020_history_family_frontier.sql').read_text())
         self.c.execute("UPDATE shadow_v2.history_control SET mode='prepare',decoder_revision='fixture'")
 
     def enqueue(self,n=1):
@@ -106,6 +107,22 @@ class History(WorkerSplit):
         self.assertEqual(len(self.claim()), 1)
         self.assertEqual(self.scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing'"), 3)
         self.assertEqual(self.scalar("SELECT state FROM shadow_v2.history_jobs WHERE obligation_sequence=2"), 'pending')
+
+    def test_family_frontier_matches_overlap_predicate_across_bridged_families(self):
+        for n in range(1, 21):
+            self.enqueue(n)
+        for n in range(1, 21):
+            families = [bytes([n % 5]) * 32, bytes([(n + 1) % 5]) * 32] if n % 4 else []
+            self.c.execute("UPDATE indexer_deferred_decodes SET covenant_ids=%s WHERE sequence=%s", (families,n))
+        self.c.execute("UPDATE indexer_deferred_decodes SET status='resolved' WHERE sequence IN (1,2)")
+        # Drain only the scheduler leases, leaving obligations pending, to compare
+        # every eligible row rather than just the first pair.
+        expected = self.c.execute("SELECT d.sequence FROM indexer_deferred_decodes d WHERE d.status='pending' AND NOT EXISTS (SELECT 1 FROM indexer_deferred_decodes p WHERE p.status='pending' AND p.sequence<d.sequence AND p.covenant_ids && d.covenant_ids) ORDER BY d.sequence").fetchall()
+        selected = []
+        while self.claim():
+            selected += self.c.execute("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing'").fetchall()
+            self.c.execute("UPDATE shadow_v2.history_jobs SET state='complete',lease_until=NULL WHERE state='preparing'")
+        self.assertEqual(sorted(selected), expected)
 
     def test_preparation_runs_despite_stale_live_pressure(self):
         self.enqueue()
