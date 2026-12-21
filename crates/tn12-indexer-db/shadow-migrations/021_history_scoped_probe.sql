@@ -1,9 +1,10 @@
 -- Probe position is scheduling state, never a coverage or verification cursor.
 ALTER TABLE shadow_v2.history_control ADD COLUMN IF NOT EXISTS probe_after bigint NOT NULL DEFAULT 0;
+ALTER TABLE shadow_v2.history_control ADD COLUMN IF NOT EXISTS probe_end bigint NOT NULL DEFAULT 0;
 ALTER TABLE shadow_v2.history_control ADD COLUMN IF NOT EXISTS probe_turn boolean NOT NULL DEFAULT false;
 CREATE OR REPLACE FUNCTION shadow_v2.history_claim(p_owner text,p_limit integer)
 RETURNS SETOF shadow_v2.history_jobs LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
-DECLARE available integer; work_available integer; after_id bigint; scoped_first boolean;
+DECLARE available integer; work_available integer; after_id bigint; end_id bigint; scoped_first boolean;
 BEGIN
  IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 2 OR p_owner IS NULL OR length(p_owner) NOT BETWEEN 1 AND 128 THEN RAISE EXCEPTION 'invalid history claim bounds'; END IF;
  PERFORM 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE;
@@ -15,7 +16,12 @@ BEGIN
  available:=least(available,work_available);
  IF available=0 THEN RETURN; END IF;
  IF NOT EXISTS(SELECT 1 FROM shadow_v2.history_control WHERE mode<>'disabled' AND retained_bytes<byte_limit) THEN RETURN; END IF;
- SELECT probe_after,probe_turn INTO after_id,scoped_first FROM shadow_v2.history_control;
+ SELECT probe_after,probe_end,probe_turn INTO after_id,end_id,scoped_first FROM shadow_v2.history_control;
+ -- Freeze a generation boundary so newly discovered jobs cannot prevent wrap.
+ IF end_id=0 THEN
+  after_id:=0;
+  SELECT coalesce(max(id),0) INTO end_id FROM shadow_v2.history_jobs;
+ END IF;
  -- Compute each family's first obligation once instead of probing the pending
  -- GIN index once per queued child. Preserve the existing readiness semantics.
  RETURN QUERY WITH heads AS MATERIALIZED (
@@ -31,7 +37,7 @@ BEGIN
   SELECT DISTINCT c.id FROM candidates c CROSS JOIN LATERAL unnest(c.covenant_ids) family
   JOIN heads h USING(family) WHERE h.first_sequence<c.sequence
  ), probe AS MATERIALIZED (
-  SELECT c.id,c.sequence FROM candidates c WHERE c.id>after_id ORDER BY c.id LIMIT 64
+  SELECT c.id,c.sequence FROM candidates c WHERE c.id>after_id AND c.id<=end_id ORDER BY c.id LIMIT 64
  ), scoped AS MATERIALIZED (
   -- This is a lease hint only. Rust verifies every input and output and repeats
   -- the proof under canonical ownership before allowing any mutation.
@@ -46,7 +52,8 @@ BEGIN
          AND u.vout=CASE WHEN i->>'previous_outpoint_index' ~ '^[0-9]{1,10}$' THEN (i->>'previous_outpoint_index')::bigint END))
   ORDER BY p.id LIMIT 1
  ), advance AS (
-  UPDATE shadow_v2.history_control SET probe_after=coalesce((SELECT max(id) FROM probe),0),probe_turn=NOT probe_turn
+  UPDATE shadow_v2.history_control SET probe_after=coalesce((SELECT max(id) FROM probe),0),
+   probe_end=CASE WHEN EXISTS(SELECT 1 FROM probe) THEN end_id ELSE 0 END,probe_turn=NOT probe_turn
   WHERE singleton RETURNING singleton
  ), selected AS (
   SELECT q.id FROM candidates c JOIN shadow_v2.history_jobs q ON q.id=c.id
