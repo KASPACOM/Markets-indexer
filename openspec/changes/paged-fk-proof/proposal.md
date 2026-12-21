@@ -1,0 +1,7 @@
+# Page serving foreign-key proofs during dense replay
+
+The serving verifier falls back to full-table validation after 128 distinct keys or 8,192 observed effects. Live cycles hit 8,193 effects and validate all 39 constraints for 11–12 seconds. These transactions also retain old snapshots while canonical coordination rows churn. An online vacuum reduced a measured coordination lookup from 6.98 ms to 0.29 ms, but cannot prevent recurrence while long validation transactions continue.
+
+Keep the acknowledged baseline, complete effect capture, schema checks, relation locks, and final publication fence. Stream the already-frozen effect interval without storing events. Retain the existing 1-MiB distinct-key memory budget and 16-MiB projection page budget. Probe final child and parent key sets in pages of 128, instead of treating a second page or repeated effects as a reason to scan every table. Missing keys, unsupported constraints, schema drift, incomplete evidence, and byte-budget exhaustion still require PostgreSQL validation.
+
+Test more than 8,192 repeated effects and more than 128 distinct keys. Verify orphan detection on a later page, referenced deleted parents on a later page, rollback, schema changes, memory bounds, and parity with full PostgreSQL validation. Measure live full-validation counts, transaction duration, canonical progress and serving age after deployment. This change alone does not establish catch-up or a latency target.
