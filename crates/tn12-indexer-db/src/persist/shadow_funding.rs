@@ -385,19 +385,21 @@ impl PgPersister {
         }
         let mut families = deferred_decode::families(&mut **tx, std::slice::from_ref(&body)).await?;
         families.extend(historical_inputs.values().map(|p| p.family.clone()));
-        if deferred_decode::pending_dependency(
-            &mut **tx,
-            std::slice::from_ref(&body),
-            &families,
-            Some(sequence),
-        )
-        .await?
-            || deferred_decode::unsupported_reason(&body, &self.decoders).is_some()
-        {
+        let blocked = deferred_decode::pending_dependency(
+            &mut **tx, std::slice::from_ref(&body), &families, Some(sequence),
+        ).await?;
+        let scoped = if blocked && allow_covenant_parents && historical_inputs.is_empty() {
+            match shadow_history_scope::qualify(&mut **tx, &body).await? {
+                Some(scope) => !scope.pending_dependency(&mut **tx, &body, sequence).await?,
+                None => false,
+            }
+        } else { false };
+        if (blocked && !scoped) || deferred_decode::unsupported_reason(&body, &self.decoders).is_some() {
             return Ok(None);
         }
         let mut step = serde_json::json!({"kind":"funding_repair","evidence":{"body":raw,"parents":proofs}});
         if !covenant_parents.is_empty() { step["evidence"]["covenantParents"] = serde_json::to_value(covenant_parents)?; }
+        if scoped { step["evidence"]["historyInputScope"] = serde_json::json!(1); }
         Ok(Some(step))
     }
 
@@ -451,6 +453,12 @@ impl PgPersister {
                 .is_none(),
             "repair still has unresolved covenant identity"
         );
+        let scope = if evidence.get("historyInputScope").is_some() {
+            anyhow::ensure!(witnessed.is_some() && historical_inputs.is_empty() && evidence["historyInputScope"] == 1,
+                "history scope requires indexed inputs and retained spender proof");
+            Some(shadow_history_scope::qualify(&mut **conn, &body).await?
+                .context("history input scope changed")?)
+        } else { None };
         sqlx::query("SAVEPOINT shadow_repair_decode")
             .execute(&mut **conn)
             .await?;
@@ -469,7 +477,7 @@ impl PgPersister {
         } else {
             None
         };
-        match self.persist_tx_effects_with_history_inputs(conn, &body, None, true, None, &historical_inputs).await {
+        match self.persist_tx_effects_with_history_inputs(conn, &body, None, true, None, &historical_inputs, scope.as_ref()).await {
             Err(error)
                 if error
                     .downcast_ref::<tn12_indexer_decoder::InterpretationFailure>()

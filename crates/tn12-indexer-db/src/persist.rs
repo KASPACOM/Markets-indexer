@@ -13,6 +13,7 @@ mod shadow_funding;
 mod shadow_history;
 mod shadow_history_inputs;
 mod shadow_history_spends;
+mod shadow_history_scope;
 pub mod genesis;
 pub mod identity;
 
@@ -2674,7 +2675,7 @@ impl PgPersister {
         forced_reason: Option<&str>,
     ) -> Result<(PersistStats, bool, Vec<(Vec<u8>, claim::ClaimedDeployment)>)> {
         self.persist_tx_effects_with_history_inputs(conn, source_body, required_outpoints,
-            replay_deferred, forced_reason, &HashMap::new()).await
+            replay_deferred, forced_reason, &HashMap::new(), None).await
     }
 
     async fn persist_tx_effects_with_history_inputs(
@@ -2685,12 +2686,13 @@ impl PgPersister {
         replay_deferred: bool,
         forced_reason: Option<&str>,
         historical_inputs: &shadow_history_inputs::HistoricalInputs,
+        history_scope: Option<&shadow_history_scope::Scope>,
     ) -> Result<(PersistStats, bool, Vec<(Vec<u8>, claim::ClaimedDeployment)>)> {
         let normalized_tx = source_body.with_normalized_missing_output_indexes();
         let tx = &normalized_tx;
         let mut stats = PersistStats::default();
         let (deferred_reason, deferred_families) = deferred_decode::prepare(
-            &mut **conn, tx, &self.decoders, replay_deferred, forced_reason,
+            &mut **conn, tx, &self.decoders, replay_deferred, forced_reason, history_scope,
         ).await?;
         let opaque=deferred_reason.is_some();
 
