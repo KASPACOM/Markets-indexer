@@ -1741,6 +1741,10 @@ async fn missing_covenant_history_fixture(pool: &PgPool) -> (PgPersister,i64,i64
     let parent=parents.iter().find(|p|p.transaction_id==child.inputs[0].previous_outpoint_hash).unwrap();
     let vout=child.inputs[0].previous_outpoint_index.parse::<usize>().unwrap();
     let output=&parent.outputs[vout];
+    let reveal=tn12_indexer_db::persist::extract_last_push(&hex::decode(&child.inputs[0].signature_script).unwrap()).unwrap();
+    let registry=tn12_indexer_decoder::default_registry();
+    assert!(registry.find_for_reveal(&reveal).is_none(), "generic fixture matched {}", registry.find_for_reveal(&reveal).map(|d| d.name()).unwrap_or("none"));
+    for decoder in registry.iter() { assert!(decoder.unsupported_reveal_reason(&reveal).is_none(), "generic fixture rejected by {}: {:?}", decoder.name(),decoder.unsupported_reveal_reason(&reveal)); }
     let family=hex::decode(output.canonical_covenant_id().unwrap()).unwrap();
     let script=hex::decode(&output.script_public_key).unwrap();
     sqlx::query("INSERT INTO blocks(hash,blue_score,timestamp_ms,daa_score,parent_hashes,is_chain_block,indexed_at_ms) VALUES($1,1,1001,0,ARRAY[]::bytea[],true,1001)").bind(vec![55u8;32]).execute(pool).await.unwrap();
