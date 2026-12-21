@@ -311,6 +311,10 @@ async fn audit(conn: &mut sqlx::PgConnection, body: &RestTransaction, start: i64
                         "history unsupported: unrelated fee owner trade");
                 }
                 let row = after.as_ref().context("history unsupported: fee owner trade deletion")?;
+                if let Some(before) = before.as_ref() {
+                    anyhow::ensure!(["source_action_id", "fill_index", "party"].iter().all(|key| before[*key] == row[*key]),
+                        "history unsupported: fee owner trade identity changed");
+                }
                 anyhow::ensure!(fee_trades::historical_owner_row(conn, body, row).await?,
                     "history integrity: fee owner trade differs from verified source action");
             }

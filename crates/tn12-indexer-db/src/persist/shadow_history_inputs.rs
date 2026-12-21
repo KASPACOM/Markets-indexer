@@ -57,6 +57,10 @@ pub(super) async fn collect(
         let parent: RestTransaction = serde_json::from_value(raw.clone())?;
         let parent = tn12_indexer_core::authenticated_parent_body(&parent)
             .context("history integrity: covenant parent commitment mismatch")?;
+        anyhow::ensure!(
+            parent.transaction_id == id,
+            "history integrity: covenant parent identity mismatch"
+        );
         if parent.version != 1 {
             return Ok(None);
         }
@@ -74,8 +78,9 @@ pub(super) async fn collect(
         let hash =
             p2sh_script_hash(&script).context("history unsupported: parent covenant script")?;
         let signature = hex::decode(&input.signature_script)?;
-        let reveal = extract_last_push(&signature)
-            .context("history integrity: parent input opening absent")?;
+        let Some(reveal) = extract_last_push(&signature) else {
+            return Ok(None);
+        };
         anyhow::ensure!(
             blake2b_256(&reveal) == hash,
             "history integrity: parent input opening mismatch"
