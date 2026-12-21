@@ -128,3 +128,23 @@ projector and verify serving checkpoint progress before declaring API recovery.
 The canonical migration must be owned by `markets_owner`; an administrator can
 pre-create the two NOLOGIN history groups before running `migrate-history` with
 the canonical owner credential.
+
+## Recovery progress corrections
+
+Migration 020 computes each pending family's earliest sequence once per claim.
+It preserves the earlier-family exclusion, retry dates, two-worker limit and
+lease fencing. It does not mark blocked children complete.
+
+Historical repair can consume a missing V1 native input from a committed parent
+body when the child has a retained canonical acceptance receipt, the exact
+referenced output has an authenticated binding, and the child's reveal matches
+its P2SH script. This proof is kept in the plan as `covenantParents` and checked
+again under ownership. It creates no parent output, acceptance or genesis row.
+The family must already exist. Generic contracts and already-classified KCC20
+inputs are supported; fee inputs requiring persisted state and unknown-origin
+families remain unavailable. Parent creation time and complete holder coverage
+are not established by this proof.
+
+History admits fee-owner trade rows only when they exactly match the normal
+projection of the repaired transaction's authenticated trade action. Deletes,
+unrelated actions and changed derived values reject the whole transaction.
