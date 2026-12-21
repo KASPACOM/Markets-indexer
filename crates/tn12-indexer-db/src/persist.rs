@@ -11,6 +11,7 @@ pub mod current_import;
 mod shadow_identity;
 mod shadow_funding;
 mod shadow_history;
+mod shadow_history_inputs;
 mod shadow_history_spends;
 mod shadow_history_scope;
 #[cfg(test)]
@@ -2637,7 +2638,7 @@ impl PgPersister {
             }
         }
         sqlx::query("SAVEPOINT application_decode").execute(&mut *conn).await?;
-        let result = self.persist_tx_effects(&mut conn, tx, required_outpoints, replay_deferred, None, None).await;
+        let result = self.persist_tx_effects(&mut conn, tx, required_outpoints, replay_deferred, None).await;
         let outcome = match result {
             Err(error) if !replay_deferred && error.downcast_ref::<tn12_indexer_decoder::InterpretationFailure>().is_some()
                 && error.downcast_ref::<tn12_indexer_decoder::IntegrityFailure>().is_none() => {
@@ -2645,7 +2646,7 @@ impl PgPersister {
                     .context("rollback failed application interpretation")?;
                 let reason = format!("{error:#}");
                 // Fresh accumulators, same transaction and writer ownership.
-                self.persist_tx_effects(&mut conn, tx, required_outpoints, false, Some(&reason), None).await
+                self.persist_tx_effects(&mut conn, tx, required_outpoints, false, Some(&reason)).await
             }
             other => other,
         };
@@ -2669,11 +2670,24 @@ impl PgPersister {
 
     async fn persist_tx_effects(
         &self,
+        conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        source_body: &RestTransaction,
+        required_outpoints: Option<&HashSet<(String, i32)>>,
+        replay_deferred: bool,
+        forced_reason: Option<&str>,
+    ) -> Result<(PersistStats, bool, Vec<(Vec<u8>, claim::ClaimedDeployment)>)> {
+        self.persist_tx_effects_with_history_inputs(conn, source_body, required_outpoints,
+            replay_deferred, forced_reason, &HashMap::new(), None).await
+    }
+
+    async fn persist_tx_effects_with_history_inputs(
+        &self,
         mut conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         source_body: &RestTransaction,
         required_outpoints: Option<&HashSet<(String, i32)>>,
         replay_deferred: bool,
         forced_reason: Option<&str>,
+        historical_inputs: &shadow_history_inputs::HistoricalInputs,
         history_scope: Option<&shadow_history_scope::Scope>,
     ) -> Result<(PersistStats, bool, Vec<(Vec<u8>, claim::ClaimedDeployment)>)> {
         let normalized_tx = source_body.with_normalized_missing_output_indexes();
@@ -2828,6 +2842,8 @@ impl PgPersister {
                     }
                     existing.map(|(covenant_id, address, _, _, _)| (covenant_id, address, false))
                 };
+            let row = row.or_else(|| historical_inputs.get(&(input.previous_outpoint_hash.to_ascii_lowercase(), prev_vout))
+                .map(|proof| (proof.family.clone(), proof.address.clone(), false)));
             if row.is_none() && tx.needs_input_identity(input) {
                 return Err(identity::MissingIdentityDependency {
                     txid: input.previous_outpoint_hash.clone(), vout: prev_vout,
@@ -4843,7 +4859,8 @@ impl PgPersister {
             .fetch_one(&mut **conn)
             .await
             .context("classify action kind")?;
-            let action_kind = if wrapper_controller_output_indexes.contains(&(out.index as i32))
+            let action_kind = if historical_inputs.values().any(|proof| proof.family == covenant_id)
+                || wrapper_controller_output_indexes.contains(&(out.index as i32))
                 || kcom_initializer_vault_output_indexes.contains(&(out.index as i32)) {
                 "continuation"
             } else {

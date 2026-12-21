@@ -189,6 +189,22 @@ class History(WorkerSplit):
         self.assertEqual(self.scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing'"), 3)
         self.assertEqual(self.scalar("SELECT state FROM shadow_v2.history_jobs WHERE obligation_sequence=2"), 'pending')
 
+    def test_family_frontier_matches_overlap_predicate_across_bridged_families(self):
+        for n in range(1, 21):
+            self.enqueue(n)
+        for n in range(1, 21):
+            families = [bytes([n % 5]) * 32, bytes([(n + 1) % 5]) * 32] if n % 4 else []
+            self.c.execute("UPDATE indexer_deferred_decodes SET covenant_ids=%s WHERE sequence=%s", (families,n))
+        self.c.execute("UPDATE indexer_deferred_decodes SET status='resolved' WHERE sequence IN (1,2)")
+        # Drain only the scheduler leases, leaving obligations pending, to compare
+        # every eligible row rather than just the first pair.
+        expected = self.c.execute("SELECT d.sequence FROM indexer_deferred_decodes d WHERE d.status='pending' AND NOT EXISTS (SELECT 1 FROM indexer_deferred_decodes p WHERE p.status='pending' AND p.sequence<d.sequence AND p.covenant_ids && d.covenant_ids) ORDER BY d.sequence").fetchall()
+        selected = []
+        while self.claim():
+            selected += self.c.execute("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing'").fetchall()
+            self.c.execute("UPDATE shadow_v2.history_jobs SET state='complete',lease_until=NULL WHERE state='preparing'")
+        self.assertEqual(sorted(selected), expected)
+
     def test_preparation_runs_despite_stale_live_pressure(self):
         self.enqueue()
         self.c.execute("UPDATE shadow_v2.history_control SET pause_reason='live_pressure',healthy_since=NULL,last_sample_at=NULL")

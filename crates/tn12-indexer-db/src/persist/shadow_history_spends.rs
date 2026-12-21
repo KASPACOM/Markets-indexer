@@ -63,8 +63,9 @@ pub(super) async fn finish(
     body: &RestTransaction,
     spent: &Value,
     undo_start: i64,
+    historical_inputs: &shadow_history_inputs::HistoricalInputs,
 ) -> Result<()> {
-    let mut families = HashSet::new();
+    let mut families: HashSet<_> = historical_inputs.values().map(|p| p.family.clone()).collect();
     for witness in spent
         .as_array()
         .context("history spent proof is not an array")?
@@ -114,7 +115,7 @@ pub(super) async fn finish(
         )
         .await?;
     }
-    audit(conn, body, undo_start).await
+    audit(conn, body, undo_start, historical_inputs).await
 }
 
 async fn holder_refresh_time(conn:&mut sqlx::PgConnection,family:&[u8],start:i64,time:i64)->Result<i64> {
@@ -138,7 +139,8 @@ fn native_state_initialized(before:&Value,after:&Value,body:&RestTransaction)->R
 
 /// Fail closed on shared metadata or template-state mutations. Use the actual
 /// guarded write set, so a new decoder cannot silently expand history's scope.
-async fn audit(conn: &mut sqlx::PgConnection, body: &RestTransaction, start: i64) -> Result<()> {
+async fn audit(conn: &mut sqlx::PgConnection, body: &RestTransaction, start: i64,
+    historical_inputs: &shadow_history_inputs::HistoricalInputs) -> Result<()> {
     let rows: Vec<(String, Option<Value>, Option<Value>)> = sqlx::query_as(
         "SELECT table_name,before_row,after_row FROM shadow_v2.undo WHERE id>$1 ORDER BY id",
     )
@@ -156,7 +158,7 @@ async fn audit(conn: &mut sqlx::PgConnection, body: &RestTransaction, start: i64
     for output in &body.outputs {
         keys.insert((id.clone(), i64::try_from(output.index)?));
     }
-    let mut families = HashSet::new();
+    let mut families: HashSet<_> = historical_inputs.values().map(|p| format!("\\x{}", hex::encode(&p.family))).collect();
     // An already-spent input may not produce an output mutation (full burns).
     // Its retained identity still bounds the action and derived write scope.
     for input in &body.inputs {
@@ -301,6 +303,20 @@ async fn audit(conn: &mut sqlx::PgConnection, body: &RestTransaction, start: i64
                         "history unsupported: unrelated template summary mutation"
                     );
                 }
+            }
+            "kcc20_fee_owner_trades" => {
+                for row in values {
+                    anyhow::ensure!(row["txid_hex"].as_str() == Some(body.transaction_id.as_str())
+                        && families.contains(&format!("\\x{}", row["market_id"].as_str().unwrap_or(""))),
+                        "history unsupported: unrelated fee owner trade");
+                }
+                let row = after.as_ref().context("history unsupported: fee owner trade deletion")?;
+                if let Some(before) = before.as_ref() {
+                    anyhow::ensure!(["source_action_id", "fill_index", "party"].iter().all(|key| before[*key] == row[*key]),
+                        "history unsupported: fee owner trade identity changed");
+                }
+                anyhow::ensure!(fee_trades::historical_owner_row(conn, body, row).await?,
+                    "history integrity: fee owner trade differs from verified source action");
             }
             "indexer_deferred_decode_capacity" => {}
             _ => anyhow::bail!("history unsupported: template state mutation in {table}"),
