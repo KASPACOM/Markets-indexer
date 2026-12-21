@@ -1,0 +1,11 @@
+[Unit]
+Description=Measure Markets DEV chain lag every thirty seconds
+
+[Timer]
+OnBootSec=15
+OnUnitInactiveSec=30
+AccuracySec=1s
+Unit=markets-chain-lag.service
+
+[Install]
+WantedBy=timers.target
