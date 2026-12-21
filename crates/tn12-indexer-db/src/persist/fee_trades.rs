@@ -101,23 +101,11 @@ pub(super) async fn annotate(
     anyhow::ensure!(changed <= 1, "fee trade leader matched duplicate actions");
     // This bounded materialization is part of the same commit as the verified
     // fill annotation. Source-action deletion cascades through both parties.
-    let owners = sqlx::query(r#"
+    let owner_sql = format!(r#"
         INSERT INTO kcc20_fee_owner_trades
           (source_action_id,fill_index,party,owner,owner_scheme,address,txid_hex,block_time_ms,
            canonical_token_id,market_id,amount,direction,entrypoint,input_outpoints,output_outpoints)
-        SELECT f.source_action_id,f.fill_index,p.party,p.owner,p.scheme,c.address,f.txid_hex,f.block_time_ms,
-               f.token_id_hex,encode(f.market_id,'hex'),f.token_amount,
-               CASE WHEN (f.side='sell') = (p.party='maker') THEN 'in' ELSE 'out' END,
-               f.entrypoint,jsonb_build_array(jsonb_build_object('hash',split_part(f.order_id,':',1),
-                   'index',split_part(f.order_id,':',2))),
-               jsonb_build_array(jsonb_build_object('txidHex',f.txid_hex,'vout',
-                   (a.decoded_args->'feeTrades'->((f.fill_index-1)::INT)->>'buyerOutputIndex')::INT))
-        FROM kcc20_fee_trade_executions f
-        JOIN covenant_actions a ON a.id=f.source_action_id
-        JOIN covenants c ON c.covenant_id=f.market_id
-        CROSS JOIN LATERAL (VALUES ('maker',f.maker,f.maker_scheme),('taker',f.taker,f.taker_scheme)) p(party,owner,scheme)
-        WHERE f.market_id=$1 AND f.txid=$2 AND f.block_hash=$3
-          AND a.inputs->'previousOutpoint'->>'hash'=$4 AND a.inputs->'previousOutpoint'->>'index'=$5
+        {}
         ON CONFLICT (source_action_id,fill_index,party) DO UPDATE SET
           owner=EXCLUDED.owner,
           owner_scheme=EXCLUDED.owner_scheme,
@@ -133,7 +121,8 @@ pub(super) async fn annotate(
           output_outpoints=EXCLUDED.output_outpoints
         WHERE (kcc20_fee_owner_trades.owner,kcc20_fee_owner_trades.owner_scheme,kcc20_fee_owner_trades.address,kcc20_fee_owner_trades.txid_hex,kcc20_fee_owner_trades.block_time_ms,kcc20_fee_owner_trades.canonical_token_id,kcc20_fee_owner_trades.market_id,kcc20_fee_owner_trades.amount,kcc20_fee_owner_trades.direction,kcc20_fee_owner_trades.entrypoint,kcc20_fee_owner_trades.input_outpoints,kcc20_fee_owner_trades.output_outpoints)
           IS DISTINCT FROM (EXCLUDED.owner,EXCLUDED.owner_scheme,EXCLUDED.address,EXCLUDED.txid_hex,EXCLUDED.block_time_ms,EXCLUDED.canonical_token_id,EXCLUDED.market_id,EXCLUDED.amount,EXCLUDED.direction,EXCLUDED.entrypoint,EXCLUDED.input_outpoints,EXCLUDED.output_outpoints)
-        "#).bind(market).bind(hex::decode(&tx.transaction_id)?).bind(block)
+        "#, include_str!("queries/fee_owner_trade_rows.sql"));
+    let owners = sqlx::query(&owner_sql).bind(market).bind(hex::decode(&tx.transaction_id)?).bind(block)
         .bind(&source.previous_outpoint_hash).bind(&source.previous_outpoint_index)
         .execute(&mut *conn).await.context("persist fee trade owner history")?.rows_affected();
     Ok(changed > 0 || owners > 0)
@@ -190,4 +179,31 @@ mod tests {
         assert_eq!(cross[0]["side"], "cross");
         assert!(records("buyAsks", None, &[(0, order("1", "11"))], &outputs[..1]).is_err());
     }
+}
+
+/// Check a historical derived row against the normal authenticated action projection.
+pub(super) async fn historical_owner_row(
+    conn: &mut sqlx::PgConnection, body: &RestTransaction, row: &Value,
+) -> Result<bool> {
+    if row["txid_hex"].as_str() != Some(body.transaction_id.as_str()) { return Ok(false); }
+    let action: Option<(Vec<u8>, String, String)> = sqlx::query_as(
+        "SELECT covenant_id,inputs->'previousOutpoint'->>'hash',inputs->'previousOutpoint'->>'index' \
+         FROM covenant_actions WHERE id=$1 AND txid=$2 AND block_hash=$3 AND action='spend' \
+         AND entrypoint IN ('buyAsks','sellIntoBids','crossWithBid')")
+        .bind(row["source_action_id"].as_i64().context("history owner trade action missing")?)
+        .bind(hex::decode(&body.transaction_id)?)
+        .bind(hex::decode(body.accepting_block_hash.as_deref().context("history owner trade block missing")?)?)
+        .fetch_optional(&mut *conn).await?;
+    let Some((market, parent, vout)) = action else { return Ok(false); };
+    if row["market_id"] != hex::encode(&market) { return Ok(false); }
+    let query = format!("SELECT to_jsonb(r) FROM ({}) r WHERE source_action_id=$6 AND fill_index=$7 AND party=$8",
+        include_str!("queries/fee_owner_trade_rows.sql"));
+    let expected: Option<Value> = sqlx::query_scalar(&query)
+        .bind(market).bind(hex::decode(&body.transaction_id)?)
+        .bind(hex::decode(body.accepting_block_hash.as_deref().unwrap())?).bind(parent).bind(vout)
+        .bind(row["source_action_id"].as_i64().unwrap())
+        .bind(row["fill_index"].as_i64().context("history owner trade fill missing")?)
+        .bind(row["party"].as_str().context("history owner trade party missing")?)
+        .fetch_optional(conn).await?;
+    Ok(expected.as_ref() == Some(row))
 }

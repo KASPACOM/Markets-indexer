@@ -11,6 +11,7 @@ pub mod current_import;
 mod shadow_identity;
 mod shadow_funding;
 mod shadow_history;
+mod shadow_history_inputs;
 mod shadow_history_spends;
 pub mod genesis;
 pub mod identity;
@@ -2666,11 +2667,24 @@ impl PgPersister {
 
     async fn persist_tx_effects(
         &self,
+        conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        source_body: &RestTransaction,
+        required_outpoints: Option<&HashSet<(String, i32)>>,
+        replay_deferred: bool,
+        forced_reason: Option<&str>,
+    ) -> Result<(PersistStats, bool, Vec<(Vec<u8>, claim::ClaimedDeployment)>)> {
+        self.persist_tx_effects_with_history_inputs(conn, source_body, required_outpoints,
+            replay_deferred, forced_reason, &HashMap::new()).await
+    }
+
+    async fn persist_tx_effects_with_history_inputs(
+        &self,
         mut conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         source_body: &RestTransaction,
         required_outpoints: Option<&HashSet<(String, i32)>>,
         replay_deferred: bool,
         forced_reason: Option<&str>,
+        historical_inputs: &shadow_history_inputs::HistoricalInputs,
     ) -> Result<(PersistStats, bool, Vec<(Vec<u8>, claim::ClaimedDeployment)>)> {
         let normalized_tx = source_body.with_normalized_missing_output_indexes();
         let tx = &normalized_tx;
@@ -2824,6 +2838,8 @@ impl PgPersister {
                     }
                     existing.map(|(covenant_id, address, _, _, _)| (covenant_id, address, false))
                 };
+            let row = row.or_else(|| historical_inputs.get(&(input.previous_outpoint_hash.to_ascii_lowercase(), prev_vout))
+                .map(|proof| (proof.family.clone(), proof.address.clone(), false)));
             if row.is_none() && tx.needs_input_identity(input) {
                 return Err(identity::MissingIdentityDependency {
                     txid: input.previous_outpoint_hash.clone(), vout: prev_vout,
@@ -4839,7 +4855,8 @@ impl PgPersister {
             .fetch_one(&mut **conn)
             .await
             .context("classify action kind")?;
-            let action_kind = if wrapper_controller_output_indexes.contains(&(out.index as i32))
+            let action_kind = if historical_inputs.values().any(|proof| proof.family == covenant_id)
+                || wrapper_controller_output_indexes.contains(&(out.index as i32))
                 || kcom_initializer_vault_output_indexes.contains(&(out.index as i32)) {
                 "continuation"
             } else {
