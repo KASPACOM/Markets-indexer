@@ -9,8 +9,7 @@ import json
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-MAX_EVENTS = 8192
-MAX_KEYS = 128
+PROBE_PAGE_KEYS = 128
 MAX_KEY_BYTES = 1048576
 MAX_PAGE_BYTES = 16777216
 
@@ -77,8 +76,10 @@ class Impact:
     def observe(self, table, before, after):
         if not self.complete:
             return
+        # Effects arrive from a frozen interval in bounded pages. Retain only
+        # deduplicated keys under MAX_KEY_BYTES, not the event stream itself.
         self.events += 1
-        if self.events > MAX_EVENTS or (before is None and after is None):
+        if before is None and after is None:
             self.complete = False
             return
         self.children.add(table)
@@ -121,12 +122,6 @@ class Impact:
             keys[encoded] = key
         if self.key_bytes > MAX_KEY_BYTES:
             self.complete = False
-        elif len(keys) > MAX_KEYS:
-            # This FK needs the full validator; unrelated proofs remain valid.
-            self.full.add(constraint)
-            for tracked in (self.child_keys[constraint], self.parent_keys[constraint]):
-                self.key_bytes -= sum(len(value.encode()) for value in tracked)
-                tracked.clear()
 
     def required(self, bank, current):
         if not self.complete or current != self.constraints:
@@ -148,7 +143,12 @@ class Impact:
                 query = sql.SQL('SELECT EXISTS(SELECT 1 FROM jsonb_populate_recordset(NULL::{},%s) c WHERE NOT EXISTS(SELECT 1 FROM {} p WHERE {})) AS missing').format(
                     sql.Identifier(r['child_schema'], r['child_table']),
                     sql.Identifier(r['parent_schema'], r['parent_table']), predicate)
-                if bank.execute(query, (Jsonb(child_keys),)).fetchone()['missing']:
+                missing = False
+                for offset in range(0, len(child_keys), PROBE_PAGE_KEYS):
+                    if bank.execute(query, (Jsonb(child_keys[offset:offset + PROBE_PAGE_KEYS]),)).fetchone()['missing']:
+                        missing = True
+                        break
+                if missing:
                     required.append(r)
                     continue
             keys = list(self.parent_keys[r['oid']].values())
@@ -160,8 +160,10 @@ class Impact:
                 sql.Identifier(r['child_schema'], r['child_table']),
                 sql.Identifier(r['parent_schema'], r['parent_table']),
                 sql.Identifier(r['parent_columns'][0]), sql.Identifier(r['child_columns'][0]))
-            if bank.execute(query, (Jsonb(keys),)).fetchone()['referenced']:
-                required.append(r)
+            for offset in range(0, len(keys), PROBE_PAGE_KEYS):
+                if bank.execute(query, (Jsonb(keys[offset:offset + PROBE_PAGE_KEYS]),)).fetchone()['referenced']:
+                    required.append(r)
+                    break
         return required
 
 
