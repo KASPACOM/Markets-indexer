@@ -104,6 +104,11 @@ async fn affected(conn: &mut sqlx::PgConnection, raw: &Value) -> Result<Value> {
             families.insert(format!("\\x{}", hex::encode(hex::decode(family)?)));
         }
     }
+    let mut hydrated = body.clone();
+    shadow_funding::hydrate(conn, &mut hydrated, None).await?;
+    if let Some((inputs, _)) = shadow_history_inputs::collect(conn, &mut hydrated).await? {
+        families.extend(inputs.values().map(|p| format!("\\x{}", hex::encode(&p.family))));
+    }
     let mut metadata = Vec::new();
     for family in families {
         let row: Option<Value> =
@@ -147,7 +152,7 @@ impl PgPersister {
         }
         // Bound before looking up parents or running decoder classification.
         let snapshot = affected(&mut tx, &raw).await?;
-        let evidence = self.preview_shadow_identity_repair_in(&mut tx, &id).await?;
+        let evidence = self.preview_shadow_identity_repair_in(&mut tx, &id, true).await?;
         let Some(mut evidence) = evidence else {
             return Ok(None);
         };
@@ -272,7 +277,7 @@ impl PgPersister {
             "history evidence changed: affected state"
         );
         let mut checked = self
-            .preview_shadow_identity_repair_in(tx, &hex::encode(&id))
+            .preview_shadow_identity_repair_in(tx, &hex::encode(&id), true)
             .await?;
         if let Some(ref mut proof) = checked {
             proof["evidence"]["spentOutputs"] = snapshot["spentOutputs"].clone();
