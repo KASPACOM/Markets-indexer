@@ -465,3 +465,24 @@ async fn dense_plain_oversized_single_body_uses_scalar_without_advancing(pool: P
     writer.apply_shadow_step(e, p, 0).await.unwrap();
     assert_eq!(progress(&pool, p).await, (1, 1, 1));
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn dense_plain_batch_bytes_stop_before_the_next_body(pool: PgPool) {
+    block(&pool).await;
+    let mut bodies = Vec::new();
+    for n in 1..=3 {
+        let mut tx = body(n);
+        while serde_json::to_vec(&tx).unwrap().len() < 96 * 1024 {
+            let mut output = tx.outputs[0].clone();
+            output.index = tx.outputs.len() as u64;
+            tx.outputs.push(output);
+        }
+        assert!(serde_json::to_vec(&tx).unwrap().len() < 100 * 1024);
+        bodies.push(tx);
+    }
+    let (writer, e, p) = setup(&pool, &bodies).await;
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 2);
+    assert_eq!(progress(&pool, p).await, (2, 2, 2));
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 2).await.unwrap(), 1);
+    assert_eq!(progress(&pool, p).await, (3, 3, 3));
+}

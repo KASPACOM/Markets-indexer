@@ -164,3 +164,73 @@ fn conflict_visitor_stops_at_first_matching_spooled_step() {
     assert!(plan.any_step(|step| {visited+=1;assert_eq!(step["evidence"]["ordinal"],0);Ok(true)}).unwrap());
     assert_eq!(visited,1);
 }
+
+#[tokio::test]
+async fn work_budget_shrinks_rpc_prefix_and_resumes_at_complete_block() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Binary(bytes))) = socket.next().await {
+            let mut wire = bytes.as_slice();
+            let header = BorshReqHeader::<RpcApiOps, u64>::deserialize(&mut wire).unwrap();
+            let id = header.id.unwrap();
+            let op = header.op;
+            let reply = match op {
+                RpcApiOps::GetServerInfo => response(id, op, Serializable(info("testnet-10"))),
+                RpcApiOps::GetSinkBlueScore => response(id, op, Serializable(GetSinkBlueScoreResponse::new(100))),
+                RpcApiOps::GetVirtualChainFromBlock => {
+                    let r = Serializable::<GetVirtualChainFromBlockRequest>::try_from_slice(wire).unwrap().0;
+                    let start = (1..=3).find(|n| hash(*n) == r.start_hash).unwrap();
+                    response(id, op, Serializable(GetVirtualChainFromBlockResponse::new(
+                        vec![], (start+1..=3).map(hash).collect(),
+                        (start+1..=3).filter(|_| r.include_accepted_transaction_ids).map(|n| RpcAcceptedTransactionIds {
+                            accepting_block_hash: hash(n), accepted_transaction_ids: vec![hash(n+50)],
+                        }).collect(),
+                    )))
+                }
+                RpcApiOps::GetBlock => {
+                    let r = Serializable::<GetBlockRequest>::try_from_slice(wire).unwrap().0;
+                    let n = [1,2,3,12,13].into_iter().find(|n| hash(*n) == r.hash).unwrap();
+                    let mut b = block(n);
+                    if n == 2 || n == 3 {
+                        b.verbose_data.as_mut().unwrap().merge_set_blues_hashes = vec![hash(n+10)];
+                    }
+                    if n >= 12 && r.include_transactions {
+                        b.transactions.push(RpcTransaction {
+                            version: 1, inputs: vec![], outputs: vec![], lock_time: 0,
+                            subnetwork_id: Default::default(), gas: 0, payload: vec![0xab;150*1024],
+                            storage_mass: 0,
+                            verbose_data: Some(RpcTransactionVerboseData {
+                                transaction_id: hash(n+40), hash: hash(n+40), compute_mass: 1,
+                                block_hash: hash(n), block_time: 1000,
+                            }),
+                        });
+                    }
+                    response(id, op, Serializable(GetBlockResponse { block: b }))
+                }
+                _ => panic!("unexpected RPC"),
+            };
+            socket.send(Message::Binary(reply)).await.unwrap();
+        }
+    });
+    let anchor = ChainAnchor { network: "testnet-10".into(), block_hash: hash(1).to_string(), blue_score: 1 };
+    let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+    let mut hint = ShadowBatchHint::new(2).unwrap();
+    let first = source.prepare_adaptive(&anchor, 0, &mut hint).await.unwrap().unwrap();
+    assert_eq!(first.target.block_hash, hash(2).to_string());
+    assert_eq!(hint.next, 1);
+    let second = source.prepare_adaptive(&first.target, 0, &mut hint).await.unwrap().unwrap();
+    assert_eq!(second.target.block_hash, hash(3).to_string());
+    for (plan, id) in [(&first,52),(&second,53)] {
+        let steps = plan.steps.as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["kind"], "anchor");
+        assert_eq!(steps[1]["kind"], "apply");
+        assert_eq!(steps[1]["evidence"]["transaction_id"], hash(id).to_string());
+    }
+    assert!(source.prepare_adaptive(&second.target,0,&mut hint).await.unwrap().is_none());
+    drop(source);
+    task.await.unwrap();
+}
