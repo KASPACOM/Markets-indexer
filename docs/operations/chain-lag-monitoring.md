@@ -1,5 +1,7 @@
 # DEV chain lag monitoring
 
+Rollout prerequisites: this documentation is part 1 of a stack. The probe and deployment files are provided by [PR #197](https://github.com/KASPACOM/Markets-indexer/pull/197), and regression tests by [PR #198](https://github.com/KASPACOM/Markets-indexer/pull/198). Installation and qualification below require both implementations in the checkout. Alert activation also requires [Argo PR #557](https://github.com/KASPACOM/argo-cd/pull/557).
+
 `sourceAgeSeconds` measures the time since a node validation. It does not measure chain lag. The read-only `scripts/hetzner/chain_lag.py` probe compares canonical and published checkpoint block timestamps with the TN10 source database's latest accepted block timestamp. It also exports the score distance from the synced node head. The source database must be synced, within 100 score steps of the node, and have accepted a block within 60 seconds; otherwise measurement fails explicitly.
 
 The probe reads PostgreSQL through local Docker/psql in a read-only repeatable-read transaction with a three-second statement timeout and one-second lock timeout. It requires no new database credentials and makes no service-control decisions. A failed sample atomically replaces previous values with `markets_lag_probe_success 0`; a stopped probe is detected from its checked-at timestamp. It never substitutes zero lag for unknown lag.
