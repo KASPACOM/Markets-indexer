@@ -126,11 +126,6 @@ async fn scoped_history_rejects_incomplete_or_conflicting_input_proofs(pool: PgP
             "unsafe case {case}"
         );
     }
-    sqlx::query("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001')").execute(pool).await.unwrap();
-    sqlx::query("UPDATE shadow_v2.control SET seed_manifest='{\"decoder_revision\":\"fixture\"}'")
-        .execute(pool)
-        .await
-        .unwrap();
     for sql in [
         "UPDATE blocks SET is_chain_block=false",
         "UPDATE covenant_utxos SET status='spent' WHERE vout=0",
@@ -218,6 +213,11 @@ async fn prepare_scoped_fixture(pool: &PgPool) -> (PgPersister, i64) {
     sqlx::query("SELECT shadow_v2.release($1,$2)")
         .bind(epoch)
         .bind(plan)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000001')").execute(pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET seed_manifest='{\"decoder_revision\":\"fixture\"}'")
         .execute(pool)
         .await
         .unwrap();
