@@ -1764,17 +1764,31 @@ async fn missing_covenant_history_fixture(pool: &PgPool) -> (PgPersister,i64,i64
 
 #[sqlx::test(migrations = "./migrations")]
 async fn history_accepted_spend_uses_parent_proof_without_inventing_parent_state(pool:PgPool) {
+    historical_input_case(pool, None).await;
+}
+
+async fn historical_input_case(pool:PgPool, fee_case: Option<&str>) {
     let (writer,job,lease,sequence,child)=missing_covenant_history_fixture(&pool).await;
     let (proof,affected,epoch)=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().expect("cached covenant parent is sufficient for existing generic family input");
     assert_eq!(proof["evidence"]["covenantParents"].as_array().unwrap().len(),1);
     sqlx::query("SELECT shadow_v2.history_prepared($1,$2,'fixture',$3,$4,$5)").bind(job).bind(lease).bind(proof).bind(affected).bind(epoch).execute(&pool).await.unwrap();
+    if let Some(case) = fee_case { install_history_fee_fixture(&pool, &child, case).await; }
     let before=independent_history_state(&pool).await;
+    if matches!(fee_case, Some("amount" | "market" | "action" | "party")) {
+        let mut tx=pool.begin().await.unwrap();
+        let error=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap_err();
+        assert!(format!("{error:#}").contains("fee owner trade"), "{error:#}");
+        tx.rollback().await.unwrap();assert_eq!(before,independent_history_state(&pool).await);return;
+    }
     for commit in [false,true] {
         let mut tx=pool.begin().await.unwrap();
         let (epoch,plan)=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap().unwrap();
         writer.finish_history_job_in(&mut tx,job,epoch,plan).await.unwrap();
         if commit {tx.commit().await.unwrap();verify_history_serving_delta(&pool,plan).await;}
         else {tx.rollback().await.unwrap();assert_eq!(before,independent_history_state(&pool).await);}
+    }
+    if fee_case.is_some() {
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM kcc20_fee_owner_trades").fetch_one(&pool).await.unwrap(),2);
     }
     let parent=hex::decode(&child.inputs[0].previous_outpoint_hash).unwrap();
     let invented:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM covenant_utxos WHERE txid=$1),(SELECT count(*) FROM covenant_actions WHERE txid=$1),(SELECT count(*) FROM shadow_v2.acceptance_events WHERE txid=$1)").bind(parent).fetch_one(&pool).await.unwrap();
@@ -1804,5 +1818,91 @@ async fn history_covenant_parent_does_not_override_removed_child_acceptance(pool
     let (writer,_,_,sequence,child)=missing_covenant_history_fixture(&pool).await;
     sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,block_hash) SELECT max(id),100,'removed',$1 FROM shadow_v2.plans")
         .bind(hex::decode(child.accepting_block_hash.unwrap()).unwrap()).execute(&pool).await.unwrap();
+    assert!(writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().is_none());
+}
+
+
+// Synthetic authenticated action projection injected into a real guarded history
+// transaction. Exercise the audit, rollback and serving-copy path, not signatures.
+async fn install_history_fee_fixture(pool:&PgPool, child:&RestTransaction, variant:&str) {
+    let args=json!({"feePolicyVersion":"1","feePolicy":{},"feeTrades":[{
+        "canonicalTokenId":"33".repeat(32),"side":"buy","maker":"11".repeat(32),
+        "taker":"22".repeat(32),"makerScheme":0,"takerScheme":0,"amount":"5",
+        "unitPriceSompi":"100","priceSompi":"500","inputIndex":0,"buyerOutputIndex":0,
+        "orderId":format!("{}:{}",child.inputs[0].previous_outpoint_hash,child.inputs[0].previous_outpoint_index)
+    }]});
+    let rows=include_str!("../src/persist/queries/fee_owner_trade_rows.sql")
+        .replace("$1","NEW.covenant_id").replace("$2","NEW.txid").replace("$3","NEW.block_hash")
+        .replace("$4","(NEW.inputs->'previousOutpoint'->>'hash')")
+        .replace("$5","(NEW.inputs->'previousOutpoint'->>'index')");
+    let tamper=match variant {
+        "amount" => "UPDATE kcc20_fee_owner_trades SET amount='999';",
+        "market" => "UPDATE kcc20_fee_owner_trades SET market_id=repeat('ff',32);",
+        "action" => "UPDATE covenant_actions SET entrypoint='cancelAsk' WHERE id=NEW.id;",
+        "party" => "UPDATE kcc20_fee_owner_trades SET owner=repeat('ff',32) WHERE party='maker';",
+        _ => "",
+    };
+    // Run after output insertion (continuation already exists for the wrong-action
+    // negative), without relying on asynchronous projection workers.
+    let sql=format!("CREATE FUNCTION history_fee_fixture() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+        UPDATE covenant_actions SET entrypoint='buyAsks',decoded_args='{args}'::jsonb WHERE id=NEW.id; \
+        INSERT INTO kcc20_fee_owner_trades {rows}; {tamper} RETURN NULL; END $$; \
+        CREATE TRIGGER history_fee_fixture AFTER INSERT ON covenant_actions FOR EACH ROW \
+        WHEN (NEW.action='spend') EXECUTE FUNCTION history_fee_fixture()");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_fee_owner_rows_match_source_and_survive_serving_replay(pool:PgPool) { historical_input_case(pool,Some("valid")).await; }
+#[sqlx::test(migrations = "./migrations")]
+async fn history_fee_owner_wrong_amount_rolls_back(pool:PgPool) { historical_input_case(pool,Some("amount")).await; }
+#[sqlx::test(migrations = "./migrations")]
+async fn history_fee_owner_wrong_market_rolls_back(pool:PgPool) { historical_input_case(pool,Some("market")).await; }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_covenant_input_wrong_opening_rejected(pool:PgPool) {
+    let (writer,_,_,sequence,_)=missing_covenant_history_fixture(&pool).await;
+    let mut tx=pool.begin().await.unwrap();
+    // Corrupt only disposable source evidence, retaining its original parent.
+    sqlx::query("SET LOCAL session_replication_role=replica").execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE indexer_deferred_decodes SET raw_transaction=jsonb_set(raw_transaction,'{inputs,0,signature_script}','\"0151\"'::jsonb) WHERE sequence=$1").bind(sequence).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let error=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("opening mismatch"),"{error:#}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_fee_owner_wrong_source_action_rolls_back(pool:PgPool) { historical_input_case(pool,Some("action")).await; }
+#[sqlx::test(migrations = "./migrations")]
+async fn history_fee_owner_wrong_party_owner_rolls_back(pool:PgPool) { historical_input_case(pool,Some("party")).await; }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_virtual_family_change_after_preparation_rejects(pool:PgPool) {
+    let (writer,job,lease,sequence,_)=missing_covenant_history_fixture(&pool).await;
+    let (proof,affected,epoch)=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().unwrap();
+    sqlx::query("SELECT shadow_v2.history_prepared($1,$2,'fixture',$3,$4,$5)").bind(job).bind(lease).bind(proof).bind(affected).bind(epoch).execute(&pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica").execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE covenants SET address='changed'").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let before=independent_history_state(&pool).await;
+    let mut tx=pool.begin().await.unwrap();
+    let error=writer.apply_history_job_in(&mut tx,job,"writer").await.unwrap_err();
+    assert!(format!("{error:#}").contains("affected state"),"{error:#}");
+    tx.rollback().await.unwrap();assert_eq!(before,independent_history_state(&pool).await);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn history_virtual_only_family_still_waits_for_prior_obligation(pool:PgPool) {
+    let (writer,_,_,sequence,child)=missing_covenant_history_fixture(&pool).await;
+    let mut tx=pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica").execute(&mut *tx).await.unwrap();
+    let family:Vec<u8>=sqlx::query_scalar("SELECT covenant_id FROM covenants LIMIT 1").fetch_one(&mut *tx).await.unwrap();
+    let mut raw=json!(child);raw["outputs"]=json!([]);
+    // Full burn: the parent family is absent from both stored UTXOs and outputs.
+    sqlx::query("UPDATE indexer_deferred_decodes SET raw_transaction=$2,covenant_ids=ARRAY[]::bytea[] WHERE sequence=$1").bind(sequence).bind(raw).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO indexer_deferred_decodes(sequence,txid,block_hash,blue_score,status,reason,raw_transaction,covenant_ids) SELECT $1-1,decode(repeat('ff',32),'hex'),block_hash,blue_score,'pending','identity_dependency:earlier','{}',ARRAY[$2::bytea] FROM indexer_deferred_decodes WHERE sequence=$1")
+        .bind(sequence).bind(family).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
     assert!(writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().is_none());
 }
