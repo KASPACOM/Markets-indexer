@@ -35,4 +35,3 @@ BEGIN
   ORDER BY q.next_attempt_at,q.id LIMIT least(p_limit,available) FOR UPDATE OF q SKIP LOCKED)
  RETURNING j.*;
 END $$;
-

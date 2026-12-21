@@ -122,7 +122,7 @@ pub(super) async fn annotate(
         WHERE (kcc20_fee_owner_trades.owner,kcc20_fee_owner_trades.owner_scheme,kcc20_fee_owner_trades.address,kcc20_fee_owner_trades.txid_hex,kcc20_fee_owner_trades.block_time_ms,kcc20_fee_owner_trades.canonical_token_id,kcc20_fee_owner_trades.market_id,kcc20_fee_owner_trades.amount,kcc20_fee_owner_trades.direction,kcc20_fee_owner_trades.entrypoint,kcc20_fee_owner_trades.input_outpoints,kcc20_fee_owner_trades.output_outpoints)
           IS DISTINCT FROM (EXCLUDED.owner,EXCLUDED.owner_scheme,EXCLUDED.address,EXCLUDED.txid_hex,EXCLUDED.block_time_ms,EXCLUDED.canonical_token_id,EXCLUDED.market_id,EXCLUDED.amount,EXCLUDED.direction,EXCLUDED.entrypoint,EXCLUDED.input_outpoints,EXCLUDED.output_outpoints)
         "#, include_str!("queries/fee_owner_trade_rows.sql"));
-    let owners = sqlx::query(&owner_sql).bind(market).bind(hex::decode(&tx.transaction_id)?).bind(block)
+    let owners = sqlx::query(sqlx::AssertSqlSafe(owner_sql)).bind(market).bind(hex::decode(&tx.transaction_id)?).bind(block)
         .bind(&source.previous_outpoint_hash).bind(&source.previous_outpoint_index)
         .execute(&mut *conn).await.context("persist fee trade owner history")?.rows_affected();
     Ok(changed > 0 || owners > 0)
@@ -198,7 +198,7 @@ pub(super) async fn historical_owner_row(
     if row["market_id"] != hex::encode(&market) { return Ok(false); }
     let query = format!("SELECT to_jsonb(r) FROM ({}) r WHERE source_action_id=$6 AND fill_index=$7 AND party=$8",
         include_str!("queries/fee_owner_trade_rows.sql"));
-    let expected: Option<Value> = sqlx::query_scalar(&query)
+    let expected: Option<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .bind(market).bind(hex::decode(&body.transaction_id)?)
         .bind(hex::decode(body.accepting_block_hash.as_deref().unwrap())?).bind(parent).bind(vout)
         .bind(row["source_action_id"].as_i64().unwrap())
