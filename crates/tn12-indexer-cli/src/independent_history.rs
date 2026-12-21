@@ -178,7 +178,29 @@ pub async fn apply_one(
     endpoint: &str,
     admission: &mut Admission,
 ) -> Result<bool> {
-    if admission.pending.is_none() {
+    // A dense canonical window can outlive a previously completed source check.
+    // Refresh it at this boundary instead of losing another entire live window.
+    let mut ready = None;
+    if admission
+        .pending
+        .as_ref()
+        .is_some_and(|task| task.is_finished())
+    {
+        let checked = admission.pending.take().unwrap().await?;
+        if checked
+            .1
+            .as_ref()
+            .is_ok_and(|at| at.elapsed() > Duration::from_secs(3))
+        {
+            tracing::info!(
+                job = checked.0,
+                "history source observation expired during canonical work; refreshing at boundary"
+            );
+        } else {
+            ready = Some(checked);
+        }
+    }
+    if ready.is_none() && admission.pending.is_none() {
         let job: Option<(i64,Value)> = sqlx::query_as("SELECT j.id,j.evidence FROM shadow_v2.history_jobs j CROSS JOIN shadow_v2.history_control c CROSS JOIN shadow_v2.control w WHERE j.state='prepared' AND c.mode='apply' AND (c.last_commit_at IS NULL OR c.last_commit_at<clock_timestamp()-interval '1 second') AND w.active_plan IS NULL AND NOT EXISTS(SELECT 1 FROM shadow_v2.tx_sync_requests WHERE expires_at>clock_timestamp()) AND j.decoder_revision=$1 ORDER BY j.prepared_at,j.id LIMIT 1")
         .bind(shadow::repair_decoder_revision()).fetch_optional(pool).await?;
         let Some((id, evidence)) = job else {
@@ -187,6 +209,7 @@ pub async fn apply_one(
         let endpoint = endpoint.to_owned();
         let network = network.to_owned();
         admission.pending = Some(tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let checked: Result<std::time::Instant> = async {
                 let body: tn12_indexer_core::RestTransaction =
                     serde_json::from_value(evidence["evidence"]["body"].clone())?;
@@ -197,9 +220,20 @@ pub async fn apply_one(
                 // receipt and canonical block, rechecked under writer ownership.
                 // Requiring old headers here deadlocks repair after node pruning.
                 // Current outputs still require fresh independent node evidence.
-                let spent: Vec<u64> = evidence["evidence"]["spentOutputs"].as_array()
-                    .map(|values| values.iter().map(|v| v["vout"].as_u64().context("history spent output index missing")).collect::<Result<Vec<_>>>())
-                    .transpose()?.unwrap_or_default();
+                let spent: Vec<u64> = evidence["evidence"]["spentOutputs"]
+                    .as_array()
+                    .map(|values| {
+                        values
+                            .iter()
+                            .map(|v| {
+                                v["vout"]
+                                    .as_u64()
+                                    .context("history spent output index missing")
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
                 source
                     .verify_history_outputs_with_spends(&body, &spent)
                     .await
@@ -207,18 +241,24 @@ pub async fn apply_one(
                 Ok(std::time::Instant::now())
             }
             .await;
+            tracing::info!(job=id,elapsed_ms=started.elapsed().as_millis() as u64,success=checked.is_ok(),"history source validation finished");
             (id, checked)
         }));
-        return Ok(false);
     }
-    if !admission
-        .pending
-        .as_ref()
-        .is_some_and(|task| task.is_finished())
-    {
-        return Ok(false);
+    if ready.is_none() {
+        // This is a soft scheduling yield, not cancellation of the source task
+        // or a timeout around persistence. No DB transaction/lease is held here.
+        let completed = tokio::select! {
+            result = admission.pending.as_mut().unwrap() => Some(result),
+            _ = tokio::time::sleep(Duration::from_millis(250)) => None,
+        };
+        let Some(completed) = completed else {
+            return Ok(false);
+        };
+        admission.pending.take();
+        ready = Some(completed?);
     }
-    let (id, checked) = admission.pending.take().unwrap().await?;
+    let (id, checked) = ready.unwrap();
     let result: Result<bool> = async {
         let observed = checked?;
         if observed.elapsed() > Duration::from_secs(3) {

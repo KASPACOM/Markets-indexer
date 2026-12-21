@@ -31,7 +31,8 @@ impl Scope {
 }
 
 /// First version deliberately admits only all-indexed P2SH inputs and native
-/// continuation outputs. Ordinary funding hydration retains its existing path.
+/// continuation outputs plus unbound P2PK change. Ordinary funding hydration
+/// retains its existing path.
 /// Call again during canonical admission; a prepared marker is never a proof.
 pub(super) async fn qualify(
     conn: &mut sqlx::PgConnection,
@@ -123,14 +124,22 @@ pub(super) async fn qualify(
     }
     let mut output_indexes = HashSet::new();
     for output in &body.outputs {
-        let Some(id) = output.canonical_covenant_id() else {
+        let script = hex::decode(&output.script_public_key)?;
+        if !output_indexes.insert(output.index) || i64::try_from(output.amount).is_err() {
             return Ok(None);
-        };
-        if !families.contains(&hex::decode(id)?)
-            || !output_indexes.insert(output.index)
-            || p2sh_script_hash(&hex::decode(&output.script_public_key)?).is_none()
-            || i64::try_from(output.amount).is_err()
+        }
+        if let Some(id) = output.canonical_covenant_id() {
+            if !families.contains(&hex::decode(id)?) || p2sh_script_hash(&script).is_none() {
+                return Ok(None);
+            }
+        } else if output.covenant.is_some()
+            || output.covenant_id.is_some()
+            || script.len() != 34
+            || script[0] != 0x20
+            || script[33] != 0xac
         {
+            // Only ordinary unbound P2PK change has no new covenant identity.
+            // Unknown scripts and malformed/native bindings remain ineligible.
             return Ok(None);
         }
     }

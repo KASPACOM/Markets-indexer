@@ -148,3 +148,7 @@ are not established by this proof.
 History admits fee-owner trade rows only when they exactly match the normal
 projection of the repaired transaction's authenticated trade action. Deletes,
 unrelated actions and changed derived values reject the whole transaction.
+
+A history boundary gives source validation up to 250 ms of scheduling time before yielding to live work. The pending check is retained when it takes longer. A completed check that expired during a dense canonical window is refreshed at the same boundary. This does not extend the three-second evidence lifetime or place a timeout around a commit. Slow source checks can still delay history and must remain visible.
+
+Independent input-scope recovery permits ordinary unbound P2PK KAS change alongside verified covenant continuation outputs. Every input still requires retained canonical covenant state. Unknown output scripts or covenant bindings on P2PK outputs do not qualify.
