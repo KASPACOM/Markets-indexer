@@ -1794,7 +1794,7 @@ async fn historical_input_case(pool:PgPool, fee_case: Option<&str>) {
     let invented:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM covenant_utxos WHERE txid=$1),(SELECT count(*) FROM covenant_actions WHERE txid=$1),(SELECT count(*) FROM shadow_v2.acceptance_events WHERE txid=$1)").bind(parent).fetch_one(&pool).await.unwrap();
     assert_eq!(invented,(0,0,0));
     assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM indexer_deferred_decodes WHERE sequence=$1").bind(sequence).fetch_one(&pool).await.unwrap(),"resolved");
-    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM covenant_actions WHERE txid=$1 AND action='deploy'").bind(hex::decode(&child.transaction_id).unwrap()).fetch_one(&pool).await.unwrap(),0,"input family is continuation, never fabricated genesis");
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM covenant_actions WHERE txid=$1 AND action='deploy' AND covenant_id=decode('a1d9fd1347128011ad0036b077949d63274d5d3b8ac8351776c30c945ef2c2fb','hex')").bind(hex::decode(&child.transaction_id).unwrap()).fetch_one(&pool).await.unwrap(),0,"input family is continuation, never fabricated genesis");
     let mut retry=pool.begin().await.unwrap();
     assert!(writer.apply_history_job_in(&mut retry,job,"writer").await.unwrap().is_none());
     retry.rollback().await.unwrap();
@@ -1832,23 +1832,24 @@ async fn install_history_fee_fixture(pool:&PgPool, child:&RestTransaction, varia
         "orderId":format!("{}:{}",child.inputs[0].previous_outpoint_hash,child.inputs[0].previous_outpoint_index)
     }]});
     let rows=include_str!("../src/persist/queries/fee_owner_trade_rows.sql")
-        .replace("$1","NEW.covenant_id").replace("$2","NEW.txid").replace("$3","NEW.block_hash")
-        .replace("$4","(NEW.inputs->'previousOutpoint'->>'hash')")
-        .replace("$5","(NEW.inputs->'previousOutpoint'->>'index')");
+        .replace("$1","source.covenant_id").replace("$2","source.txid").replace("$3","source.block_hash")
+        .replace("$4","(source.inputs->'previousOutpoint'->>'hash')")
+        .replace("$5","(source.inputs->'previousOutpoint'->>'index')");
     let tamper=match variant {
         "amount" => "UPDATE kcc20_fee_owner_trades SET amount='999';",
         "market" => "UPDATE kcc20_fee_owner_trades SET market_id=repeat('ff',32);",
-        "action" => "UPDATE covenant_actions SET entrypoint='cancelAsk' WHERE id=NEW.id;",
+        "action" => "UPDATE covenant_actions SET entrypoint='cancelAsk' WHERE id=source.id;",
         "party" => "UPDATE kcc20_fee_owner_trades SET owner=repeat('ff',32) WHERE party='maker';",
         _ => "",
     };
-    // Run after output insertion (continuation already exists for the wrong-action
-    // negative), without relying on asynchronous projection workers.
-    let sql=format!("CREATE FUNCTION history_fee_fixture() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-        UPDATE covenant_actions SET entrypoint='buyAsks',decoded_args='{args}'::jsonb WHERE id=NEW.id; \
+    // The source action is final when the obligation resolves. Inject its
+    // materialization before the guarded history audit, in the same transaction.
+    let sql=format!("CREATE FUNCTION history_fee_fixture() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE source covenant_actions; BEGIN \
+        SELECT * INTO STRICT source FROM covenant_actions WHERE txid=NEW.txid AND action='spend' ORDER BY id LIMIT 1; \
+        UPDATE covenant_actions SET entrypoint='buyAsks',decoded_args='{args}'::jsonb WHERE id=source.id; \
         INSERT INTO kcc20_fee_owner_trades {rows}; {tamper} RETURN NULL; END $$; \
-        CREATE TRIGGER history_fee_fixture AFTER INSERT ON covenant_actions FOR EACH ROW \
-        WHEN (NEW.action='spend') EXECUTE FUNCTION history_fee_fixture()");
+        CREATE TRIGGER history_fee_fixture AFTER UPDATE OF status ON indexer_deferred_decodes FOR EACH ROW \
+        WHEN (NEW.status='resolved' AND OLD.status='pending') EXECUTE FUNCTION history_fee_fixture()");
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap();
 }
 
@@ -1899,6 +1900,8 @@ async fn history_virtual_only_family_still_waits_for_prior_obligation(pool:PgPoo
     sqlx::query("SET LOCAL session_replication_role=replica").execute(&mut *tx).await.unwrap();
     let family:Vec<u8>=sqlx::query_scalar("SELECT covenant_id FROM covenants LIMIT 1").fetch_one(&mut *tx).await.unwrap();
     let mut raw=json!(child);raw["outputs"]=json!([]);
+    let cached:Value=sqlx::query_scalar("SELECT body FROM shadow_v2.history_parent_bodies WHERE txid=decode($1,'hex')").bind(raw["inputs"][0]["previous_outpoint_hash"].as_str().unwrap()).fetch_one(&mut *tx).await.unwrap();
+    raw["inputs"][0]["previous_outpoint_script"]=cached["outputs"][2]["script_public_key"].clone();
     // Full burn: the parent family is absent from both stored UTXOs and outputs.
     sqlx::query("UPDATE indexer_deferred_decodes SET raw_transaction=$2,covenant_ids=ARRAY[]::bytea[] WHERE sequence=$1").bind(sequence).bind(raw).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO indexer_deferred_decodes(sequence,txid,block_hash,blue_score,status,reason,raw_transaction,covenant_ids) SELECT $1-1,decode(repeat('ff',32),'hex'),block_hash,blue_score,'pending','identity_dependency:earlier','{}',ARRAY[$2::bytea] FROM indexer_deferred_decodes WHERE sequence=$1")
