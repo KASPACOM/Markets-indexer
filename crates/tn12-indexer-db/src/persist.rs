@@ -14,6 +14,8 @@ mod shadow_history;
 mod shadow_history_inputs;
 mod shadow_history_spends;
 mod shadow_history_scope;
+#[cfg(test)]
+mod shadow_history_scope_tests;
 pub mod genesis;
 pub mod identity;
 
