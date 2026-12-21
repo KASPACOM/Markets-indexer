@@ -193,6 +193,11 @@ pub struct RestClient {
 }
 
 impl RestClient {
+    /// Only an explicit transaction 404 is evidence of source absence.
+    pub fn is_missing_transaction(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<MissingTransaction>().is_some()
+    }
+
     /// Orphan headers may never reach REST. Only recovery may use the owned
     /// synced node for this immutable identity/canonicality evidence; REST
     /// transaction windows and acceptance-set completeness remain mandatory.

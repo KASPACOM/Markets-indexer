@@ -111,6 +111,11 @@ async fn prepared_fixture_with_reference(pool: &PgPool, reference: Option<(Strin
     prepared_fixture_with_input_count(pool, reference, 1).await
 }
 
+// The parent-retry fixture needs a second, locally retained input.
+async fn prepared_fixture_with_extra_input(pool: &PgPool, reference: Option<(String,String)>, extra_input: bool) -> (PgPersister, i64) {
+    prepared_fixture_with_input_count(pool, reference, if extra_input { 2 } else { 1 }).await
+}
+
 async fn prepared_fixture_with_input_count(pool: &PgPool, reference: Option<(String,String)>, count: usize) -> (PgPersister, i64) {
     prepared_fixture_with_layout(pool, reference, count, false).await
 }
@@ -364,7 +369,10 @@ pub(crate) async fn claim_preparation_fixture(pool: &PgPool) -> (PgPersister, (i
     claim_preparation_fixture_with_reference(pool,None).await
 }
 pub(crate) async fn claim_preparation_fixture_with_reference(pool: &PgPool,reference:Option<(String,String)>) -> (PgPersister,(i64,i64,i64,String)) {
-    let (writer, id) = prepared_fixture_with_reference(pool,reference).await;
+    claim_preparation_fixture_with_extra_input(pool,reference,false).await
+}
+pub(crate) async fn claim_preparation_fixture_with_extra_input(pool: &PgPool,reference:Option<(String,String)>,extra_input:bool) -> (PgPersister,(i64,i64,i64,String)) {
+    let (writer, id) = prepared_fixture_with_extra_input(pool,reference,extra_input).await;
     sqlx::query("UPDATE shadow_v2.history_jobs SET state='pending',evidence=NULL,affected=NULL,lease_owner=NULL,lease_until=NULL WHERE id=$1")
         .bind(id).execute(pool).await.unwrap();
     let job = sqlx::query_as("SELECT id,lease_epoch,obligation_sequence,decoder_revision FROM shadow_v2.history_claim('pace',1)")
