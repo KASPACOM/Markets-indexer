@@ -212,6 +212,17 @@ async fn main() -> Result<()> {
             sqlx::query("CREATE INDEX CONCURRENTLY IF NOT EXISTS history_pending_inputs ON public.indexer_deferred_decodes USING gin ((lower((raw_transaction->'inputs')::text)::jsonb) jsonb_path_ops) WHERE status='pending'").execute(&pool).await?;
             let valid: bool=sqlx::query_scalar("SELECT indisvalid FROM pg_index WHERE indexrelid='public.history_pending_inputs'::regclass").fetch_one(&pool).await?;
             ensure!(valid,"history dependency index is invalid; inspect failed concurrent build before rollout");
+            // The fixed migration contains only three independent index DDL statements.
+            // Build each outside a transaction so canonical writes can continue.
+            for statement in include_str!("../../tn12-indexer-db/shadow-migrations/022_active_utxo_invariant_indexes.sql")
+                .split(';').map(str::trim).filter(|s| !s.is_empty())
+            {
+                let concurrent = statement.replacen("CREATE INDEX IF NOT EXISTS", "CREATE INDEX CONCURRENTLY IF NOT EXISTS", 1);
+                sqlx::query(&concurrent).execute(&pool).await?;
+            }
+            let invariant_indexes_valid: bool = sqlx::query_scalar("SELECT count(*)=3 AND coalesce(bool_and(i.indisvalid AND i.indisready),false) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relnamespace='public'::regnamespace AND c.relname IN ('covenant_utxos_inconsistent_active_spend_idx','blocks_noncanonical_hash_idx','covenant_utxos_active_created_block_idx')")
+                .fetch_one(&pool).await?;
+            ensure!(invariant_indexes_valid,"active UTXO invariant index is invalid; inspect concurrent build before rollout");
             let mut tx=pool.begin().await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/012_independent_history.sql")).execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/014_history_ready_claim.sql")).execute(&mut *tx).await?;
@@ -885,7 +896,7 @@ async fn apply_plan_with_sync_mode(
             .bind(plan)
             .execute(&mut *tx)
             .await?;
-        let inconsistent:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM covenant_utxos u JOIN blocks b ON b.hash=u.created_block WHERE u.status='active' AND (u.spent_block IS NOT NULL OR u.spent_by_txid IS NOT NULL OR NOT b.is_chain_block))")
+        let inconsistent:bool=sqlx::query_scalar(include_str!("../../tn12-indexer-db/src/queries/active_utxo_invariants.sql"))
             .fetch_one(&mut *tx).await?;
         ensure!(!inconsistent, "active UTXO invariants failed");
         direct_sync::verify_for_publication(&mut tx,network,endpoint,plan).await?;
