@@ -155,7 +155,11 @@ async fn history_scope_cannot_be_reused_for_another_body(pool: PgPool) {
 }
 
 async fn prepare_scoped_fixture(pool: &PgPool) -> (PgPersister, i64) {
-    let body = fixture(pool).await;
+    prepare_scoped_fixture_with_change(pool, false).await
+}
+async fn prepare_scoped_fixture_with_change(pool: &PgPool, change: bool) -> (PgPersister, i64) {
+    let mut body = fixture(pool).await;
+    if change { add_plain_change(&mut body); }
     sqlx::query("INSERT INTO indexer_deferred_decodes(txid,block_hash,blue_score,status,reason,raw_transaction,covenant_ids) VALUES($1,$2,1,'pending','identity_dependency:missing','{}',ARRAY[$3])")
         .bind(vec![9u8;32]).bind(vec![1u8;32]).bind(vec![3u8;32]).execute(pool).await.unwrap();
     sqlx::raw_sql(crate::shadow::MIGRATION)
@@ -276,7 +280,14 @@ async fn prepare_scoped_fixture(pool: &PgPool) -> (PgPersister, i64) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn scoped_transfer_commits_once_while_missing_sibling_stays_unverified(pool: PgPool) {
-    let (writer, job) = prepare_scoped_fixture(&pool).await;
+    scoped_commit_case(pool, false).await;
+}
+#[sqlx::test(migrations = "./migrations")]
+async fn scoped_transfer_with_plain_change_preserves_missing_obligations(pool: PgPool) {
+    scoped_commit_case(pool, true).await;
+}
+async fn scoped_commit_case(pool: PgPool, change: bool) {
+    let (writer, job) = prepare_scoped_fixture_with_change(&pool, change).await;
     let mut tx = pool.begin().await.unwrap();
     let (epoch, plan) = writer
         .apply_history_job_in(&mut tx, job, "scope-apply")
@@ -384,4 +395,32 @@ async fn one_invalid_input_family_disqualifies_the_whole_scoped_transfer(pool: P
             .unwrap()
             .is_none()
     );
+}
+
+fn add_plain_change(body: &mut RestTransaction) {
+    body.outputs[0].amount -= 1;
+    body.outputs.push(RestTxOutput {
+        index: 1,
+        amount: 1,
+        script_public_key: format!("20{}ac", "71".repeat(32)),
+        ..Default::default()
+    });
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn scoped_change_accepts_only_unbound_standard_p2pk(pool: PgPool) {
+    let mut body = fixture(&pool).await;
+    add_plain_change(&mut body);
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(shadow_history_scope::qualify(&mut conn, &body).await.unwrap().is_some());
+    for case in 0..4 {
+        let mut bad = body.clone();
+        match case {
+            0 => bad.outputs[1].covenant_id = Some(hex::encode([3u8;32])),
+            1 => bad.outputs[1].script_public_key = "51".into(),
+            2 => bad.outputs[1].script_public_key = format!("aa20{}87", "71".repeat(32)),
+            _ => bad.outputs[1].index = 0,
+        }
+        assert!(shadow_history_scope::qualify(&mut conn, &bad).await.unwrap().is_none(), "unsafe change {case}");
+    }
 }
