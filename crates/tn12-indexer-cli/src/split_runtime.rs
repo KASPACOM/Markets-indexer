@@ -329,7 +329,7 @@ pub(super) async fn apply_with_mode(
                 .await?;
         }
     }
-    let invalid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM covenant_utxos u JOIN blocks b ON b.hash=u.created_block WHERE u.status='active' AND (u.spent_block IS NOT NULL OR u.spent_by_txid IS NOT NULL OR NOT b.is_chain_block))")
+    let invalid: bool = sqlx::query_scalar(include_str!("../../tn12-indexer-db/src/queries/active_utxo_invariants.sql"))
         .fetch_one(&mut *tx).await?;
     ensure!(!invalid, "active UTXO invariants failed");
     sqlx::query("SELECT shadow_v2.consumer_done($1,$2,'ingestor')")
