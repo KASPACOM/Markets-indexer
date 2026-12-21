@@ -107,7 +107,7 @@ async fn indexed_three_input_transfer_ignores_only_family_overlap(pool: PgPool) 
 #[sqlx::test(migrations = "./migrations")]
 async fn scoped_history_rejects_incomplete_or_conflicting_input_proofs(pool: PgPool) {
     let original = fixture(&pool).await;
-    for case in 0..7 {
+    for case in 0..8 {
         let mut body = original.clone();
         match case {
             0 => body.inputs[0].previous_outpoint_index = "9".into(),
@@ -116,7 +116,8 @@ async fn scoped_history_rejects_incomplete_or_conflicting_input_proofs(pool: PgP
             3 => body.inputs[0].previous_outpoint_amount = Some(99),
             4 => body.inputs[0].previous_outpoint_script = Some("00".into()),
             5 => body.outputs[0].covenant_id = Some(hex::encode([4u8; 32])),
-            _ => body.outputs[0].covenant_id = None,
+            6 => body.outputs[0].covenant_id = None,
+            _ => body.version = 0,
         }
         assert!(
             shadow_history_scope::qualify(&mut pool.acquire().await.unwrap(), &body)
