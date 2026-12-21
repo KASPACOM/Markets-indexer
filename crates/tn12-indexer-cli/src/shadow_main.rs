@@ -218,7 +218,8 @@ async fn main() -> Result<()> {
                 .split(';').map(str::trim).filter(|s| !s.is_empty())
             {
                 let concurrent = statement.replacen("CREATE INDEX IF NOT EXISTS", "CREATE INDEX CONCURRENTLY IF NOT EXISTS", 1);
-                sqlx::query(&concurrent).execute(&pool).await?;
+                // Only compile-time checked-in DDL is transformed; no runtime input.
+                sqlx::query(sqlx::AssertSqlSafe(concurrent.as_str())).execute(&pool).await?;
             }
             let invariant_indexes_valid: bool = sqlx::query_scalar("SELECT count(*)=3 AND coalesce(bool_and(i.indisvalid AND i.indisready),false) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relnamespace='public'::regnamespace AND c.relname IN ('covenant_utxos_inconsistent_active_spend_idx','blocks_noncanonical_hash_idx','covenant_utxos_active_created_block_idx')")
                 .fetch_one(&pool).await?;

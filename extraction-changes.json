@@ -7,7 +7,7 @@
   "crates/tn12-indexer-api/src/shadow.rs": "fa6151ae1ca9386043d6baa1ff236f1fdeaa5008543382617a9322ad680de41b",
   "crates/tn12-indexer-api/src/shadow_contract_tests.rs": "02f940d3f802de1c259881bf6ebe14b5f4288e48e6097894173e576c34a641e3",
   "crates/tn12-indexer-cli/Cargo.toml": "3d84ac3b3cf96a793ef631f23b73054cdebe9fe1a5d116adccd9ce469f750b3e",
-  "crates/tn12-indexer-cli/src/shadow_main.rs": "de928ba4a218c5896709a351bb6c746bfff2c24f53020c5c21a1680bce88c509",
+  "crates/tn12-indexer-cli/src/shadow_main.rs": "df3e2c3148e097c2d61be0dd4275da63345c5f274742c813a9526a38082a3f55",
   "crates/tn12-indexer-cli/tests/shadow_replay.rs": "d6720caaac5fcfbbec25dfc22b31b49756a1ce07ec7c63d59dca23df4aec3549",
   "crates/tn12-indexer-core/Cargo.toml": "ba352c7f9d48d82d708f345ae2a2ffbc47db5a8ae0ce14534d811b729f4a871c",
   "crates/tn12-indexer-core/src/lib.rs": "9f84357d861c120f3fa377137a547798922b733695d369b1e950367e5eb9c5f1",
