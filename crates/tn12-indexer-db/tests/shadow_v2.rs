@@ -1743,13 +1743,14 @@ async fn missing_covenant_history_fixture(pool: &PgPool) -> (PgPersister,i64,i64
     let output=&parent.outputs[vout];
     let reveal=tn12_indexer_db::persist::extract_last_push(&hex::decode(&child.inputs[0].signature_script).unwrap()).unwrap();
     let registry=tn12_indexer_decoder::default_registry();
-    assert!(registry.find_for_reveal(&reveal).is_none(), "generic fixture matched {}", registry.find_for_reveal(&reveal).map(|d| d.name()).unwrap_or("none"));
-    for decoder in registry.iter() { assert!(decoder.unsupported_reveal_reason(&reveal).is_none(), "generic fixture rejected by {}: {:?}", decoder.name(),decoder.unsupported_reveal_reason(&reveal)); }
+    let decoder=registry.find_for_reveal(&reveal).expect("public fixture uses a supported token profile");
+    assert_eq!(decoder.name(), "KCC20");
+    let constructor=decoder.decode_constructor(&reveal).unwrap();
     let family=hex::decode(output.canonical_covenant_id().unwrap()).unwrap();
     let script=hex::decode(&output.script_public_key).unwrap();
     sqlx::query("INSERT INTO blocks(hash,blue_score,timestamp_ms,daa_score,parent_hashes,is_chain_block,indexed_at_ms) VALUES($1,1,1001,0,ARRAY[]::bytea[],true,1001)").bind(vec![55u8;32]).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO covenants(covenant_id,address,script_version,script_hash,genesis_txid,genesis_vout,genesis_block,created_at_ms,classification_kind,classification_status) VALUES($1,'fixture',0,$2,$3,0,$4,1001,'unknown','unmatched')")
-        .bind(family).bind(tn12_indexer_core::p2sh_script_hash(&script).unwrap().to_vec()).bind(vec![56u8;32]).bind(vec![55u8;32]).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO covenants(covenant_id,address,script_version,script_hash,genesis_txid,genesis_vout,genesis_block,created_at_ms,classification_kind,classification_status,template_name,constructor_args) VALUES($1,'fixture',0,$2,$3,0,$4,1001,'covenant','matched','KCC20',$5)")
+        .bind(family).bind(tn12_indexer_core::p2sh_script_hash(&script).unwrap().to_vec()).bind(vec![56u8;32]).bind(vec![55u8;32]).bind(constructor).execute(pool).await.unwrap();
     let (epoch,plan)=identity_plan(pool,&[child.clone()]).await;
     let writer=PgPersister::new(pool.clone());
     writer.apply_shadow_step(epoch,plan,0).await.unwrap();
@@ -1773,7 +1774,7 @@ async fn history_accepted_spend_uses_parent_proof_without_inventing_parent_state
 
 async fn historical_input_case(pool:PgPool, fee_case: Option<&str>) {
     let (writer,job,lease,sequence,child)=missing_covenant_history_fixture(&pool).await;
-    let (proof,affected,epoch)=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().expect("cached covenant parent is sufficient for existing generic family input");
+    let (proof,affected,epoch)=writer.prepare_history_job(sequence,tn12_indexer_decoder::revision()).await.unwrap().expect("cached covenant parent is sufficient for existing KCC20 family input");
     assert_eq!(proof["evidence"]["covenantParents"].as_array().unwrap().len(),1);
     sqlx::query("SELECT shadow_v2.history_prepared($1,$2,'fixture',$3,$4,$5)").bind(job).bind(lease).bind(proof).bind(affected).bind(epoch).execute(&pool).await.unwrap();
     if let Some(case) = fee_case { install_history_fee_fixture(&pool, &child, case).await; }
