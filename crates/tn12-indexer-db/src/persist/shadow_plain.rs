@@ -3,7 +3,9 @@ use super::*;
 use sqlx::Row;
 
 const MAX_STEPS: i64 = 128;
-const MAX_BODY_BYTES: i32 = 4096;
+const MAX_BODY_BYTES: i32 = 128 * 1024;
+const MAX_BATCH_BYTES: i64 = 256 * 1024;
+const MAX_BATCH_INPUTS: usize = 512;
 
 fn hash32(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
@@ -76,11 +78,13 @@ impl PgPersister {
         // Bound transferred JSON before decoding. A large or non-apply step
         // terminates the prefix; it is never omitted from the scalar path.
         let mut bodies = Vec::new();
+        let mut batch_bytes = 0i64;
+        let mut batch_inputs = 0usize;
         // Probe the first body before reading ahead, so a covenant-heavy window
         // does not repeatedly decode the next 128 bodies for scalar fallback.
         'prefix: for upper in [cursor + 1, end] {
-            let rows = sqlx::query("SELECT ordinal,kind,CASE WHEN octet_length(evidence::text)<=$4 THEN evidence ELSE NULL END AS evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal>=$2 AND ordinal<$3 ORDER BY ordinal")
-                .bind(plan).bind(cursor + bodies.len() as i64).bind(upper).bind(MAX_BODY_BYTES).fetch_all(&mut *tx).await?;
+            let rows = sqlx::query("WITH sized AS (SELECT ordinal,kind,evidence,octet_length(evidence::text) AS bytes FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal>=$2 AND ordinal<$3), bounded AS (SELECT *,sum(bytes) OVER (ORDER BY ordinal) AS running_bytes FROM sized) SELECT ordinal,kind,bytes,CASE WHEN bytes<=$4 AND running_bytes<=$5 THEN evidence ELSE NULL END AS evidence FROM bounded ORDER BY ordinal")
+                .bind(plan).bind(cursor + bodies.len() as i64).bind(upper).bind(MAX_BODY_BYTES).bind(MAX_BATCH_BYTES - batch_bytes).fetch_all(&mut *tx).await?;
             if rows.is_empty() {
                 break;
             }
@@ -96,9 +100,13 @@ impl PgPersister {
                     break 'prefix;
                 };
                 let body: RestTransaction = serde_json::from_value(evidence)?;
-                if !candidate(&body, &self.decoders) {
+                if body.inputs.len() > MAX_BATCH_INPUTS - batch_inputs
+                    || !candidate(&body, &self.decoders)
+                {
                     break 'prefix;
                 }
+                batch_bytes += i64::from(row.get::<i32, _>("bytes"));
+                batch_inputs += body.inputs.len();
                 bodies.push(body);
             }
         }

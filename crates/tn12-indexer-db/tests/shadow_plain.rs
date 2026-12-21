@@ -398,3 +398,91 @@ async fn bulk_progress_suppressed_cursor_update_rolls_back_control_and_events(po
         .unwrap();
     assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 8);
 }
+
+fn dense_body(n: u64, inputs: usize) -> RestTransaction {
+    let mut tx = body(n);
+    tx.inputs = (0..inputs).map(|i| {
+        let mut input = tx.inputs[0].clone();
+        input.previous_outpoint_hash = format!("{:064x}", 1_000_000 + n * 1000 + i as u64);
+        input
+    }).collect();
+    tx
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn dense_plain_batches_bound_inputs_and_resume_without_losing_evidence(pool: PgPool) {
+    block(&pool).await;
+    let bodies: Vec<_> = (1..=8).map(|n| dense_body(n, 80)).collect();
+    assert!(serde_json::to_vec(&bodies[0]).unwrap().len() > 4096);
+    let (writer, e, p) = setup(&pool, &bodies).await;
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 6);
+    assert_eq!(progress(&pool, p).await, (6, 6, 6));
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 6).await.unwrap(), 2);
+    assert_eq!(progress(&pool, p).await, (8, 8, 8));
+    publish(&pool, e, p).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn scalar_absent_inputs_do_not_issue_per_input_updates(pool: PgPool) {
+    block(&pool).await;
+    // Statement-level trigger observes even UPDATEs matching zero rows.
+    sqlx::raw_sql("CREATE TABLE input_update_calls(n int); CREATE FUNCTION count_input_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO input_update_calls VALUES(1); RETURN NULL; END $$; CREATE TRIGGER count_input_update AFTER UPDATE ON covenant_utxos FOR EACH STATEMENT EXECUTE FUNCTION count_input_update();")
+        .execute(&pool).await.unwrap();
+    let tx = dense_body(1, 1200); // exceeds a single existence-lookup page
+    PgPersister::new(pool.clone()).with_bounded_writer_lock_wait().persist_tx(&tx).await.unwrap();
+    let calls: i64 = sqlx::query_scalar("SELECT count(*) FROM input_update_calls").fetch_one(&pool).await.unwrap();
+    assert_eq!(calls, 0, "absent funding inputs must not issue individual spend updates");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn dense_scalar_keeps_stored_spends_duplicates_and_conflicts(pool: PgPool) {
+    block(&pool).await;
+    let writer = PgPersister::new(pool.clone()).with_bounded_writer_lock_wait();
+    let mut parent = body(9000);
+    parent.inputs.clear();
+    parent.outputs[0].script_public_key = format!("aa20{}87", "33".repeat(32));
+    writer.persist_tx(&parent).await.unwrap();
+    let mut tx = dense_body(2, 1200);
+    tx.inputs[513].previous_outpoint_hash = parent.transaction_id.clone();
+    tx.inputs[1199] = tx.inputs[513].clone();
+    writer.persist_tx(&tx).await.unwrap();
+    let state: (String, Vec<u8>) = sqlx::query_as("SELECT status,spent_by_txid FROM covenant_utxos WHERE txid=$1 AND vout=0")
+        .bind(hex::decode(&parent.transaction_id).unwrap()).fetch_one(&pool).await.unwrap();
+    assert_eq!(state, ("spent".into(), hex::decode(&tx.transaction_id).unwrap()));
+    writer.persist_tx(&tx).await.unwrap(); // retry keeps the original spender
+    tx.transaction_id = format!("{:064x}", 9999);
+    let error = writer.persist_tx(&tx).await.unwrap_err();
+    assert!(format!("{error:#}").contains("spent by a different transaction"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn dense_plain_oversized_single_body_uses_scalar_without_advancing(pool: PgPool) {
+    block(&pool).await;
+    let tx = dense_body(1, 1200);
+    let (writer, e, p) = setup(&pool, &[tx]).await;
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 0);
+    assert_eq!(progress(&pool, p).await, (0, 0, 0));
+    writer.apply_shadow_step(e, p, 0).await.unwrap();
+    assert_eq!(progress(&pool, p).await, (1, 1, 1));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn dense_plain_batch_bytes_stop_before_the_next_body(pool: PgPool) {
+    block(&pool).await;
+    let mut bodies = Vec::new();
+    for n in 1..=3 {
+        let mut tx = body(n);
+        while serde_json::to_vec(&tx).unwrap().len() < 96 * 1024 {
+            let mut output = tx.outputs[0].clone();
+            output.index = tx.outputs.len() as u64;
+            tx.outputs.push(output);
+        }
+        assert!(serde_json::to_vec(&tx).unwrap().len() < 100 * 1024);
+        bodies.push(tx);
+    }
+    let (writer, e, p) = setup(&pool, &bodies).await;
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 0).await.unwrap(), 2);
+    assert_eq!(progress(&pool, p).await, (2, 2, 2));
+    assert_eq!(writer.apply_shadow_plain_batch(e, p, 2).await.unwrap(), 1);
+    assert_eq!(progress(&pool, p).await, (3, 3, 3));
+}
