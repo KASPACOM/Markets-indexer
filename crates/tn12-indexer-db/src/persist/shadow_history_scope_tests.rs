@@ -174,6 +174,27 @@ async fn prepare_scoped_fixture(pool: &PgPool) -> (PgPersister, i64) {
         .bind(epoch).bind(vec![20u8;32]).bind(serde_json::json!([{"kind":"apply","evidence":body}])).fetch_one(pool).await.unwrap();
     let writer = PgPersister::new(pool.clone());
     writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT status FROM indexer_deferred_decodes WHERE txid=$1"
+        )
+        .bind(vec![2u8; 32])
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+        "pending",
+        "live routing must still defer this family"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM covenant_utxos WHERE txid=$1")
+            .bind(vec![2u8; 32])
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        0,
+        "live path must not use history scope"
+    );
+
     for c in ["ingestor", "projection"] {
         sqlx::query("SELECT shadow_v2.consumer_done($1,$2,$3)")
             .bind(epoch)
@@ -329,5 +350,32 @@ async fn scoped_preparation_is_rechecked_before_any_canonical_write(pool: PgPool
             .await
             .unwrap(),
         3
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn one_invalid_input_family_disqualifies_the_whole_scoped_transfer(pool: PgPool) {
+    let body = fixture(&pool).await;
+    sqlx::query("INSERT INTO covenants(covenant_id,address,script_version,script_hash,genesis_txid,genesis_vout,genesis_block,created_at_ms) SELECT $1,address,script_version,script_hash,genesis_txid,genesis_vout,genesis_block,created_at_ms FROM covenants LIMIT 1").bind(vec![4u8;32]).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE covenant_utxos SET covenant_id=$1 WHERE vout=2")
+        .bind(vec![4u8; 32])
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        shadow_history_scope::qualify(&mut pool.acquire().await.unwrap(), &body)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    sqlx::query("UPDATE covenant_utxos SET status='spent' WHERE vout=2")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        shadow_history_scope::qualify(&mut pool.acquire().await.unwrap(), &body)
+            .await
+            .unwrap()
+            .is_none()
     );
 }

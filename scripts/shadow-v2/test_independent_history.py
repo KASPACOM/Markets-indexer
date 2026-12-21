@@ -85,6 +85,27 @@ class History(WorkerSplit):
         self.assertEqual(len(self.claim()),1)
         self.assertEqual(self.scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing'"),131)
 
+    def test_scoped_probe_revisits_old_work_while_new_jobs_arrive(self):
+        self.scoped_setup()
+        for n in range(1,132):self.enqueue(n)
+        self.c.execute("UPDATE indexer_deferred_decodes SET covenant_ids=ARRAY[%s]",(H1,))
+        self.c.execute("UPDATE shadow_v2.history_jobs SET next_attempt_at=clock_timestamp()+interval '1 hour' WHERE obligation_sequence=1")
+        self.assertEqual(self.claim(),[])
+        parent=bytes([8])*32
+        self.c.execute("INSERT INTO covenant_utxos VALUES(%s,0)",(parent,))
+        raw={'inputs':[{'previous_outpoint_hash':parent.hex(),'previous_outpoint_index':'0'}]}
+        self.c.execute("UPDATE indexer_deferred_decodes SET raw_transaction=%s WHERE sequence=3",(Jsonb(raw),))
+        claimed=[]
+        for cycle in range(5):
+            # More than a page arrives on every attempt; a moving high-water mark
+            # would never revisit the newly ready old transaction.
+            for n in range(132+cycle*65,197+cycle*65):self.enqueue(n)
+            self.c.execute("UPDATE indexer_deferred_decodes SET covenant_ids=ARRAY[%s] WHERE sequence>=132",(H1,))
+            claimed=self.claim()
+            if claimed:break
+        self.assertEqual(len(claimed),1)
+        self.assertEqual(self.scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing'"),3)
+
     def test_parent_collection_is_leased_bounded_and_not_canonical(self):
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql').read_text())
         self.enqueue(1); self.enqueue(2)
