@@ -50,6 +50,41 @@ class History(WorkerSplit):
         self.assertEqual(self.c.execute("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing' ORDER BY obligation_sequence").fetchall(),[(4,),(5,)])
         self.assertEqual(self.scalar("SELECT state FROM shadow_v2.history_jobs WHERE obligation_sequence=3"),'pending')
 
+    def scoped_setup(self):
+        self.c.execute("CREATE TABLE covenant_utxos(txid bytea,vout integer,PRIMARY KEY(txid,vout))")
+        self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/021_history_scoped_probe.sql').read_text())
+
+    def test_scoped_probe_leases_known_inputs_without_clearing_missing_root(self):
+        self.scoped_setup()
+        for n in range(1,5):self.enqueue(n)
+        self.c.execute("UPDATE indexer_deferred_decodes SET covenant_ids=ARRAY[%s] WHERE sequence<=3",(H1,))
+        self.c.execute("UPDATE shadow_v2.history_jobs SET next_attempt_at=clock_timestamp()+interval '1 hour' WHERE obligation_sequence=1")
+        parent=bytes([8])*32
+        self.c.execute("INSERT INTO covenant_utxos SELECT %s,n FROM generate_series(0,2)n",(parent,))
+        raw={'inputs':[{'previous_outpoint_hash':parent.hex(),'previous_outpoint_index':str(n)} for n in range(3)]}
+        self.c.execute("UPDATE indexer_deferred_decodes SET raw_transaction=%s WHERE sequence=3",(Jsonb(raw),))
+        self.assertEqual(len(self.claim()),2)
+        self.assertEqual(self.c.execute("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing' ORDER BY obligation_sequence").fetchall(),[(3,),(4,)])
+        self.assertEqual(self.scalar("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'"),4)
+        self.assertEqual(self.scalar("SELECT count(*) FROM shadow_v2.history_receipts"),0)
+
+    def test_scoped_probe_is_bounded_and_advances_past_bad_candidates(self):
+        self.scoped_setup()
+        for n in range(1,132):self.enqueue(n)
+        self.c.execute("UPDATE indexer_deferred_decodes SET covenant_ids=ARRAY[%s]",(H1,))
+        self.c.execute("UPDATE shadow_v2.history_jobs SET next_attempt_at=clock_timestamp()+interval '1 hour' WHERE obligation_sequence=1")
+        parent=bytes([8])*32
+        self.c.execute("INSERT INTO covenant_utxos VALUES(%s,0)",(parent,))
+        bad={'inputs':[{'previous_outpoint_hash':'not-hex','previous_outpoint_index':'999999999999999999999'}]}
+        good={'inputs':[{'previous_outpoint_hash':parent.hex(),'previous_outpoint_index':'0'}]}
+        self.c.execute("UPDATE indexer_deferred_decodes SET raw_transaction=%s",(Jsonb(bad),))
+        self.c.execute("UPDATE indexer_deferred_decodes SET raw_transaction=%s WHERE sequence=131",(Jsonb(good),))
+        self.assertEqual(self.claim(),[])
+        self.assertEqual(self.scalar("SELECT probe_after FROM shadow_v2.history_control"),65)
+        self.assertEqual(self.claim(),[])
+        self.assertEqual(len(self.claim()),1)
+        self.assertEqual(self.scalar("SELECT obligation_sequence FROM shadow_v2.history_jobs WHERE state='preparing'"),131)
+
     def test_parent_collection_is_leased_bounded_and_not_canonical(self):
         self.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql').read_text())
         self.enqueue(1); self.enqueue(2)
