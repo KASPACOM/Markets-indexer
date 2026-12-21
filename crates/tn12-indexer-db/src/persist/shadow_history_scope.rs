@@ -37,7 +37,8 @@ pub(super) async fn qualify(
     conn: &mut sqlx::PgConnection,
     body: &RestTransaction,
 ) -> Result<Option<Scope>> {
-    if body.inputs.is_empty()
+    if body.version != 1
+        || body.inputs.is_empty()
         || body.inputs.len() > 256
         || body.outputs.len() > 32
         || serde_json::to_vec(body)?.len() > 2 * 1024 * 1024
