@@ -219,6 +219,7 @@ async fn main() -> Result<()> {
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql")).execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/019_history_active_capacity.sql")).execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/020_history_ready_frontier.sql")).execute(&mut *tx).await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/021_history_scoped_probe.sql")).execute(&mut *tx).await?;
             sqlx::query("SELECT shadow_v2.history_set_decoder($1)")
                 .bind(shadow::repair_decoder_revision()).execute(&mut *tx).await?;
             tx.commit().await?;

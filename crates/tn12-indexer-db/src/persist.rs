@@ -12,6 +12,7 @@ mod shadow_identity;
 mod shadow_funding;
 mod shadow_history;
 mod shadow_history_spends;
+mod shadow_history_scope;
 pub mod genesis;
 pub mod identity;
 
@@ -2634,7 +2635,7 @@ impl PgPersister {
             }
         }
         sqlx::query("SAVEPOINT application_decode").execute(&mut *conn).await?;
-        let result = self.persist_tx_effects(&mut conn, tx, required_outpoints, replay_deferred, None).await;
+        let result = self.persist_tx_effects(&mut conn, tx, required_outpoints, replay_deferred, None, None).await;
         let outcome = match result {
             Err(error) if !replay_deferred && error.downcast_ref::<tn12_indexer_decoder::InterpretationFailure>().is_some()
                 && error.downcast_ref::<tn12_indexer_decoder::IntegrityFailure>().is_none() => {
@@ -2642,7 +2643,7 @@ impl PgPersister {
                     .context("rollback failed application interpretation")?;
                 let reason = format!("{error:#}");
                 // Fresh accumulators, same transaction and writer ownership.
-                self.persist_tx_effects(&mut conn, tx, required_outpoints, false, Some(&reason)).await
+                self.persist_tx_effects(&mut conn, tx, required_outpoints, false, Some(&reason), None).await
             }
             other => other,
         };
@@ -2671,12 +2672,13 @@ impl PgPersister {
         required_outpoints: Option<&HashSet<(String, i32)>>,
         replay_deferred: bool,
         forced_reason: Option<&str>,
+        history_scope: Option<&shadow_history_scope::Scope>,
     ) -> Result<(PersistStats, bool, Vec<(Vec<u8>, claim::ClaimedDeployment)>)> {
         let normalized_tx = source_body.with_normalized_missing_output_indexes();
         let tx = &normalized_tx;
         let mut stats = PersistStats::default();
         let (deferred_reason, deferred_families) = deferred_decode::prepare(
-            &mut **conn, tx, &self.decoders, replay_deferred, forced_reason,
+            &mut **conn, tx, &self.decoders, replay_deferred, forced_reason, history_scope,
         ).await?;
         let opaque=deferred_reason.is_some();
 

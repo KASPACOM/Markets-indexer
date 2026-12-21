@@ -88,6 +88,7 @@ pub(super) async fn prepare(
     decoders: &DecoderRegistry,
     replay: bool,
     forced_reason: Option<&str>,
+    history_scope: Option<&shadow_history_scope::Scope>,
 ) -> Result<(Option<String>, Vec<Vec<u8>>)> {
     let unsupported = forced_reason.map(str::to_owned).or_else(|| unsupported_reason(tx, decoders));
     // Ordinary traffic with no obligations must not read every input family.
@@ -124,10 +125,12 @@ pub(super) async fn prepare(
             unsupported.is_none(),
             "decoder still does not support retained transaction"
         );
-        anyhow::ensure!(
-            !pending_dependency(conn, std::slice::from_ref(tx), &ids, Some(sequence)).await?,
-            "earlier deferred dependency must be replayed first"
-        );
+        let blocked = if let Some(scope) = history_scope {
+            scope.pending_dependency(conn, tx, sequence).await?
+        } else {
+            pending_dependency(conn, std::slice::from_ref(tx), &ids, Some(sequence)).await?
+        };
+        anyhow::ensure!(!blocked, "earlier deferred dependency must be replayed first");
         return Ok((None, ids));
     }
     let reason = if let Some(reason) = unsupported {

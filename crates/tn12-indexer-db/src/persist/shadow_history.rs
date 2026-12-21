@@ -147,7 +147,7 @@ impl PgPersister {
         }
         // Bound before looking up parents or running decoder classification.
         let snapshot = affected(&mut tx, &raw).await?;
-        let evidence = self.preview_shadow_identity_repair_in(&mut tx, &id).await?;
+        let evidence = self.preview_scoped_history_repair_in(&mut tx, &id).await?;
         let Some(mut evidence) = evidence else {
             return Ok(None);
         };
@@ -272,7 +272,7 @@ impl PgPersister {
             "history evidence changed: affected state"
         );
         let mut checked = self
-            .preview_shadow_identity_repair_in(tx, &hex::encode(&id))
+            .preview_scoped_history_repair_in(tx, &hex::encode(&id))
             .await?;
         if let Some(ref mut proof) = checked {
             proof["evidence"]["spentOutputs"] = snapshot["spentOutputs"].clone();

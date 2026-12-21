@@ -72,7 +72,7 @@ impl PgPersister {
                             .execute(&mut **conn)
                             .await?;
                         let result = self
-                            .persist_tx_effects(conn, &body, None, false, None)
+                            .persist_tx_effects(conn, &body, None, false, None, None)
                             .await;
                         match result {
                             Err(error)
@@ -107,6 +107,7 @@ impl PgPersister {
                                     None,
                                     false,
                                     Some(&format!("{error:#}")),
+                                    None,
                                 )
                                 .await?;
                             }

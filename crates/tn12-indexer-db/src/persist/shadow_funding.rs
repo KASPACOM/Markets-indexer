@@ -363,6 +363,18 @@ impl PgPersister {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         txid: &str,
     ) -> Result<Option<Value>> {
+        self.preview_identity_repair_policy(tx, txid, false).await
+    }
+
+    pub(super) async fn preview_scoped_history_repair_in(
+        &self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, txid: &str,
+    ) -> Result<Option<Value>> {
+        self.preview_identity_repair_policy(tx, txid, true).await
+    }
+
+    async fn preview_identity_repair_policy(
+        &self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, txid: &str, history: bool,
+    ) -> Result<Option<Value>> {
         let candidate: Option<(Value, i64)> = sqlx::query_as("SELECT d.raw_transaction,d.sequence FROM indexer_deferred_decodes d JOIN blocks b ON b.hash=d.block_hash AND b.is_chain_block WHERE d.txid=$1 AND d.status='pending' AND d.reason LIKE 'identity_dependency:%'")
             .bind(hex::decode(txid)?).fetch_optional(&mut **tx).await?;
         let Some((raw, sequence)) = candidate else {
@@ -379,20 +391,21 @@ impl PgPersister {
             return Ok(None);
         }
         let families = deferred_decode::families(&mut **tx, std::slice::from_ref(&body)).await?;
-        if deferred_decode::pending_dependency(
-            &mut **tx,
-            std::slice::from_ref(&body),
-            &families,
-            Some(sequence),
-        )
-        .await?
-            || deferred_decode::unsupported_reason(&body, &self.decoders).is_some()
-        {
+        let blocked = deferred_decode::pending_dependency(
+            &mut **tx, std::slice::from_ref(&body), &families, Some(sequence),
+        ).await?;
+        let scoped = if blocked && history {
+            match shadow_history_scope::qualify(&mut **tx, &body).await? {
+                Some(scope) => !scope.pending_dependency(&mut **tx, &body, sequence).await?,
+                None => false,
+            }
+        } else { false };
+        if (blocked && !scoped) || deferred_decode::unsupported_reason(&body, &self.decoders).is_some() {
             return Ok(None);
         }
-        Ok(Some(
-            serde_json::json!({"kind":"funding_repair","evidence":{"body":raw,"parents":proofs}}),
-        ))
+        let mut evidence = serde_json::json!({"kind":"funding_repair","evidence":{"body":raw,"parents":proofs}});
+        if scoped { evidence["evidence"]["historyInputScope"] = serde_json::json!(1); }
+        Ok(Some(evidence))
     }
 
     pub(super) async fn apply_shadow_funding_repair(
@@ -436,6 +449,12 @@ impl PgPersister {
                 .is_none(),
             "repair still has unresolved covenant identity"
         );
+        let scope = if evidence.get("historyInputScope").is_some() {
+            anyhow::ensure!(witnessed.is_some() && evidence["historyInputScope"] == 1,
+                "history scope requires retained spender proof");
+            Some(shadow_history_scope::qualify(&mut **conn, &body).await?
+                .context("history input scope changed")?)
+        } else { None };
         sqlx::query("SAVEPOINT shadow_repair_decode")
             .execute(&mut **conn)
             .await?;
@@ -454,7 +473,7 @@ impl PgPersister {
         } else {
             None
         };
-        match self.persist_tx_effects(conn, &body, None, true, None).await {
+        match self.persist_tx_effects(conn, &body, None, true, None, scope.as_ref()).await {
             Err(error)
                 if error
                     .downcast_ref::<tn12_indexer_decoder::InterpretationFailure>()
