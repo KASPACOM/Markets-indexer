@@ -1,0 +1,10 @@
+[Unit]
+Description=Measure Markets DEV ingestion and published chain lag
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/markets-indexer/scripts/hetzner/chain_lag.py --metrics-file /run/markets-chain-lag.prom
+TimeoutStartSec=20
+Nice=10
