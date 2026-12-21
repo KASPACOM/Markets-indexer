@@ -39,6 +39,28 @@ class ChainLag(unittest.TestCase):
             c = self.checkpoints(); c['serving_ms'] = value
             with self.assertRaises(ValueError): lag.observations(c, self.source(), 20000)
 
+    def test_interruption_during_collection_leaves_explicit_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'metrics'
+            path.write_text('markets_lag_probe_success 1\nmarkets_chain_lag_seconds 0\n')
+            with patch('sys.argv', ['probe', '--metrics-file', str(path)]), patch.object(lag, 'collect', side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    lag.main()
+            self.assertIn('markets_lag_probe_success 0', path.read_text())
+            self.assertNotIn('markets_chain_lag_seconds', path.read_text())
+
+    def test_success_replaces_initial_failure_with_complete_sample(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'metrics'
+            def collect():
+                self.assertIn('markets_lag_probe_success 0', path.read_text())
+                return lag.observations(self.checkpoints(), self.source(), 20000)
+            with patch('sys.argv', ['probe', '--metrics-file', str(path)]), patch.object(lag, 'collect', side_effect=collect):
+                self.assertEqual(lag.main(), 0)
+            self.assertIn('markets_lag_probe_success 1', path.read_text())
+            self.assertIn('stage="ingestion"', path.read_text())
+            self.assertIn('stage="serving"', path.read_text())
+
     def test_failure_replaces_previous_success_instead_of_reporting_zero_lag(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'metrics'
