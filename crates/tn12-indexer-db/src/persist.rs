@@ -2781,9 +2781,10 @@ impl PgPersister {
         .context("insert block")?;
         stats.blocks_inserted += r.rows_affected();
 
-        // Every caller holds the persist writer lock. Existence is stable until
-        // commit: input processing does not insert output UTXOs. Retain the
-        // ordered scalar spend/conflict handling only for stored outpoints.
+        // Every caller holds the persist writer lock. Inferred outputs created
+        // during input decoding belong to this transaction; do not use absence
+        // to shortcut a self-reference. Stored outpoints keep ordered spend and
+        // conflict handling, including duplicates and replayed inputs.
         let mut stored_inputs = HashSet::new();
         for page in tx.inputs.chunks(512) {
             let hashes = page.iter().map(|input| hex::decode(&input.previous_outpoint_hash))
@@ -2804,7 +2805,9 @@ impl PgPersister {
                 format!("decoding prev outpoint {}", input.previous_outpoint_hash)
             })?;
             let prev_vout: i32 = input.previous_outpoint_index.parse().unwrap_or(0);
-            let row: Option<(Vec<u8>, String, bool)> = if !stored_inputs.contains(&(prev_txid.clone(), prev_vout)) {
+            let row: Option<(Vec<u8>, String, bool)> = if prev_txid != spent_by_txid
+                && !stored_inputs.contains(&(prev_txid.clone(), prev_vout))
+            {
                 None
             } else {
                 let spent_row: Option<(Vec<u8>, String)> = sqlx::query_as(
