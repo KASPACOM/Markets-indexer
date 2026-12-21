@@ -502,3 +502,165 @@ async fn eighty_pending_parents_do_not_block_verified_ordinary_change(pool: PgPo
     assert!(!writer.has_utxo(&format!("{:064x}", 179), 0).await.unwrap(),
         "ordinary parent evidence must not import parent state");
 }
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn history_source_check_can_commit_before_the_next_dense_window(pool: PgPool) {
+    let (writer, job) = prepared_fixture(&pool).await;
+    let (url, _, outputs, task) = pruned_node(false).await;
+    let mut admission = Admission::default();
+    assert!(apply_one(
+        &pool,
+        &writer,
+        "same-boundary",
+        "testnet-10",
+        &url,
+        &mut admission
+    )
+    .await
+    .unwrap());
+    assert!(admission.pending.is_none());
+    assert!(outputs.load(Ordering::SeqCst) > 0);
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1")
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+    task.abort();
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn history_stale_check_refreshes_in_the_current_boundary(pool: PgPool) {
+    let (writer, job) = prepared_fixture(&pool).await;
+    let (url, _, outputs, task) = pruned_node(false).await;
+    let stale = std::time::Instant::now() - Duration::from_secs(60);
+    let handle = tokio::spawn(async move { (job, Ok(stale)) });
+    while !handle.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    let mut admission = Admission {
+        pending: Some(handle),
+    };
+    assert!(apply_one(
+        &pool,
+        &writer,
+        "stale-boundary",
+        "testnet-10",
+        &url,
+        &mut admission
+    )
+    .await
+    .unwrap());
+    assert!(
+        outputs.load(Ordering::SeqCst) > 0,
+        "stale observation must be replaced with fresh node evidence"
+    );
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1")
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+    task.abort();
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn history_slow_check_yields_without_cancelling_or_committing(pool: PgPool) {
+    let (writer, job) = prepared_fixture(&pool).await;
+    let before: Value = sqlx::query_scalar("SELECT to_jsonb(c) FROM shadow_v2.control c").fetch_one(&pool).await.unwrap();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        receive.await.unwrap();
+        (job, Ok(std::time::Instant::now()))
+    });
+    let mut admission = Admission {
+        pending: Some(handle),
+    };
+    assert!(!apply_one(
+        &pool,
+        &writer,
+        "slow-boundary",
+        "testnet-10",
+        "unused",
+        &mut admission
+    )
+    .await
+    .unwrap());
+    assert!(!admission.pending.as_ref().unwrap().is_finished());
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1")
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    let after: Value = sqlx::query_scalar("SELECT to_jsonb(c) FROM shadow_v2.control c").fetch_one(&pool).await.unwrap();
+    assert_eq!(before, after);
+    assert!(!writer.has_utxo(&hex::encode([2u8;32]),0).await.unwrap());
+    let state: String = sqlx::query_scalar("SELECT state FROM shadow_v2.history_jobs WHERE id=$1").bind(job).fetch_one(&pool).await.unwrap();
+    assert_eq!(state, "prepared");
+    send.send(()).unwrap();
+    while !admission.pending.as_ref().unwrap().is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert!(apply_one(
+        &pool,
+        &writer,
+        "slow-boundary",
+        "testnet-10",
+        "unused",
+        &mut admission
+    )
+    .await
+    .unwrap());
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn history_failed_boundary_check_isolated_from_canonical_state(pool: PgPool) {
+    let (writer, job) = prepared_fixture(&pool).await;
+    let before: Value = sqlx::query_scalar("SELECT to_jsonb(c) FROM shadow_v2.control c")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (url, _, _, task) = pruned_node(true).await;
+    let mut admission = Admission::default();
+    assert!(!apply_one(
+        &pool,
+        &writer,
+        "bad-boundary",
+        "testnet-10",
+        &url,
+        &mut admission
+    )
+    .await
+    .unwrap());
+    let after: Value = sqlx::query_scalar("SELECT to_jsonb(c) FROM shadow_v2.control c")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    assert!(!writer.has_utxo(&hex::encode([2u8; 32]), 0).await.unwrap());
+    let state: String = sqlx::query_scalar("SELECT state FROM shadow_v2.history_jobs WHERE id=$1")
+        .bind(job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "needs_review");
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shadow_v2.history_receipts WHERE job_id=$1")
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    // Failed history leaves canonical ownership available to the live writer.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT shadow_v2.acquire('next-live-writer')")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    task.abort();
+}

@@ -2783,6 +2783,23 @@ impl PgPersister {
         .context("insert block")?;
         stats.blocks_inserted += r.rows_affected();
 
+        // Every caller holds the persist writer lock. Inferred outputs created
+        // during input decoding belong to this transaction; do not use absence
+        // to shortcut a self-reference. Stored outpoints keep ordered spend and
+        // conflict handling, including duplicates and replayed inputs.
+        let mut stored_inputs = HashSet::new();
+        for page in tx.inputs.chunks(512) {
+            let hashes = page.iter().map(|input| hex::decode(&input.previous_outpoint_hash))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let vouts: Vec<i32> = page.iter()
+                .map(|input| input.previous_outpoint_index.parse().unwrap_or(0)).collect();
+            let rows: Vec<(Vec<u8>, i32)> = sqlx::query_as(
+                "SELECT u.txid,u.vout FROM unnest($1::bytea[],$2::int[]) AS i(txid,vout) JOIN covenant_utxos u ON u.txid=i.txid AND u.vout=i.vout")
+                .bind(hashes).bind(vouts).fetch_all(&mut **conn).await
+                .context("batch input covenant existence")?;
+            stored_inputs.extend(rows);
+        }
+
         let mut spent_covenant_ids_by_input: HashMap<usize, Vec<u8>> = HashMap::new();
 
         for (input_index, input) in tx.inputs.iter().enumerate() {
@@ -2790,58 +2807,63 @@ impl PgPersister {
                 format!("decoding prev outpoint {}", input.previous_outpoint_hash)
             })?;
             let prev_vout: i32 = input.previous_outpoint_index.parse().unwrap_or(0);
-            let spent_row: Option<(Vec<u8>, String)> = sqlx::query_as(
-                r#"UPDATE covenant_utxos
-                   SET status = 'spent', spent_block = $1, spent_by_txid = $2
-                   WHERE txid = $3 AND vout = $4 AND status = 'active'
-                   RETURNING covenant_id, address"#,
-            )
-            .bind(&accepting_hash)
-            .bind(&spent_by_txid)
-            .bind(&prev_txid)
-            .bind(prev_vout)
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|error| classify_persist_sqlx_error("mark utxo spent", error))?;
-            let row: Option<(Vec<u8>, String, bool)> =
-                if let Some((covenant_id, address)) = spent_row {
-                    Some((covenant_id, address, true))
-                } else {
-                    let existing = sqlx::query_as::<
-                        _,
-                        (Vec<u8>, String, String, Option<Vec<u8>>, Option<Vec<u8>>),
-                    >(
-                        r#"SELECT covenant_id, address, status, spent_by_txid, spent_block
-                       FROM covenant_utxos
-                       WHERE txid = $1 AND vout = $2
-                       LIMIT 1"#,
-                    )
-                    .bind(&prev_txid)
-                    .bind(prev_vout)
-                    .fetch_optional(&mut **conn)
-                    .await
-                    .context("lookup existing input covenant utxo")?;
-                    if let Some((_, _, status, spender, block)) = &existing {
-                        if status == "spent" {
-                            anyhow::ensure!(
-                                spender.as_ref() == Some(&spent_by_txid),
-                                "input was spent by a different transaction"
-                            );
-                            let old = block
-                                .as_ref()
-                                .context("spent input has no accepting block")?;
-                            if old != &accepting_hash {
-                                return Err(AcceptanceConflict::new(
-                                    &spent_by_txid,
-                                    old,
-                                    &accepting_hash,
-                                )
-                                .into());
+            let row: Option<(Vec<u8>, String, bool)> = if prev_txid != spent_by_txid
+                && !stored_inputs.contains(&(prev_txid.clone(), prev_vout))
+            {
+                None
+            } else {
+                let spent_row: Option<(Vec<u8>, String)> = sqlx::query_as(
+                    r#"UPDATE covenant_utxos
+                       SET status = 'spent', spent_block = $1, spent_by_txid = $2
+                       WHERE txid = $3 AND vout = $4 AND status = 'active'
+                       RETURNING covenant_id, address"#,
+                )
+                .bind(&accepting_hash)
+                .bind(&spent_by_txid)
+                .bind(&prev_txid)
+                .bind(prev_vout)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|error| classify_persist_sqlx_error("mark utxo spent", error))?;
+                    if let Some((covenant_id, address)) = spent_row {
+                        Some((covenant_id, address, true))
+                    } else {
+                        let existing = sqlx::query_as::<
+                            _,
+                            (Vec<u8>, String, String, Option<Vec<u8>>, Option<Vec<u8>>),
+                        >(
+                            r#"SELECT covenant_id, address, status, spent_by_txid, spent_block
+                           FROM covenant_utxos
+                           WHERE txid = $1 AND vout = $2
+                           LIMIT 1"#,
+                        )
+                        .bind(&prev_txid)
+                        .bind(prev_vout)
+                        .fetch_optional(&mut **conn)
+                        .await
+                        .context("lookup existing input covenant utxo")?;
+                        if let Some((_, _, status, spender, block)) = &existing {
+                            if status == "spent" {
+                                anyhow::ensure!(
+                                    spender.as_ref() == Some(&spent_by_txid),
+                                    "input was spent by a different transaction"
+                                );
+                                let old = block
+                                    .as_ref()
+                                    .context("spent input has no accepting block")?;
+                                if old != &accepting_hash {
+                                    return Err(AcceptanceConflict::new(
+                                        &spent_by_txid,
+                                        old,
+                                        &accepting_hash,
+                                    )
+                                    .into());
+                                }
                             }
                         }
+                        existing.map(|(covenant_id, address, _, _, _)| (covenant_id, address, false))
                     }
-                    existing.map(|(covenant_id, address, _, _, _)| (covenant_id, address, false))
-                };
+            };
             let row = row.or_else(|| historical_inputs.get(&(input.previous_outpoint_hash.to_ascii_lowercase(), prev_vout))
                 .map(|proof| (proof.family.clone(), proof.address.clone(), false)));
             if row.is_none() && tx.needs_input_identity(input) {

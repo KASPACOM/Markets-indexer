@@ -192,6 +192,16 @@ impl ShadowPlan {
     }
 }
 
+// Scheduling targets, never rejection limits for a single valid block.
+const WINDOW_INPUT_TARGET: usize = 1024;
+const WINDOW_BODY_BYTES_TARGET: usize = 512 * 1024;
+
+fn enforce_work_target(blocks: usize, inputs: usize, bytes: usize) -> Result<()> {
+    ensure!(blocks <= 1 || (inputs <= WINDOW_INPUT_TARGET && bytes <= WINDOW_BODY_BYTES_TARGET),
+        "shadow source work target exceeded");
+    Ok(())
+}
+
 fn preparation_overflow(error: &anyhow::Error) -> bool {
     error.is::<WindowCacheEvicted>()
         || error.is::<WindowBodyBudgetExceeded>()
@@ -199,6 +209,7 @@ fn preparation_overflow(error: &anyhow::Error) -> bool {
         || error.chain().any(|e| {
             let text = e.to_string();
             text == "shadow prepared plan exceeds budget"
+                || text == "shadow source work target exceeded"
                 || text.starts_with("joined effect exceeds budget")
                 || text.starts_with("event metadata exceeds preparation budget")
                 || text.contains("live recovery intent exceeds 32 MiB")
@@ -993,7 +1004,12 @@ impl ShadowSource {
             steps.push(json!({"kind":"anchor","evidence":header}));
         }
         if let Some(window) = &proof.event().window {
+            let mut input_count = 0usize;
+            let mut body_bytes = 0usize;
             for tx in &window.transactions {
+                input_count = input_count.saturating_add(tx.inputs.len());
+                body_bytes = body_bytes.saturating_add(serde_json::to_vec(tx)?.len());
+                enforce_work_target(event.added_chain_block_hashes.len(), input_count, body_bytes)?;
                 steps.push(json!({"kind":"apply","evidence":tx}));
             }
         }
@@ -1783,5 +1799,21 @@ mod tests {
         );
         drop(source);
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod work_target_tests {
+    use super::*;
+
+    #[test]
+    fn dense_multi_block_windows_shrink_but_single_blocks_make_progress() {
+        assert!(enforce_work_target(16, 1024, 512 * 1024).is_ok());
+        for (inputs, bytes) in [(1025, 1), (1, 512 * 1024 + 1)] {
+            let error = enforce_work_target(2, inputs, bytes).unwrap_err();
+            assert!(preparation_overflow(&error));
+            assert!(enforce_work_target(1, inputs, bytes).is_ok());
+        }
+        assert!(enforce_work_target(1, usize::MAX, usize::MAX).is_ok());
     }
 }
