@@ -119,7 +119,7 @@ class ForeignKeyImpact(unittest.TestCase):
 
     def test_child_key_byte_budget_and_repeated_key_bound(self):
         proof=self.proof()
-        for i in range(fk.MAX_KEYS+1):
+        for i in range(fk.PROBE_PAGE_KEYS+1):
             proof.observe('child',None,{'id':i,'parent_id':1})
         self.assertTrue(proof.complete)
         self.assertEqual(self.required(proof),[])
@@ -137,21 +137,21 @@ class ForeignKeyImpact(unittest.TestCase):
                 self.apply(proof,'parent',{'id':1,'value':'a'},None)
                 serving.verify_constraints(self.c,proof)
 
-    def test_one_key_overflow_does_not_revalidate_unrelated_tables(self):
+    def test_paged_missing_keys_do_not_revalidate_unrelated_tables(self):
         self.c.execute('CREATE TABLE other_parent(id integer PRIMARY KEY); CREATE TABLE other_child(id integer PRIMARY KEY,parent_id integer REFERENCES other_parent(id))')
         proof = self.proof()
-        for i in range(fk.MAX_KEYS+10):
+        for i in range(fk.PROBE_PAGE_KEYS+10):
             proof.observe('child', None, {'id': i, 'parent_id': i})
         self.assertTrue(proof.complete)
         self.assertEqual([r['child_table'] for r in self.required(proof)], ['child'])
-        self.assertEqual(proof.key_bytes, 0)
-        self.assertTrue(all(not keys for keys in proof.child_keys.values()))
+        self.assertGreater(proof.key_bytes, 0)
+        self.assertLess(proof.key_bytes, fk.MAX_KEY_BYTES)
         serving.verify_constraints(self.c, proof)
-        # Full fallback must still reject an actual orphan in the overflowed FK.
+        # Full fallback must still reject an actual orphan beyond the first page.
         with self.assertRaises(psycopg.errors.ForeignKeyViolation):
             with self.c.transaction():
                 proof = self.proof()
-                for i in range(fk.MAX_KEYS+1):
+                for i in range(fk.PROBE_PAGE_KEYS+1):
                     proof.observe('child', None, {'id': i, 'parent_id': i})
                 self.apply(proof, 'child', {'id':1,'parent_id':1}, {'id':1,'parent_id':999})
                 serving.verify_constraints(self.c, proof)
@@ -194,7 +194,6 @@ class ForeignKeyImpact(unittest.TestCase):
     def test_missing_fields_and_budgets_fall_back_to_full_validation(self):
         for configure in (
             lambda p:p.observe('parent',{'value':'missing id'},None),
-            lambda p:[p.observe('unrelated',None,{'id':1}) for _ in range(fk.MAX_EVENTS+1)],
         ):
             proof=self.proof();configure(proof)
             self.assertFalse(proof.complete)
@@ -204,13 +203,13 @@ class ForeignKeyImpact(unittest.TestCase):
             proof.observe('parent',{'id':2},None)
         self.assertFalse(proof.complete)
 
-    def test_parent_key_overflow_preserves_other_proofs(self):
+    def test_paged_parent_keys_preserve_other_proofs(self):
         proof=self.proof()
-        for i in range(fk.MAX_KEYS+1):
+        for i in range(fk.PROBE_PAGE_KEYS+1):
             proof.observe('parent',{'id':i,'value':'x'},None)
         self.assertTrue(proof.complete)
         self.assertEqual(len(self.required(proof)),1)
-        self.assertEqual(proof.key_bytes,0)
+        self.assertGreater(proof.key_bytes,0)
 
     def test_schema_change_not_valid_and_missing_index_fall_back(self):
         proof=self.proof()
@@ -300,6 +299,49 @@ class ForeignKeyImpact(unittest.TestCase):
         self.assertFalse(constraint['indexed_probe'])
         proof=self.proof();proof.observe('text_parent',{'id':'gone'},None)
         self.assertIn(constraint,self.required(proof))
+
+    def test_many_repeated_effects_keep_complete_bounded_proof(self):
+        proof = self.proof()
+        for _ in range(9000):
+            proof.observe('child', {'id': 1, 'parent_id': 1}, {'id': 1, 'parent_id': 1})
+        self.assertTrue(proof.complete)
+        self.assertEqual(proof.events, 9000)
+        self.assertLess(proof.key_bytes, 100)
+        self.assertEqual(self.required(proof), [])
+        serving.verify_constraints(self.c, proof)
+        serving.verify_constraints(self.c)
+
+    def test_multiple_child_pages_preserve_catalog_and_detect_late_orphan(self):
+        proof = self.proof()
+        for i in range(2, 270):
+            self.apply(proof, 'parent', None, {'id': i, 'value': 'dense'})
+            self.apply(proof, 'child', None, {'id': i, 'parent_id': i})
+        before = fk.catalog(self.c)
+        sizes = []
+        connection = self.c
+        class RecordingBank:
+            def execute(self, query, params):
+                sizes.append(len(params[0].obj))
+                return connection.execute(query, params)
+        self.assertEqual(proof.required(RecordingBank(), before), [])
+        self.assertGreaterEqual(len(sizes), 3)
+        self.assertLessEqual(max(sizes), fk.PROBE_PAGE_KEYS)
+        serving.verify_constraints(self.c, proof)
+        self.assertEqual(fk.catalog(self.c), before)
+        serving.verify_constraints(self.c)
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            with self.c.transaction():
+                self.apply(proof, 'child', None, {'id': 999, 'parent_id': 999})
+                serving.verify_constraints(self.c, proof)
+
+    def test_multiple_parent_pages_detect_late_surviving_reference(self):
+        proof = self.proof()
+        for i in range(2, 270):
+            proof.observe('parent', {'id': i, 'value': 'old'}, None)
+        self.assertEqual(self.required(proof), [])
+        proof.observe('parent', {'id': 1, 'value': 'a'}, None)
+        self.assertEqual(len(self.required(proof)), 1)
+        serving.verify_constraints(self.c, proof)
 
 
 if __name__=='__main__':
