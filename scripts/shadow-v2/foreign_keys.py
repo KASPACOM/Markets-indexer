@@ -117,11 +117,19 @@ class Impact:
 
     def remember(self, keys, key, constraint):
         encoded = json.dumps(key, sort_keys=True)
-        if encoded not in keys:
-            self.key_bytes += len(encoded.encode())
-            keys[encoded] = key
-        if self.key_bytes > MAX_KEY_BYTES:
-            self.complete = False
+        if encoded in keys:
+            return
+        size = len(encoded.encode())
+        if self.key_bytes + size > MAX_KEY_BYTES:
+            # This constraint will receive full PostgreSQL validation. Release
+            # its retained keys while preserving complete proofs for other FKs.
+            self.full.add(constraint)
+            for tracked in (self.child_keys[constraint], self.parent_keys[constraint]):
+                self.key_bytes -= sum(len(value.encode()) for value in tracked)
+                tracked.clear()
+            return
+        self.key_bytes += size
+        keys[encoded] = key
 
     def required(self, bank, current):
         if not self.complete or current != self.constraints:
