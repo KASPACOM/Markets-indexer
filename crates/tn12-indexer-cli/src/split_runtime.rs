@@ -133,7 +133,7 @@ async fn cycle(
     independent_history: bool,
 ) -> Result<bool> {
     let (active, hash, score, revision): (Option<i64>, Vec<u8>, i64, i64) = sqlx::query_as(
-        "SELECT active_plan,checkpoint_hash,checkpoint_score,revision FROM shadow_v2.control",
+        "SELECT active_plan,checkpoint_hash,checkpoint_score,revision FROM shadow_v2.control WHERE singleton",
     )
     .fetch_one(pool)
     .await?;
@@ -182,13 +182,27 @@ async fn cycle(
         *source = None;
         None
     };
+    if prepared.as_ref().is_some_and(|window| window.is_expired()) {
+        // A slow prior commit can age speculative work. Refresh from the durable
+        // checkpoint without acquiring ownership or backing off ingestion.
+        *source = None;
+        tracing::info!("refreshing expired queued source window");
+        return Ok(false);
+    }
     let mut reconciled = false;
     if let Some(window) = prepared.as_mut() {
         let before = window.plan.steps.as_array().map(Vec::len);
         super::direct_sync::reconcile_prepared(pool, &mut window.plan).await?;
         reconciled = before != window.plan.steps.as_array().map(Vec::len);
     }
-    let (mut tx, epoch) = acquire_observed(pool, owner, active, &hash, revision).await?;
+    let Some((mut tx, epoch)) = acquire_fresh_observed(
+        pool, owner, active, &hash, revision,
+        || prepared.as_ref().is_some_and(|window| window.is_expired()),
+    ).await? else {
+        *source = None;
+        tracing::info!("refreshing source window expired during admission");
+        return Ok(false);
+    };
     let plan = if let Some(plan) = active {
         plan
     } else {
@@ -196,11 +210,6 @@ async fn cycle(
         ensure!(
             window.base.block_hash == hex::encode(&hash) && window.base.blue_score == score as u64,
             "prepared window no longer extends canonical checkpoint"
-        );
-        // A long DB outage cannot admit a stale speculative source observation.
-        ensure!(
-            window.prepared_at.elapsed() <= Duration::from_secs(30),
-            "prepared source window expired"
         );
         super::staged_steps::begin(
             &mut tx,
@@ -217,7 +226,7 @@ async fn cycle(
         .await?
     };
     sqlx::query(
-        "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp() WHERE active_plan=$1",
+        "UPDATE shadow_v2.control SET source_checked_at=clock_timestamp() WHERE singleton AND active_plan=$1",
     )
     .bind(plan)
     .execute(&mut *tx)
@@ -245,6 +254,23 @@ async fn cycle(
     Ok(true)
 }
 
+/// Refresh stale speculation without treating queue/lock delay as a failed plan.
+/// The second check prevents a long lock wait from admitting old evidence.
+async fn acquire_fresh_observed<'a>(
+    pool: &'a PgPool, owner: &str, active: Option<i64>, hash: &[u8], revision: i64,
+    mut expired: impl FnMut() -> bool,
+) -> Result<Option<(sqlx::Transaction<'a, sqlx::Postgres>, i64)>> {
+    if expired() {
+        return Ok(None);
+    }
+    let (tx, epoch) = acquire_observed(pool, owner, active, hash, revision).await?;
+    if expired() {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    Ok(Some((tx, epoch)))
+}
+
 /// Compare the observed revision too: direct completions intentionally retain
 /// the same historical checkpoint and cannot be detected by hash alone.
 async fn acquire_observed<'a>(
@@ -260,7 +286,7 @@ async fn acquire_observed<'a>(
         .fetch_one(&mut *tx)
         .await?;
     let unchanged: bool = sqlx::query_scalar(
-        "SELECT active_plan IS NOT DISTINCT FROM $1 AND checkpoint_hash=$2 AND revision=$3 FROM shadow_v2.control",
+        "SELECT active_plan IS NOT DISTINCT FROM $1 AND checkpoint_hash=$2 AND revision=$3 FROM shadow_v2.control WHERE singleton",
     )
     .bind(active)
     .bind(hash)
@@ -299,15 +325,22 @@ pub(super) async fn apply_with_mode(
             .bind(plan)
             .fetch_one(pool)
             .await?;
+    let application_started = std::time::Instant::now();
+    let mut plain_steps = 0i64;
+    let mut scalar_steps = 0i64;
     while cursor < count {
         let plain = writer.apply_shadow_plain_batch(epoch, plan, cursor).await?;
         if plain == 0 {
             writer.apply_shadow_step(epoch, plan, cursor).await?;
             cursor += 1;
+            scalar_steps += 1;
         } else {
             cursor += plain;
+            plain_steps += plain;
         }
     }
+    let application_ms = application_started.elapsed().as_millis() as u64;
+    let verification_started = std::time::Instant::now();
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT shadow_v2.fence($1,$2)")
         .bind(epoch)
@@ -337,7 +370,7 @@ pub(super) async fn apply_with_mode(
         .bind(plan)
         .execute(&mut *tx)
         .await?;
-    let revision: i64 = sqlx::query_scalar("SELECT revision FROM shadow_v2.control")
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM shadow_v2.control WHERE singleton")
         .fetch_one(&mut *tx)
         .await?;
     sqlx::query("SELECT shadow_v2.complete_canonical($1,$2,$3)")
@@ -347,6 +380,9 @@ pub(super) async fn apply_with_mode(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    tracing::info!(plan, plain_steps, scalar_steps, application_ms,
+        verification_ms = verification_started.elapsed().as_millis() as u64,
+        "canonical database phases completed");
     Ok(())
 }
 
@@ -421,7 +457,7 @@ mod tests {
                 .is_err(),
             "same-checkpoint direct effects must invalidate the older prepared plan"
         );
-        let revision: i64 = sqlx::query_scalar("SELECT revision FROM shadow_v2.control")
+        let revision: i64 = sqlx::query_scalar("SELECT revision FROM shadow_v2.control WHERE singleton")
             .fetch_one(&pool)
             .await
             .unwrap();
