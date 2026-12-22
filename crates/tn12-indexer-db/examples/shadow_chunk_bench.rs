@@ -116,7 +116,7 @@ async fn main() -> Result<()> {
         "kcc20_owner_orders",
     ] {
         let q=format!("SELECT (to_jsonb(t)-'id'-'indexed_at_ms'-'created_at'-'updated_at'-'updated_at_ms'-'last_attempt_at'-'next_attempt_at'-'first_seen_at_ms')::text FROM {table} t ORDER BY 1");
-        let rows: Vec<String> = sqlx::query_scalar(&q).fetch_all(&pool).await?;
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(q)).fetch_all(&pool).await?;
         state.insert(table.into(), json!(rows));
     }
     let events:Vec<String>=sqlx::query_scalar("SELECT (to_jsonb(t)-'id'-'created_at')::text FROM shadow_v2.acceptance_events t ORDER BY plan_id,cursor").fetch_all(&pool).await?;

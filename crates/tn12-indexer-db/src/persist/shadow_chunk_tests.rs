@@ -241,7 +241,7 @@ async fn semantic_snapshot(conn: &mut sqlx::PgConnection) -> Vec<(String, Vec<St
         "indexer_deferred_decodes",
     ] {
         let query=format!("SELECT (to_jsonb(t)-'id'-'updated_at_ms'-'indexed_at_ms'-'updated_at'-'created_at')::text FROM {table} t ORDER BY 1");
-        let rows = sqlx::query_scalar(&query)
+        let rows = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
             .fetch_all(&mut *conn)
             .await
             .unwrap();

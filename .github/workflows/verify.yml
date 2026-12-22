@@ -126,9 +126,9 @@ jobs:
     - run: cargo test --locked -p tn12-indexer-db --lib shadow_chunk_tests -- --nocapture
     - name: Build persistent replay benchmark
       run: |
-        cargo build --locked -p tn12-indexer-db --example shadow_chunk_bench
+        cargo build --release --locked -p tn12-indexer-db --example shadow_chunk_bench
         mkdir -p chunk-benchmark
-        strip -o chunk-benchmark/shadow_chunk_bench target/debug/examples/shadow_chunk_bench
+        strip -o chunk-benchmark/shadow_chunk_bench target/release/examples/shadow_chunk_bench
         git rev-parse HEAD > chunk-benchmark/tested-sha.txt
     - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
