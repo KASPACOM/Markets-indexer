@@ -7603,9 +7603,6 @@ pub async fn refresh_kcc20_owner_portfolio_assets(pool: &PgPool) -> Result<()> {
     .await?;
 
     // Readers retain the previous committed snapshot until this transaction commits.
-    sqlx::query("DELETE FROM kcc20_owner_portfolio_assets")
-        .execute(&mut *tx)
-        .await?;
     let inserted = sqlx::query(
         r#"
         WITH RECURSIVE freshness AS (
@@ -7765,15 +7762,8 @@ pub async fn refresh_kcc20_owner_portfolio_assets(pool: &PgPool) -> Result<()> {
                 LEFT JOIN blocks b ON b.hash = u.created_block
                 WHERE u.covenant_id = ids.canonical_token_id
                   AND (c.ticker IS NULL OR c.token_name IS NULL OR c.decimals IS NULL)
-                  AND (
-                      descriptor.state ? 'ticker'
-                      OR descriptor.state ? 'tokenName'
-                      OR descriptor.state ? 'name'
-                      OR descriptor.state ? 'decimals'
-                      OR descriptor.state ? 'displayScale'
-                      OR descriptor.state ? 'priceScale'
-                      OR descriptor.state ? 'tokenDisplayScale'
-                  )
+                  AND descriptor.state ?| ARRAY['ticker', 'tokenName', 'name', 'decimals',
+                                                'displayScale', 'priceScale', 'tokenDisplayScale']
                 ORDER BY (u.status = 'active') DESC,
                          b.timestamp_ms DESC NULLS LAST,
                          u.txid DESC,
@@ -7816,15 +7806,13 @@ pub async fn refresh_kcc20_owner_portfolio_assets(pool: &PgPool) -> Result<()> {
             JOIN kcc20_market_summaries summary
               ON summary.token_id = market.market_token_id
             GROUP BY market.canonical_token_id
-        )
-        INSERT INTO kcc20_owner_portfolio_assets (
-            owner_identifier, canonical_token_id, wrapper_id, wrapped_market_id,
+        ),
+        desired (owner_identifier, canonical_token_id, wrapper_id, wrapped_market_id,
             native_balance, orderbook_balance, total_balance, asset_utxo_count,
             open_ask_amount, open_bid_amount, open_order_count,
             best_ask_unit_price_sompi, best_bid_unit_price_sompi, value_sompi,
             fee_ticket_supported, last_change_ms, ticker, token_name, decimals,
-            refreshed_at_ms, source_blue_score
-        )
+            refreshed_at_ms, source_blue_score) AS MATERIALIZED (
         SELECT
             ids.owner_identifier,
             ids.canonical_token_id,
@@ -7873,6 +7861,43 @@ pub async fn refresh_kcc20_owner_portfolio_assets(pool: &PgPool) -> Result<()> {
         LEFT JOIN current_wrappers cw ON cw.canonical_token_id = ids.canonical_token_id
         LEFT JOIN market_prices m ON m.canonical_token_id = ids.canonical_token_id
         LEFT JOIN asset_descriptors d ON d.token_id = ids.canonical_token_id
+        ), removed AS (
+            DELETE FROM kcc20_owner_portfolio_assets old
+            WHERE NOT EXISTS (
+                SELECT 1 FROM desired d
+                WHERE d.owner_identifier = old.owner_identifier
+                  AND d.canonical_token_id = old.canonical_token_id
+            )
+        )
+        INSERT INTO kcc20_owner_portfolio_assets (
+            owner_identifier, canonical_token_id, wrapper_id, wrapped_market_id,
+            native_balance, orderbook_balance, total_balance, asset_utxo_count,
+            open_ask_amount, open_bid_amount, open_order_count,
+            best_ask_unit_price_sompi, best_bid_unit_price_sompi, value_sompi,
+            fee_ticket_supported, last_change_ms, ticker, token_name, decimals,
+            refreshed_at_ms, source_blue_score
+        )
+        SELECT * FROM desired WHERE true
+        ON CONFLICT (owner_identifier, canonical_token_id) DO UPDATE SET
+            wrapper_id = EXCLUDED.wrapper_id,
+            wrapped_market_id = EXCLUDED.wrapped_market_id,
+            native_balance = EXCLUDED.native_balance,
+            orderbook_balance = EXCLUDED.orderbook_balance,
+            total_balance = EXCLUDED.total_balance,
+            asset_utxo_count = EXCLUDED.asset_utxo_count,
+            open_ask_amount = EXCLUDED.open_ask_amount,
+            open_bid_amount = EXCLUDED.open_bid_amount,
+            open_order_count = EXCLUDED.open_order_count,
+            best_ask_unit_price_sompi = EXCLUDED.best_ask_unit_price_sompi,
+            best_bid_unit_price_sompi = EXCLUDED.best_bid_unit_price_sompi,
+            value_sompi = EXCLUDED.value_sompi,
+            fee_ticket_supported = EXCLUDED.fee_ticket_supported,
+            last_change_ms = EXCLUDED.last_change_ms,
+            ticker = EXCLUDED.ticker,
+            token_name = EXCLUDED.token_name,
+            decimals = EXCLUDED.decimals,
+            refreshed_at_ms = EXCLUDED.refreshed_at_ms,
+            source_blue_score = EXCLUDED.source_blue_score
         "#,
     )
     .execute(&mut *tx)
