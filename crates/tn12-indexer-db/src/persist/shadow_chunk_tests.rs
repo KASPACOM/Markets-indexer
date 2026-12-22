@@ -229,3 +229,131 @@ async fn chunk_step_limit_and_non_apply_boundary(pool: PgPool) {
     );
     assert_eq!(cursor(&pool, plan).await, 21);
 }
+
+async fn semantic_snapshot(conn: &mut sqlx::PgConnection) -> Vec<(String, Vec<String>)> {
+    let mut result = vec![];
+    for table in [
+        "covenants",
+        "covenant_utxos",
+        "covenant_actions",
+        "covenant_summaries",
+        "covenant_template_summaries",
+        "indexer_deferred_decodes",
+    ] {
+        let query=format!("SELECT (to_jsonb(t)-'id'-'updated_at_ms'-'indexed_at_ms'-'updated_at'-'created_at')::text FROM {table} t ORDER BY 1");
+        let rows = sqlx::query_scalar(&query)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        result.push((table.into(), rows));
+    }
+    let undo=sqlx::query_scalar("SELECT jsonb_build_array(cursor,table_name,operation,before_row-'id'-'updated_at_ms'-'indexed_at_ms'-'updated_at'-'created_at',after_row-'id'-'updated_at_ms'-'indexed_at_ms'-'updated_at'-'created_at')::text FROM shadow_v2.undo ORDER BY id").fetch_all(&mut *conn).await.unwrap();
+    result.push(("undo".into(), undo));
+    let journal = sqlx::query_scalar(
+        "SELECT jsonb_build_array(cursor,revision,phase)::text FROM shadow_v2.journal ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    result.push(("journal".into(), journal));
+    result
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chunk_dependent_covenants_match_scalar_effects_undo_and_progress(pool: PgPool) {
+    let mut first = shadow_history_scope_tests::fixture(&pool).await;
+    first.accepting_block_time = Some(2000);
+    let mut second = first.clone();
+    second.transaction_id = hex::encode([4u8; 32]);
+    let mut input = first.inputs[0].clone();
+    input.previous_outpoint_hash = first.transaction_id.clone();
+    input.previous_outpoint_index = "0".into();
+    input.previous_outpoint_amount = Some(30);
+    second.inputs = vec![input];
+    let (writer, epoch, plan) = setup(
+        &pool,
+        steps(vec![
+            serde_json::to_value(first).unwrap(),
+            serde_json::to_value(second).unwrap(),
+        ]),
+    )
+    .await;
+    let mut baseline = pool.begin().await.unwrap();
+    writer
+        .apply_shadow_step_in(&mut baseline, epoch, plan, 0)
+        .await
+        .unwrap();
+    writer
+        .apply_shadow_step_in(&mut baseline, epoch, plan, 1)
+        .await
+        .unwrap();
+    let expected = semantic_snapshot(&mut baseline).await;
+    assert!(!expected
+        .iter()
+        .find(|(t, _)| t == "undo")
+        .unwrap()
+        .1
+        .is_empty());
+    baseline.rollback().await.unwrap();
+    let policy = ShadowChunkPolicy {
+        max_elapsed: Duration::from_secs(30),
+        ..Default::default()
+    };
+    let applied = writer
+        .apply_shadow_chunk(epoch, plan, 0, policy)
+        .await
+        .unwrap();
+    assert_eq!((applied.plain_steps, applied.scalar_steps), (0, 2));
+    let actual = semantic_snapshot(&mut pool.acquire().await.unwrap()).await;
+    assert_eq!(actual, expected);
+    let active:(i64,i64)=sqlx::query_as("SELECT count(*),coalesce(sum(amount_sompi),0)::bigint FROM covenant_utxos WHERE status='active'").fetch_one(&pool).await.unwrap();
+    assert_eq!(active, (1, 30));
+    assert_eq!(cursor(&pool, plan).await, 2);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chunk_uncommitted_work_is_invisible_and_cancel_rolls_back(pool: PgPool) {
+    let (writer, epoch, plan) = setup(&pool, steps(vec![body(3, 0), body(4, 0)])).await;
+    sqlx::raw_sql("CREATE FUNCTION shadow_v2.test_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$; CREATE TRIGGER test_hold AFTER INSERT ON shadow_v2.acceptance_events FOR EACH ROW EXECUTE FUNCTION shadow_v2.test_hold();").execute(&pool).await.unwrap();
+    let work = tokio::spawn(async move {
+        writer
+            .apply_shadow_chunk(epoch, plan, 0, ShadowChunkPolicy::default())
+            .await
+    });
+    // Wait for observed database execution, not a timing-only orchestration.
+    let start = std::time::Instant::now();
+    loop {
+        let sleeping:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep')").fetch_one(&pool).await.unwrap();
+        if sleeping {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(cursor(&pool, plan).await, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shadow_v2.acceptance_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    work.abort();
+    let _ = work.await;
+    // Acquire the coordination lock to prove the abandoned transaction has
+    // finished rolling back before checking its effects.
+    let mut check = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM shadow_v2.control WHERE singleton FOR UPDATE")
+        .execute(&mut *check)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shadow_v2.acceptance_events")
+            .fetch_one(&mut *check)
+            .await
+            .unwrap(),
+        0
+    );
+    check.rollback().await.unwrap();
+    assert_eq!(cursor(&pool, plan).await, 0);
+}

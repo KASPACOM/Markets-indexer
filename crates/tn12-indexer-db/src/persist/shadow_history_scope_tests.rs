@@ -1,7 +1,7 @@
 use super::*;
 use tn12_indexer_core::RestTxInput;
 
-async fn fixture(pool: &PgPool) -> RestTransaction {
+pub(super) async fn fixture(pool: &PgPool) -> RestTransaction {
     let reveal = vec![0x51];
     let script = format!("aa20{}87", hex::encode(blake2b_256(&reveal)));
     sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,1,1,'{}',1,true,1)")
