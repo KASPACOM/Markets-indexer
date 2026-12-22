@@ -106,7 +106,10 @@ DROP TRIGGER IF EXISTS split_evidence_pin ON shadow_v2.undo;
 CREATE TRIGGER split_evidence_pin BEFORE DELETE ON shadow_v2.undo
 FOR EACH ROW EXECUTE FUNCTION shadow_v2.guard_undo_retirement();
 
-CREATE OR REPLACE FUNCTION shadow_v2.guard_bank_retention_floor() RETURNS trigger LANGUAGE plpgsql AS $$
+-- Row locks require UPDATE privilege. Keep the projector read-only on control;
+-- this fixed-path trigger takes only the coordination lock as its trusted owner.
+CREATE OR REPLACE FUNCTION shadow_v2.guard_bank_retention_floor() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
     PERFORM 1 FROM shadow_v2.control WHERE singleton FOR SHARE;
     IF NEW.sequence<(SELECT floor_sequence FROM shadow_v2.undo_retention WHERE singleton) THEN

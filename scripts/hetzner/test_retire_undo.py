@@ -193,6 +193,35 @@ class RetireUndo(unittest.TestCase):
             with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                 with self.c.transaction(): self.c.execute('UPDATE shadow_v2.undo_retention SET floor_sequence=1')
 
+    def test_restricted_bank_writer_uses_fenced_floor_without_control_write(self):
+        role='bank_floor_'+uuid.uuid4().hex
+        self.fixture.admin.execute(sql.SQL('CREATE ROLE {}').format(sql.Identifier(role)))
+        def cleanup_role():
+            self.c.execute(sql.SQL('DROP OWNED BY {}').format(sql.Identifier(role)))
+            self.fixture.admin.execute(sql.SQL('DROP ROLE {}').format(sql.Identifier(role)))
+        self.addCleanup(cleanup_role)
+        self.c.execute(sql.SQL('GRANT USAGE ON SCHEMA shadow_v2 TO {}').format(sql.Identifier(role)))
+        self.c.execute(sql.SQL('GRANT SELECT ON shadow_v2.control TO {}').format(sql.Identifier(role)))
+        self.c.execute(sql.SQL('GRANT SELECT,UPDATE ON shadow_v2.bank_progress TO {}').format(sql.Identifier(role)))
+        self.c.execute(Path(__file__).with_name('undo_retention.sql').read_text())
+        self.run_retirement()
+        with self.c.transaction():
+            self.c.execute(sql.SQL('SET LOCAL ROLE {}').format(sql.Identifier(role)))
+            self.c.execute("UPDATE shadow_v2.bank_progress SET sequence=sequence WHERE bank='a'")
+            with self.assertRaisesRegex(psycopg.Error,'recovery floor'):
+                with self.c.transaction(): self.c.execute("UPDATE shadow_v2.bank_progress SET sequence=0 WHERE bank='a'")
+            for statement in ('UPDATE shadow_v2.control SET ready=false', 'UPDATE shadow_v2.undo_retention SET floor_sequence=0'):
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    with self.c.transaction(): self.c.execute(statement)
+            self.assertFalse(self.c.execute("SELECT has_function_privilege(current_user,'shadow_v2.guard_bank_retention_floor()','EXECUTE')").fetchone()[0])
+        with psycopg.connect(os.environ['UNDO_BASE_SOURCE']) as owner:
+            owner.execute('SELECT 1 FROM shadow_v2.control FOR UPDATE')
+            with self.assertRaises(psycopg.errors.LockNotAvailable):
+                with self.c.transaction():
+                    self.c.execute("SET LOCAL lock_timeout='250ms'")
+                    self.c.execute(sql.SQL('SET LOCAL ROLE {}').format(sql.Identifier(role)))
+                    self.c.execute("UPDATE shadow_v2.bank_progress SET sequence=sequence WHERE bank='a'")
+
     def test_semantic_retirement_preserves_relevance_and_charges_pins(self):
         epoch=self.c.execute("SELECT shadow_v2.acquire('active-semantic')").fetchone()[0]
         active=self.c.execute("SELECT shadow_v2.begin_canonical(%s,%s,%s,21,'[]')",(epoch,test_worker_split.H1,bytes([3])*32)).fetchone()[0]
