@@ -130,6 +130,43 @@ class ForeignKeyImpact(unittest.TestCase):
         self.assertEqual(proof.key_bytes, 0)
         self.assertEqual(len(self.required(proof)),1)
 
+    def test_byte_overflow_keeps_unrelated_constraints_incremental(self):
+        self.c.execute('CREATE TABLE other_parent(id integer PRIMARY KEY); CREATE TABLE other_child(id integer PRIMARY KEY,parent_id integer REFERENCES other_parent(id))')
+        proof = self.proof()
+        with patch.object(fk, 'MAX_KEY_BYTES', 1):
+            proof.observe('child', None, {'id': 2, 'parent_id': 1})
+        self.assertTrue(proof.complete)
+        self.assertEqual(proof.key_bytes, 0)
+        self.assertEqual([r['child_table'] for r in self.required(proof)], ['child'])
+        # Later invalid work on another table must still be observed.
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            with self.c.transaction():
+                self.apply(proof, 'other_child', None, {'id': 1, 'parent_id': 999})
+                serving.verify_constraints(self.c, proof)
+        serving.verify_constraints(self.c)
+
+    def test_overflow_releases_both_maps_and_retains_other_keys(self):
+        self.c.execute('CREATE TABLE other_parent(id integer PRIMARY KEY); CREATE TABLE other_child(id integer PRIMARY KEY,parent_id integer REFERENCES other_parent(id))')
+        proof = self.proof()
+        proof.observe('child', None, {'id': 2, 'parent_id': 1})
+        proof.observe('parent', {'id': 42}, None)
+        proof.observe('other_child', None, {'id': 1, 'parent_id': 8})
+        target = next(r['oid'] for r in proof.constraints if r['child_table'] == 'child')
+        other = next(r['oid'] for r in proof.constraints if r['child_table'] == 'other_child')
+        retained = sum(len(key.encode()) for key in proof.child_keys[other])
+        self.assertTrue(proof.child_keys[target])
+        self.assertTrue(proof.parent_keys[target])
+        with patch.object(fk, 'MAX_KEY_BYTES', proof.key_bytes):
+            proof.observe('child', None, {'id': 3, 'parent_id': 999})
+        self.assertTrue(proof.complete)
+        self.assertEqual(proof.full, {target})
+        self.assertEqual(proof.child_keys[target], {})
+        self.assertEqual(proof.parent_keys[target], {})
+        self.assertEqual(proof.key_bytes, retained)
+        self.assertTrue(proof.child_keys[other])
+        proof.observe('child', None, {'id': 4, 'parent_id': 123})
+        self.assertEqual(proof.key_bytes, retained)
+
     def test_changed_child_and_removed_parent_cannot_escape_validation(self):
         with self.assertRaises(psycopg.errors.ForeignKeyViolation):
             with self.c.transaction():
