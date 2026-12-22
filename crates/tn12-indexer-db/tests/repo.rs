@@ -20756,9 +20756,9 @@ async fn kcc20_owner_portfolio_refresh_updates_once_and_rolls_back_atomically(po
             .await
             .unwrap();
     assert_eq!(amount, "9");
-    let before: serde_json::Value =
-        sqlx::query_scalar("SELECT to_jsonb(p) FROM kcc20_owner_portfolio_assets p")
-            .fetch_one(&pool)
+    let before: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT to_jsonb(p) FROM kcc20_owner_portfolio_assets p ORDER BY owner_identifier,canonical_token_id")
+            .fetch_all(&pool)
             .await
             .unwrap();
     sqlx::raw_sql(
@@ -20773,9 +20773,9 @@ async fn kcc20_owner_portfolio_refresh_updates_once_and_rolls_back_atomically(po
     ).execute(&pool).await.unwrap();
     let error = repo::refresh_kcc20_owner_portfolio_assets(&pool).await.unwrap_err();
     assert!(format!("{error:#}").contains("injected refresh failure"));
-    let after: serde_json::Value =
-        sqlx::query_scalar("SELECT to_jsonb(p) FROM kcc20_owner_portfolio_assets p")
-            .fetch_one(&pool)
+    let after: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT to_jsonb(p) FROM kcc20_owner_portfolio_assets p ORDER BY owner_identifier,canonical_token_id")
+            .fetch_all(&pool)
             .await
             .unwrap();
     assert_eq!(before, after);
