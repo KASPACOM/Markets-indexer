@@ -15495,6 +15495,15 @@ async fn kcc20_owner_action_history_backfill_filters_reorg_and_rebuild(pool: PgP
 
 #[sqlx::test(migrations = "./migrations")]
 async fn persist_tx_projects_orderbook_sweep_ask_activity_per_fill(pool: PgPool) {
+    orderbook_sweep_persistence(pool, false).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn ordered_chunk_preserves_orderbook_fills_and_remaining_listing(pool: PgPool) {
+    orderbook_sweep_persistence(pool, true).await;
+}
+
+async fn orderbook_sweep_persistence(pool: PgPool, chunks: bool) {
     let block = insert_block(&pool, 1, 100).await;
     let wrapper = insert_covenant(
         &pool,
@@ -15548,10 +15557,23 @@ async fn persist_tx_projects_orderbook_sweep_ask_activity_per_fill(pool: PgPool)
     .await;
 
     let tx = orderbook_sweep_ask_fill_tx(&wrapper, owner, buyer);
-    PgPersister::new(pool.clone())
-        .persist_tx(&tx)
-        .await
-        .unwrap();
+    let writer = PgPersister::new(pool.clone());
+    if chunks {
+        sqlx::raw_sql(tn12_indexer_db::shadow::MIGRATION).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE shadow_v2.control SET checkpoint_hash=$1,history_start_hash=$1,source_validated=true").bind(vec![0u8;32]).execute(&pool).await.unwrap();
+        sqlx::query("SELECT shadow_v2.install_guards()").execute(&pool).await.unwrap();
+        let epoch:i64=sqlx::query_scalar("SELECT shadow_v2.acquire('order-fill-chunk')").fetch_one(&pool).await.unwrap();
+        let evidence=json!([
+            {"kind":"anchor","evidence":{"hash":tx.accepting_block_hash,"score":201,"time":tx.block_time,"daa":201,"parents":[]}},
+            {"kind":"apply","evidence":tx}
+        ]);
+        let plan:i64=sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,201,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control").bind(epoch).bind(vec![0x56u8;32]).bind(evidence).fetch_one(&pool).await.unwrap();
+        for cursor in 0..2 {
+            assert_eq!(writer.apply_shadow_chunk(epoch,plan,cursor,Default::default()).await.unwrap().steps(),1);
+        }
+    } else {
+        writer.persist_tx(&tx).await.unwrap();
+    }
 
     let actions = repo::actions_by_txid(&pool, &"dd".repeat(32))
         .await
@@ -15612,6 +15634,11 @@ async fn persist_tx_projects_orderbook_sweep_ask_activity_per_fill(pool: PgPool)
     assert_eq!(summary.total_trades, 2);
     assert_eq!(summary.total_volume_sompi, "1500000");
 
+    if chunks {
+        // Split serving projection is independently exercised by the full-schema
+        // fixture. This assertion set covers real decoder/persister fill effects.
+        return;
+    }
     repo::refresh_kcc20_activity_feed(&pool).await.unwrap();
     let activity = repo::kcc20_activity(&pool, &hex::encode(&wrapper), 10, 0)
         .await
