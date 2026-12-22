@@ -8,7 +8,7 @@ Type=oneshot
 # Created only after a full isolated restore and live canary pass.
 # Contains SHADOW_DATABASE_URL and MARKETS_UNDO_BASE_KEY; mode 0600.
 EnvironmentFile=/etc/markets-indexer/undo-retention.env
-ExecStart=/opt/markets-indexer/venv/bin/python /opt/markets-indexer/scripts/hetzner/retire_undo.py run --base-key ${MARKETS_UNDO_BASE_KEY} --semantic --apply --batches 8
+ExecStart=/opt/markets-indexer/venv/bin/python /opt/markets-indexer/scripts/hetzner/retire_undo.py run --base-key ${MARKETS_UNDO_BASE_KEY} --semantic --apply --batches 64
 Nice=15
 CPUQuota=50%
 MemoryMax=256M

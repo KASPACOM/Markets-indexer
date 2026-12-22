@@ -39,6 +39,8 @@ class RetireUndo(unittest.TestCase):
             self.c.execute('INSERT INTO blocks VALUES(%s,20,1000,true)',(test_worker_split.H1,))
             value='x'*100 if self._testMethodName=='test_multiple_batches_for_one_cursor_charge_pin_once' else 'semantic retained'
             self.c.execute('INSERT INTO fixture VALUES(1,%s)',(value,))
+            if self._testMethodName=='test_worker_deadline_stops_between_committed_batches':
+                self.c.execute("INSERT INTO fixture SELECT n,repeat('x',100) FROM generate_series(2,300) n")
             if self._testMethodName=='test_tiny_semantic_page_advances_without_pin_or_deletion':
                 self.c.execute('INSERT INTO tiny_fixture VALUES(1)')
             if self._testMethodName=='test_multiple_batches_for_one_cursor_charge_pin_once':
@@ -142,7 +144,7 @@ class RetireUndo(unittest.TestCase):
 
     def test_semantic_worker_emits_json_after_committing_cleanup(self):
         output=io.StringIO()
-        argv=['retire_undo.py','run','--base-key',self.key,'--semantic','--apply']
+        argv=['retire_undo.py','run','--base-key',self.key,'--semantic','--apply','--batches','64']
         with patch.object(sys,'argv',argv), patch.dict(os.environ,{'SHADOW_DATABASE_URL':os.environ['UNDO_BASE_SOURCE']}), contextlib.redirect_stdout(output):
             retire_undo.main()
         result=json.loads(output.getvalue())
@@ -151,6 +153,22 @@ class RetireUndo(unittest.TestCase):
         self.assertIsInstance(result['pin_bytes'],int)
         self.assertIsInstance(result['reclaimed_bytes'],int)
         self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.undo').fetchone(),(0,))
+
+    def test_worker_deadline_stops_between_committed_batches(self):
+        output=io.StringIO()
+        argv=['retire_undo.py','run','--base-key',self.key,'--semantic','--apply','--batches','64']
+        with patch.object(sys,'argv',argv), patch.dict(os.environ,{'SHADOW_DATABASE_URL':os.environ['UNDO_BASE_SOURCE']}), contextlib.redirect_stdout(output), patch('retire_undo.time.monotonic',side_effect=[0,0,11]):
+            retire_undo.main()
+        reports=[json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(len(reports),1)
+        self.assertEqual(reports[0]['retired'],128)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.undo').fetchone(),(173,))
+        # An excessive invocation allowance is rejected before more cleanup.
+        argv[-1]='65'
+        with patch.object(sys,'argv',argv), patch.dict(os.environ,{'SHADOW_DATABASE_URL':os.environ['UNDO_BASE_SOURCE']}):
+            with self.assertRaisesRegex(ValueError,'batches must be 1..64'):
+                retire_undo.main()
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.undo').fetchone(),(173,))
 
     def test_dry_run_changes_neither_cursor_nor_budget(self):
         before=self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone()
