@@ -195,7 +195,14 @@ async fn cycle(
         super::direct_sync::reconcile_prepared(pool, &mut window.plan).await?;
         reconciled = before != window.plan.steps.as_array().map(Vec::len);
     }
-    let (mut tx, epoch) = acquire_observed(pool, owner, active, &hash, revision).await?;
+    let Some((mut tx, epoch)) = acquire_fresh_observed(
+        pool, owner, active, &hash, revision,
+        || prepared.as_ref().is_some_and(|window| window.is_expired()),
+    ).await? else {
+        *source = None;
+        tracing::info!("refreshing source window expired during admission");
+        return Ok(false);
+    };
     let plan = if let Some(plan) = active {
         plan
     } else {
@@ -204,15 +211,6 @@ async fn cycle(
             window.base.block_hash == hex::encode(&hash) && window.base.blue_score == score as u64,
             "prepared window no longer extends canonical checkpoint"
         );
-        // A long DB outage cannot admit a stale speculative source observation.
-        if window.is_expired() {
-            // Reconciliation or lock contention may age an initially fresh window.
-            // Roll back acquisition before retrying; no plan/effects were admitted.
-            tx.rollback().await?;
-            *source = None;
-            tracing::info!("refreshing source window expired during admission");
-            return Ok(false);
-        }
         super::staged_steps::begin(
             &mut tx,
             epoch,
@@ -254,6 +252,23 @@ async fn cycle(
     );
     // prepared's byte slot is released only after durable application.
     Ok(true)
+}
+
+/// Refresh stale speculation without treating queue/lock delay as a failed plan.
+/// The second check prevents a long lock wait from admitting old evidence.
+async fn acquire_fresh_observed<'a>(
+    pool: &'a PgPool, owner: &str, active: Option<i64>, hash: &[u8], revision: i64,
+    mut expired: impl FnMut() -> bool,
+) -> Result<Option<(sqlx::Transaction<'a, sqlx::Postgres>, i64)>> {
+    if expired() {
+        return Ok(None);
+    }
+    let (tx, epoch) = acquire_observed(pool, owner, active, hash, revision).await?;
+    if expired() {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    Ok(Some((tx, epoch)))
 }
 
 /// Compare the observed revision too: direct completions intentionally retain
