@@ -36,6 +36,7 @@ TOKEN_UNDO_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/015_serving_to
 BUDGET_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/019_serving_projection_budget.sql'
 REFRESH_UNDO_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/020_serving_refresh_undo.sql'
 IDENTITY_COUNT_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/025_identity_pending_count.sql'
+PAGE_COMMIT_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/024_serving_page_commit.sql'
 # Decode the candidate, never the indexed column. Invalid or uppercase evidence
 # did not match encode(bytea, 'hex') before and must not acquire new matches.
 GENESIS_MATCH = "c.genesis_txid=CASE WHEN s.evidence->>'transaction_id' ~ '^([0-9a-f][0-9a-f])*$' THEN decode(s.evidence->>'transaction_id','hex') END"
@@ -79,12 +80,14 @@ def migrate(source_env, bank_envs):
                 bank.execute(TOKEN_UNDO_SQL.read_text())
                 bank.execute(BUDGET_SQL.read_text())
                 bank.execute(REFRESH_UNDO_SQL.read_text())
+                bank.execute(PAGE_COMMIT_SQL.read_text())
                 install_identity_count(bank)
 
 
 def install_identity_count(connection):
     if one(connection,"SELECT to_regclass('public.indexer_deferred_decodes') IS NOT NULL AS installed")['installed']:
         connection.execute(IDENTITY_COUNT_SQL.read_text())
+
 
 
 def require(value, message):
@@ -191,6 +194,7 @@ def seed(source_env, bank_envs, recovery=False):
                         bank.execute('INSERT INTO shadow_v2.identity(network,instance_id,format_version) VALUES(%s,%s,3)', (ident['network'],ident['instance_id']))
                         bank.execute(BUDGET_SQL.read_text())
                         bank.execute(REFRESH_UNDO_SQL.read_text())
+                        bank.execute(PAGE_COMMIT_SQL.read_text())
                     subprocess.run([pg_tool('pg_restore',major), '--dbname='+db, '--no-owner','--no-acl','--exit-on-error',str(archive)],
                                    env=pg_environment(env), check=True, timeout=3600)
                     with bank.transaction():
@@ -264,17 +268,18 @@ def apply_completion(source, bank, completed, fk_impact=None):
     require_retained_undo(source,state['sequence'])
     require(bytes(state['checkpoint_hash']) == bytes(completed['base_hash']), 'bank checkpoint continuity mismatch')
     require(state['decoder_revision'] == completed['decoder_revision'], 'decoder mismatch')
+    cursor = state['delta_cursor']
     while True:
-        cursor = one(bank, 'SELECT delta_cursor FROM serving_v2.bank')['delta_cursor']
         rows = source.execute('SELECT * FROM (SELECT u.*,sum(coalesce(octet_length(before_row::text),0)+coalesce(octet_length(after_row::text),0)+256) OVER(ORDER BY id) AS bytes FROM (SELECT * FROM shadow_v2.undo WHERE plan_id=%s AND id>%s AND id<=%s ORDER BY id LIMIT %s) u) bounded WHERE bytes<=16777216 ORDER BY id',
                               (completed['plan_id'],cursor,completed['undo_end'],MAX_PAGE)).fetchall()
         if not rows:
             require(completed['undo_end']==0 or cursor==completed['undo_end'], 'canonical delta stream incomplete or row exceeds byte budget')
             break
         with bank.transaction():
-            bank.execute('SELECT serving_v2.apply_page(%s)', (Jsonb([
+            committed = bank.execute('SELECT serving_v2.apply_page(%s) AS cursor', (Jsonb([
                 {key:row[key] for key in ('id','table_name','before_row','after_row')}
-                for row in rows]),))
+                for row in rows]),)).fetchone()['cursor']
+        cursor = committed
         if fk_impact is not None:
             for row in rows:
                 fk_impact.observe(row['table_name'],row['before_row'],row['after_row'])
