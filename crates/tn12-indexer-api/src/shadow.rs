@@ -654,7 +654,15 @@ pub async fn adapt_freshness(pool: &PgPool, value: &mut serde_json::Value) -> an
         && row.get::<Option<i64>, _>("active_plan").is_none()
         && source_age.is_some_and(|age| (-5.0..=60.0).contains(&age));
     let projections = &value["projections"];
-    let identity_pending:i64=sqlx::query_scalar("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%'").fetch_one(pool).await?;
+    let counted: bool = sqlx::query_scalar("SELECT to_regclass('shadow_v2.identity_pending_count') IS NOT NULL")
+        .fetch_one(pool).await?;
+    let identity_pending: i64 = if counted {
+        sqlx::query_scalar("SELECT pending FROM shadow_v2.identity_pending_count WHERE singleton")
+            .fetch_one(pool).await?
+    } else {
+        sqlx::query_scalar("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%'")
+            .fetch_one(pool).await?
+    };
     let pending = [
         "market",
         "tokenPage",

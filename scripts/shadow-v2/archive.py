@@ -21,6 +21,10 @@ def export(args):
             floor=c.execute('SELECT plan_id FROM shadow_v2.retention_floor').fetchone()[0]
             if args.after_plan < floor:
                 raise ValueError('archive crosses retained recovery boundary; use a newer snapshot')
+        if c.execute("SELECT to_regclass('shadow_v2.undo_retention') IS NOT NULL").fetchone()[0]:
+            boundary=c.execute('SELECT x.plan_id FROM shadow_v2.undo_retention r JOIN shadow_v2.completions x ON x.sequence=r.floor_sequence WHERE r.singleton').fetchone()
+            if boundary and args.after_plan<boundary[0]:
+                raise ValueError('archive crosses undo recovery boundary; use a newer snapshot')
         network,instance=c.execute('SELECT network,instance_id::text FROM shadow_v2.identity').fetchone();manifest['network']=network;manifest['instance_id']=instance
         plans=c.execute("SELECT id,encode(base_hash,'hex'),encode(target_hash,'hex'),target_score FROM shadow_v2.plans WHERE id>%s AND status='completed' ORDER BY id LIMIT %s",(args.after_plan,args.limit)).fetchall()
         previous=None

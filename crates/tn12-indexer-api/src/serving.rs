@@ -446,7 +446,7 @@ async fn pinned_with_selection_budget(
         return Ok(Json(value).into_response());
     }
     if request.uri().path() == "/metrics" {
-        let row = sqlx::query("SELECT c.checkpoint_score,c.revision,c.epoch,extract(epoch FROM clock_timestamp()-c.source_checked_at)::float8 AS source_age,s.sequence,s.checkpoint_score AS serving_score,(s.ready AND NOT s.invalidation_pending AND s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-30000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) AS ready,s.generation FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s")
+        let row = sqlx::query("SELECT c.retained_bytes,c.max_retained_bytes,extract(epoch FROM clock_timestamp())::float8 AS capacity_checked_at,c.checkpoint_score,c.revision,c.epoch,extract(epoch FROM clock_timestamp()-c.source_checked_at)::float8 AS source_age,s.sequence,s.checkpoint_score AS serving_score,(s.ready AND NOT s.invalidation_pending AND s.checkpoint_ms BETWEEN (extract(epoch FROM clock_timestamp())*1000)::bigint-30000 AND (extract(epoch FROM clock_timestamp())*1000)::bigint+1000) AS ready,s.generation FROM shadow_v2.control c CROSS JOIN shadow_v2.serving s")
             .fetch_one(&state.canonical).await?;
         let installed: bool =
             sqlx::query_scalar("SELECT to_regclass('shadow_v2.history_control') IS NOT NULL")
@@ -481,7 +481,10 @@ async fn pinned_with_selection_budget(
             "shadow_ready {}\nshadow_checkpoint_blue_score {}\nshadow_source_age_seconds {}\nshadow_generation {}\nshadow_epoch {}\nshadow_revision {}\nshadow_serving_checkpoint_blue_score {}\nshadow_projection_sequence {}\n",
             u8::from(row.get::<bool,_>("ready")),row.get::<Option<i64>,_>("checkpoint_score").unwrap_or(0),
             row.get::<Option<f64>,_>("source_age").unwrap_or(-1.0),row.get::<i64,_>("generation"),row.get::<i64,_>("epoch"),
-            row.get::<i64,_>("revision"),row.get::<Option<i64>,_>("serving_score").unwrap_or(0),row.get::<i64,_>("sequence"))+&history+&state.freshness_metrics.render()).into_response());
+            row.get::<i64,_>("revision"),row.get::<Option<i64>,_>("serving_score").unwrap_or(0),row.get::<i64,_>("sequence"))
+            + &format!("shadow_retained_evidence_bytes {}\nshadow_max_retained_evidence_bytes {}\nmarkets_capacity_probe_checked_at_seconds {}\n",
+                row.get::<i64,_>("retained_bytes"),row.get::<i64,_>("max_retained_bytes"),row.get::<f64,_>("capacity_checked_at"))
+            +&history+&state.freshness_metrics.render()).into_response());
     }
     // READ COMMITTED deliberately rechecks the selector after acquiring a bank
     // lock. A stale snapshot must never pin a bank that has since been reused.
