@@ -31,7 +31,9 @@ def backup(args):
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     with connect(args.source_env) as c:
         c.execute('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
-        c.execute("SET LOCAL timezone='UTC'; SET LOCAL bytea_output='hex'")
+        # The snapshot keeper is intentionally idle while the bounded pg_dump
+        # child runs. Override only this transaction, never the database policy.
+        c.execute("SET LOCAL timezone='UTC'; SET LOCAL bytea_output='hex'; SET LOCAL idle_in_transaction_session_timeout=0")
         frozen = state(c)
         control = frozen['control']
         if frozen['identity']['format_version'] != 2 or not control['source_validated'] or not control['checkpoint_hash']:
@@ -41,9 +43,9 @@ def backup(args):
         verify_export_decoder(c, args.decoder_revision)
         snapshot_id = c.execute('SELECT pg_export_snapshot()').fetchone()[0]
         major = c.info.server_version//10000
-        subprocess.run([pg_tool('pg_dump', major), '--format=custom', '--no-owner',
+        subprocess.run([pg_tool('pg_dump', major), '--format=custom', '--compress=1', '--no-owner',
                         '--snapshot='+snapshot_id, '--file='+str(directory/'database.dump')],
-                       env=pg_environment(args.source_env), check=True)
+                       env=pg_environment(args.source_env), check=True, timeout=10800)
         active = copy_out(c, "SELECT * FROM covenant_utxos WHERE status='active' ORDER BY txid,vout", directory/'active-utxos.copy')
     manifest = {'format': FORMAT, 'state': frozen, 'decoder_revision': args.decoder_revision,
                 'postgres_major': major, 'active_utxos': active,
