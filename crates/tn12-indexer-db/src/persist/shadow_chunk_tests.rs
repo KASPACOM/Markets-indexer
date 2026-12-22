@@ -238,6 +238,7 @@ async fn semantic_snapshot(conn: &mut sqlx::PgConnection) -> Vec<(String, Vec<St
         "covenant_actions",
         "covenant_summaries",
         "covenant_template_summaries",
+        "kcc20_holders",
         "indexer_deferred_decodes",
     ] {
         let query=format!("SELECT (to_jsonb(t)-'id'-'updated_at_ms'-'indexed_at_ms'-'updated_at'-'created_at')::text FROM {table} t ORDER BY 1");
@@ -248,7 +249,45 @@ async fn semantic_snapshot(conn: &mut sqlx::PgConnection) -> Vec<(String, Vec<St
         result.push((table.into(), rows));
     }
     let undo=sqlx::query_scalar("SELECT jsonb_build_array(cursor,table_name,operation,before_row-'id'-'updated_at_ms'-'indexed_at_ms'-'updated_at'-'created_at',after_row-'id'-'updated_at_ms'-'indexed_at_ms'-'updated_at'-'created_at')::text FROM shadow_v2.undo ORDER BY id").fetch_all(&mut *conn).await.unwrap();
-    result.push(("undo".into(), undo));
+    // Participant rows are emitted from a HashMap. Preserve statement/cursor
+    // ordering, but compare independent INSERT/DELETE rows within each contiguous
+    // same-cursor/table/operation run as a set. UPDATE ordering is unchanged.
+    let mut undo: Vec<Value> = undo
+        .into_iter()
+        .map(|row: String| serde_json::from_str(&row).unwrap())
+        .collect();
+    for row in &mut undo {
+        if row[1] == "kcc20_projection_dirty" {
+            for i in [3, 4] {
+                if let Some(fields) = row[i].as_object_mut() {
+                    if let Some(time) = fields.remove("created_at_ms") {
+                        assert!(time.as_i64().is_some_and(|t| t > 0));
+                    }
+                }
+            }
+        }
+    }
+    let mut i = 0;
+    while i < undo.len() {
+        if undo[i][1] == "covenant_participants"
+            && (undo[i][2] == "INSERT" || undo[i][2] == "DELETE")
+        {
+            let mut end = i + 1;
+            while end < undo.len()
+                && undo[end].as_array().unwrap()[0..3] == undo[i].as_array().unwrap()[0..3]
+            {
+                end += 1;
+            }
+            undo[i..end].sort_by_key(Value::to_string);
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    result.push((
+        "undo".into(),
+        undo.into_iter().map(|row| row.to_string()).collect(),
+    ));
     let journal = sqlx::query_scalar(
         "SELECT jsonb_build_array(cursor,revision,phase)::text FROM shadow_v2.journal ORDER BY id",
     )
@@ -356,4 +395,49 @@ async fn chunk_uncommitted_work_is_invisible_and_cancel_rolls_back(pool: PgPool)
     );
     check.rollback().await.unwrap();
     assert_eq!(cursor(&pool, plan).await, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chunk_real_token_lineage_matches_scalar_balances(pool: PgPool) {
+    let bodies: Vec<RestTransaction> = serde_json::from_str(include_str!(
+        "../../../../fixtures/kcom-claim-tn10-live/ordered-token-and-main.json"
+    ))
+    .unwrap();
+    let mut input = vec![];
+    for body in bodies.into_iter().take(4) {
+        input.push(serde_json::json!({"kind":"anchor","evidence":{"hash":body.accepting_block_hash,"score":body.accepting_block_blue_score,"time":body.accepting_block_time.unwrap_or(body.block_time),"daa":body.accepting_block_blue_score,"parents":[]}}));
+        input.push(serde_json::json!({"kind":"apply","evidence":body}));
+    }
+    let count = input.len() as i64;
+    let (writer, epoch, plan) = setup(&pool, Value::Array(input)).await;
+    let mut baseline = pool.begin().await.unwrap();
+    for at in 0..count {
+        writer
+            .apply_shadow_step_in(&mut baseline, epoch, plan, at)
+            .await
+            .unwrap();
+    }
+    let expected = semantic_snapshot(&mut baseline).await;
+    assert!(
+        !expected
+            .iter()
+            .find(|(t, _)| t == "kcc20_holders")
+            .unwrap()
+            .1
+            .is_empty(),
+        "must exercise real token balances, not only deferred evidence"
+    );
+    baseline.rollback().await.unwrap();
+    let mut at = 0;
+    while at < count {
+        at += writer
+            .apply_shadow_chunk(epoch, plan, at, Default::default())
+            .await
+            .unwrap()
+            .steps();
+    }
+    assert_eq!(
+        semantic_snapshot(&mut pool.acquire().await.unwrap()).await,
+        expected
+    );
 }
