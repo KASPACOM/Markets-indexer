@@ -129,6 +129,22 @@ class RetireUndo(unittest.TestCase):
         self.assertEqual(self.c.execute('SELECT scan_id FROM shadow_v2.undo_retention').fetchone(),(0,))
         self.assertEqual(self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone(),before)
 
+    def test_existing_control_reader_can_read_floor_but_cannot_mutate_it(self):
+        role='floor_reader_'+uuid.uuid4().hex
+        self.fixture.admin.execute(sql.SQL('CREATE ROLE {}').format(sql.Identifier(role)))
+        def cleanup_role():
+            self.c.execute(sql.SQL('DROP OWNED BY {}').format(sql.Identifier(role)))
+            self.fixture.admin.execute(sql.SQL('DROP ROLE {}').format(sql.Identifier(role)))
+        self.addCleanup(cleanup_role)
+        self.c.execute(sql.SQL('GRANT USAGE ON SCHEMA shadow_v2 TO {}').format(sql.Identifier(role)))
+        self.c.execute(sql.SQL('GRANT SELECT ON shadow_v2.control TO {}').format(sql.Identifier(role)))
+        self.c.execute(Path(__file__).with_name('undo_retention.sql').read_text())
+        with self.c.transaction():
+            self.c.execute(sql.SQL('SET LOCAL ROLE {}').format(sql.Identifier(role)))
+            self.assertEqual(self.c.execute('SELECT floor_sequence FROM shadow_v2.undo_retention').fetchone(),(0,))
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                with self.c.transaction(): self.c.execute('UPDATE shadow_v2.undo_retention SET floor_sequence=1')
+
     def test_semantic_retirement_preserves_relevance_and_charges_pins(self):
         epoch=self.c.execute("SELECT shadow_v2.acquire('active-semantic')").fetchone()[0]
         active=self.c.execute("SELECT shadow_v2.begin_canonical(%s,%s,%s,21,'[]')",(epoch,test_worker_split.H1,bytes([3])*32)).fetchone()[0]

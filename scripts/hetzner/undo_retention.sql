@@ -120,3 +120,19 @@ FOR EACH ROW EXECUTE FUNCTION shadow_v2.guard_bank_retention_floor();
 
 REVOKE ALL ON shadow_v2.recovery_bases,shadow_v2.undo_retention,shadow_v2.undo_retirement_batches FROM PUBLIC;
 REVOKE ALL ON FUNCTION shadow_v2.guard_undo_retirement(),shadow_v2.guard_bank_retention_floor() FROM PUBLIC;
+
+-- Installation can run as the database administrator while serving workers use
+-- the existing restricted control reader. Only the replay floor is public to
+-- those readers; recovery artifacts and maintenance writes stay restricted.
+DO $$
+DECLARE permission record; role_name text;
+BEGIN
+    FOR permission IN
+        SELECT a.grantee FROM pg_class c,
+          LATERAL aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
+        WHERE c.oid='shadow_v2.control'::regclass AND a.privilege_type='SELECT'
+    LOOP
+        role_name:=CASE WHEN permission.grantee=0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(permission.grantee)) END;
+        EXECUTE format('GRANT SELECT ON shadow_v2.undo_retention TO %s',role_name);
+    END LOOP;
+END $$;
