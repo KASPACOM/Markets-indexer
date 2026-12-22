@@ -1,0 +1,2 @@
+# Direct-node health observation; no wallet or transaction submission dependency.
+websockets==15.0.1

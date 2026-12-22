@@ -7,14 +7,16 @@ import os
 from pathlib import Path
 import subprocess
 import time
-import urllib.request
+from node_head import observe
 
-SOURCE = 'https://tn10-node.kaspa.com/rest/info/health'
+SOURCE = os.environ.get('MARKETS_NODE_JSON_RPC', 'ws://65.108.107.30:18210')
 SQL = """
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL statement_timeout = '3s';
 SET LOCAL lock_timeout = '1s';
 SELECT json_build_object(
+ 'retained_bytes', c.retained_bytes,
+ 'max_retained_bytes', c.max_retained_bytes,
  'ingestion_score', c.checkpoint_score,
  'ingestion_ms', b.timestamp_ms,
  'serving_score', s.checkpoint_score,
@@ -33,13 +35,10 @@ def number(value):
 
 
 def observations(checkpoints, source, now):
-    servers = [s for s in source['kaspadServers'] if s.get('isSynced') is True]
-    tip = max(number(s['blueScore']) for s in servers)
-    database = source['database']
-    source_score = number(database['blueScore'])
-    source_ms = number(database['acceptedTxBlockTime'])
-    if database.get('isSynced') is not True or not -5 <= now - source_ms / 1000 <= 60 or not 0 <= tip - source_score <= 100:
-        raise ValueError('source chain observation is stale or unsynced')
+    tip = number(source['score'])
+    source_ms = number(source['timestamp_ms'])
+    if not -5 <= now - source_ms / 1000 <= 60:
+        raise ValueError('node head observation is stale')
     result = []
     for stage in ('ingestion', 'serving'):
         checkpoint_ms = number(checkpoints[stage + '_ms'])
@@ -53,16 +52,21 @@ def observations(checkpoints, source, now):
     return result
 
 
-def collect():
+def collect_checkpoints():
     completed = subprocess.run(
         ['docker', 'exec', '-i', 'markets-postgres', 'psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1',
          '-U', 'markets_admin', '-d', 'markets_v2'],
         input=SQL, capture_output=True, text=True, timeout=6, check=True)
-    checkpoints = json.loads(completed.stdout)
-    request = urllib.request.Request(SOURCE, headers={'User-Agent': 'MarketsChainLag/1', 'Accept': 'application/json'})
-    with urllib.request.urlopen(request, timeout=8) as response:
-        source = json.loads(response.read(65537))
-    return observations(checkpoints, source, time.time())
+    return json.loads(completed.stdout)
+
+
+def capacity_metrics(checkpoints, now):
+    used, maximum = checkpoints['retained_bytes'], checkpoints['max_retained_bytes']
+    if type(used) is not int or type(maximum) is not int or maximum <= 0 or not 0 <= used <= maximum:
+        raise ValueError('invalid capacity accounting')
+    return [f'shadow_retained_evidence_bytes {used}',
+            f'shadow_max_retained_evidence_bytes {maximum}',
+            f'markets_capacity_probe_checked_at_seconds {int(now)}']
 
 
 def write_metrics(path, lines):
@@ -85,8 +89,15 @@ def main():
         'markets_lag_probe_success 0',
         f'markets_lag_probe_checked_at_seconds {int(time.time())}',
     ])
+    capacity = []
     try:
-        lines = collect()
+        checkpoints = collect_checkpoints()
+        capacity = capacity_metrics(checkpoints, time.time())
+        # Capacity remains observable during an independent node RPC failure.
+        write_metrics(args.metrics_file, [
+            'markets_lag_probe_success 0',
+            f'markets_lag_probe_checked_at_seconds {int(time.time())}', *capacity])
+        lines = observations(checkpoints, observe(SOURCE), time.time())
         success = 1
     except Exception as error:
         # Do not export old lag values or secret-bearing exception messages.
@@ -94,7 +105,7 @@ def main():
         print('Chain lag measurement failed: ' + type(error).__name__, flush=True)
     write_metrics(args.metrics_file, [
         f'markets_lag_probe_success {success}',
-        f'markets_lag_probe_checked_at_seconds {int(time.time())}', *lines])
+        f'markets_lag_probe_checked_at_seconds {int(time.time())}', *capacity, *lines])
     return 0 if success else 1
 
 

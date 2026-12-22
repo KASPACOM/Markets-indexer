@@ -35,6 +35,7 @@ BANK_KEY_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/011_serving_bank
 TOKEN_UNDO_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/015_serving_token_undo.sql'
 BUDGET_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/019_serving_projection_budget.sql'
 REFRESH_UNDO_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/020_serving_refresh_undo.sql'
+IDENTITY_COUNT_SQL = ROOT / 'crates/tn12-indexer-db/shadow-migrations/025_identity_pending_count.sql'
 # Decode the candidate, never the indexed column. Invalid or uppercase evidence
 # did not match encode(bytea, 'hex') before and must not acquire new matches.
 GENESIS_MATCH = "c.genesis_txid=CASE WHEN s.evidence->>'transaction_id' ~ '^([0-9a-f][0-9a-f])*$' THEN decode(s.evidence->>'transaction_id','hex') END"
@@ -78,6 +79,12 @@ def migrate(source_env, bank_envs):
                 bank.execute(TOKEN_UNDO_SQL.read_text())
                 bank.execute(BUDGET_SQL.read_text())
                 bank.execute(REFRESH_UNDO_SQL.read_text())
+                install_identity_count(bank)
+
+
+def install_identity_count(connection):
+    if one(connection,"SELECT to_regclass('public.indexer_deferred_decodes') IS NOT NULL AS installed")['installed']:
+        connection.execute(IDENTITY_COUNT_SQL.read_text())
 
 
 def require(value, message):
@@ -130,7 +137,7 @@ def table_digest(c, table):
     return count, digest.hexdigest()
 
 
-def seed(source_env, bank_envs):
+def seed(source_env, bank_envs, recovery=False):
     """Both pre-provisioned empty banks share one source snapshot/checkpoint."""
     with connect(source_env) as source, tempfile.TemporaryDirectory(prefix='markets-serving-') as tmp:
         require(identity(source)['format_version'] == 2, 'canonical database must be format 2')
@@ -140,7 +147,13 @@ def seed(source_env, bank_envs):
             control = one(source, 'SELECT to_jsonb(c) AS metadata,active_plan,owner_id,checkpoint_hash,revision FROM shadow_v2.control c FOR SHARE')
             require(control['active_plan'] is None and control['owner_id'] is None, 'seed requires drained canonical writer')
             require(not one(source, 'SELECT ready FROM shadow_v2.serving')['ready'], 'cannot reseed published banks')
-            require(one(source, 'SELECT count(*) AS n FROM shadow_v2.completions')['n'] == 0, 'seed before starting split ingestion')
+            completion=source.execute('SELECT * FROM shadow_v2.completions ORDER BY sequence DESC LIMIT 1').fetchone()
+            require(recovery or completion is None,'seed before starting split ingestion; recovery seed must be explicit')
+            base_sequence,base_cursor,base_epoch=0,0,0
+            if completion is not None:
+                require(bytes(completion['target_hash'])==bytes(control['checkpoint_hash']) and completion['revision']==control['revision'],'recovery seed checkpoint mismatch')
+                base_sequence,base_cursor,base_epoch=completion['sequence'],completion['undo_end'],completion['reorg_epoch']
+            require_retained_undo(source,base_sequence)
             snapshot = one(source, 'SELECT pg_export_snapshot() AS id')['id']
             major = source.info.server_version // 10000
             archive = Path(tmp) / 'public.dump'
@@ -161,6 +174,10 @@ def seed(source_env, bank_envs):
                     with bank.transaction():
                         bank.execute('DROP SCHEMA public')  # Empty only; deliberately no CASCADE.
                         bank.execute(BANK_SQL.read_text())
+                        if one(source,"SELECT to_regclass('shadow_v2.identity_pending_count') IS NOT NULL AS installed")['installed']:
+                            bank.execute('CREATE TABLE shadow_v2.identity_pending_count(singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),pending bigint NOT NULL CHECK(pending>=0)); INSERT INTO shadow_v2.identity_pending_count VALUES(true,0)')
+                            definition=one(source,"SELECT pg_get_functiondef('shadow_v2.account_identity_pending()'::regprocedure) AS definition")['definition']
+                            bank.execute(definition)
                         bank.execute(PAGE_SQL.read_text())
                         bank.execute(METADATA_SQL.read_text())
                         bank.execute(KEY_SQL.read_text())
@@ -182,10 +199,11 @@ def seed(source_env, bank_envs):
                         metadata(bank,control['metadata'],0)
                         for name in tables:
                             require(table_digest(bank,name) == expected[name], 'seed row digest differs: '+name)
-                        bank.execute('UPDATE serving_v2.bank SET building=false,verified=true')
+                        bank.execute('UPDATE serving_v2.bank SET building=false,verified=true,sequence=%s,delta_cursor=%s,reorg_epoch=%s',(base_sequence,base_cursor,base_epoch))
                         bank.execute('UPDATE shadow_v2.control SET ready=false')
-                    source.execute('UPDATE shadow_v2.bank_progress SET checkpoint_hash=%s,revision=%s WHERE bank=%s',
-                                   (control['checkpoint_hash'],control['revision'],label))
+                        install_identity_count(bank)
+                    source.execute('UPDATE shadow_v2.bank_progress SET checkpoint_hash=%s,revision=%s,sequence=%s,reorg_epoch=%s WHERE bank=%s',
+                                   (control['checkpoint_hash'],control['revision'],base_sequence,base_epoch,label))
             print(json.dumps({'status':'seeded','tables':len(tables),'checkpoint':bytes(control['checkpoint_hash']).hex(),'ready':False}))
 
 
@@ -234,8 +252,16 @@ def transfer_proofs(source, bank, plan_id):
             ordinal = rows[-1]['ordinal']
 
 
+def require_retained_undo(source, sequence):
+    installed=one(source,"SELECT to_regclass('shadow_v2.undo_retention') IS NOT NULL AS installed")['installed']
+    if installed:
+        floor=one(source,'SELECT floor_sequence FROM shadow_v2.undo_retention WHERE singleton')['floor_sequence']
+        require(sequence>=floor,'serving bank crosses undo recovery floor; restore a verified base')
+
+
 def apply_completion(source, bank, completed, fk_impact=None):
     state = one(bank, 'SELECT * FROM serving_v2.bank')
+    require_retained_undo(source,state['sequence'])
     require(bytes(state['checkpoint_hash']) == bytes(completed['base_hash']), 'bank checkpoint continuity mismatch')
     require(state['decoder_revision'] == completed['decoder_revision'], 'decoder mismatch')
     while True:
@@ -299,6 +325,7 @@ def can_keep_projection(source, bank, state, target):
     # for the next refresh; unmigrated banks retain their 128 MiB limit.
     if state['sequence'] <= 0 or state['building'] or not state['verified'] or state['projection_bytes'] >= state.get('projection_limit_bytes', 134217728)//2:
         return False
+    require_retained_undo(source,state['sequence'])
     # A sealed bank can still have failed final publication. Require the exact
     # last successful acknowledgement, not its local verified flag alone.
     acknowledged = source.execute('SELECT 1 FROM shadow_v2.bank_progress WHERE bank=%s AND sequence=%s AND revision=%s AND checkpoint_hash=%s AND reorg_epoch=%s',
@@ -336,6 +363,7 @@ def build_once(source, bank_envs, binary):
         env = bank_envs[0 if label == 'a' else 1]
         with connect(env) as bank:
             state = one(bank, 'SELECT * FROM serving_v2.bank')
+            require_retained_undo(source,state['sequence'])
             require(state['bank'] == label and state['instance_id'] == identity(source)['instance_id'], 'bank identity mismatch')
             require(state['sequence'] <= target['sequence'], 'bank ahead of canonical completion')
             with stage('reuse_check', bank=label, sequence=state['sequence']):
@@ -420,10 +448,11 @@ def main():
     parser.add_argument('--bank-b-env', default='SERVING_B_DATABASE_URL')
     parser.add_argument('--binary', default='tn10-shadow-indexer')
     parser.add_argument('--once', action='store_true')
+    parser.add_argument('--recovery-base',action='store_true',help='Seed empty banks from a drained, fenced recovery checkpoint')
     args = parser.parse_args()
     banks = (args.bank_a_env,args.bank_b_env)
     if args.command == 'seed':
-        seed(args.source_env,banks)
+        seed(args.source_env,banks,recovery=args.recovery_base)
         return
     if args.command == 'migrate':
         migrate(args.source_env,banks)

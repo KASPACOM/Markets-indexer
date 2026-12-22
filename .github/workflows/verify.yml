@@ -49,7 +49,7 @@ jobs:
         "$SHADOW_PG_BIN/pg_restore" --version
 
         '
-    - run: pip install -r scripts/shadow-v2/requirements.txt
+    - run: pip install -r scripts/shadow-v2/requirements.txt -r scripts/hetzner/requirements.txt
     - run: python3 -m unittest discover -s scripts/tests -p test_dev_parity.py -v
     - run: python scripts/ci/verify_serving_inventory.py
     - run: python scripts/shadow-v2/test_active_invariants.py
@@ -150,7 +150,7 @@ jobs:
           docker cp '${{ job.services.postgres.id }}:/usr/lib/postgresql/16/bin/'"$tool" /tmp/split-pg-client/
         done
         echo 'SHADOW_PG_BIN=/tmp/split-pg-client' >> "$GITHUB_ENV"
-    - run: pip install -r scripts/shadow-v2/requirements.txt
+    - run: pip install -r scripts/shadow-v2/requirements.txt -r scripts/hetzner/requirements.txt
     - name: Full-schema serving projection and two-bank publication
       env:
         SHADOW_TEST_ADMIN_DSN: postgresql://shadow_test:shadow_test@127.0.0.1:5432/postgres
