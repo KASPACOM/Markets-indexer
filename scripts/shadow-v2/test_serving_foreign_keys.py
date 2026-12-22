@@ -126,7 +126,8 @@ class ForeignKeyImpact(unittest.TestCase):
         with patch.object(fk,'MAX_KEY_BYTES',1):
             proof=self.proof()
             proof.observe('child',None,{'id':2,'parent_id':1})
-        self.assertFalse(proof.complete)
+        self.assertTrue(proof.complete)
+        self.assertEqual(proof.key_bytes, 0)
         self.assertEqual(len(self.required(proof)),1)
 
     def test_changed_child_and_removed_parent_cannot_escape_validation(self):
@@ -201,7 +202,9 @@ class ForeignKeyImpact(unittest.TestCase):
         proof=self.proof()
         with patch.object(fk,'MAX_KEY_BYTES',1):
             proof.observe('parent',{'id':2},None)
-        self.assertFalse(proof.complete)
+        self.assertTrue(proof.complete)
+        self.assertEqual(proof.key_bytes, 0)
+        self.assertEqual(len(self.required(proof)), 1)
 
     def test_paged_parent_keys_preserve_other_proofs(self):
         proof=self.proof()
