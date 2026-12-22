@@ -57,6 +57,18 @@ after the isolated restoration and deletion rehearsal pass. Artifact disappearan
 or changes stop the worker. Keep the local base; do not delete it while it
 supports a retirement floor. A replacement needs its own restore receipt.
 
+For a full-volume drill, use a separate PostgreSQL **instance**, with a dedicated
+data directory and loopback port. A second database in the live instance shares
+transaction and vacuum resources. In the DEV drill, the long restore transaction
+held the oldest snapshot horizon while dead control-row versions accumulated;
+the horizon advanced and vacuum caught up after that test was stopped. Preserve
+the single-transaction restore validation instead of committing an unchecked copy.
+Keep the drill's CPU, memory, disk reserve, and lifetime bounded. Create required
+ACL role names with `NOLOGIN` and use a new private administrator credential.
+No live service may point to the restored instance. Reclaim its disposable data
+directory only after qualification processes have stopped; retain the registered
+backup files and restore receipt that support the recovery floor.
+
 `025_identity_pending_count.sql` is an explicit transaction on canonical and both
 banks. It initializes the exact pending-identity predicate and uses an ALWAYS
 trigger so bank replay updates it even with ordinary triggers disabled. It copies
