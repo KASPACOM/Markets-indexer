@@ -4,6 +4,7 @@ use sqlx::{PgConnection, PgPool};
 
 const RAW: &str = include_str!("../src/persist/queries/pending_raw_dependency.sql");
 const GENERAL: &str = include_str!("../src/persist/queries/pending_dependency.sql");
+const FAMILY: &str = include_str!("../src/queries/pending_family.sql");
 fn id(n: u8) -> Vec<u8> {
     vec![n; 32]
 }
@@ -90,6 +91,15 @@ async fn dependency_probes_preserve_status_reason_parent_family_and_sequence(poo
             expected
         );
     }
+    // Read-side completeness blocks every pending reason, while unrelated,
+    // resolved and reverted families remain readable.
+    for (family, blocked) in [(31, true), (32, true), (33, false), (34, false), (99, false)] {
+        assert_eq!(
+            tn12_indexer_db::deferred_decode::ensure_family_complete(&mut c, &id(family))
+                .await.is_err(),
+            blocked
+        );
+    }
     sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,1,1,ARRAY[]::bytea[],1,true,1)").bind(id(90)).execute(&mut *c).await.unwrap();
     sqlx::query("INSERT INTO covenants(covenant_id,address,script_version,script_hash,genesis_txid,genesis_vout,genesis_block,created_at_ms) VALUES($1,'test',0,$1,$2,0,$3,1)").bind(id(31)).bind(id(55)).bind(id(90)).execute(&mut *c).await.unwrap();
     sqlx::query("INSERT INTO covenant_utxos(txid,vout,covenant_id,address,amount_sompi,script_pubkey,created_block,status) VALUES($1,0,$2,'test',1,$3,$3,'active')").bind(id(55)).bind(id(31)).bind(id(90)).execute(&mut *c).await.unwrap();
@@ -104,6 +114,7 @@ async fn dependency_probes_preserve_status_reason_parent_family_and_sequence(poo
         .unwrap();
     assert!(!general(&mut c, 11, &[55], &[31], None).await);
     assert!(!raw(&mut c, 11, &[11], &[31]).await);
+    tn12_indexer_db::deferred_decode::ensure_family_complete(&mut c, &id(31)).await.unwrap();
 }
 
 fn assert_indexed_pending_access(value: &Value) {
@@ -180,4 +191,12 @@ async fn generic_dependency_probes_use_indexes_with_eight_thousand_pending_rows(
         let plan:Value=sqlx::query_scalar(query).fetch_one(&mut *c).await.unwrap();
         assert_indexed_pending_access(&plan);
     }
+    assert!(!sqlx::query_scalar::<_, bool>(FAMILY).bind(id(2)).fetch_one(&mut *c).await.unwrap());
+    sqlx::query(concat!("PREPARE family_probe(bytea) AS ", include_str!("../src/queries/pending_family.sql")))
+        .execute(&mut *c).await.unwrap();
+    let plan: Value = sqlx::query_scalar("EXPLAIN (ANALYZE,FORMAT JSON) EXECUTE family_probe(decode(repeat('02',32),'hex'))")
+        .fetch_one(&mut *c).await.unwrap();
+    let rendered = plan.to_string();
+    assert!(rendered.contains("indexer_deferred_pending_families"), "{plan}");
+    assert!(!rendered.contains("Seq Scan"), "family readiness scanned unrelated backlog: {plan}");
 }
