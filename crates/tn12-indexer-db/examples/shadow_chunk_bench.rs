@@ -45,7 +45,7 @@ async fn main() -> Result<()> {
     sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,$2,$2,'{}',0,true,0)").bind(&base).bind(first["target_score"].as_i64().unwrap()-1).execute(&mut *seed).await?;
     seed.commit().await?;
     let writer =
-        PgPersister::for_wrpc(pool.clone(), "testnet-10".into())?.with_bounded_writer_lock_wait();
+        PgPersister::for_wrpc(pool.clone(), "testnet-10")?.with_bounded_writer_lock_wait();
     let policy = ShadowChunkPolicy::from_env()?;
     let mut measurements = vec![];
     for window in windows {

@@ -250,8 +250,8 @@ async fn semantic_snapshot(conn: &mut sqlx::PgConnection) -> Vec<(String, Vec<St
     }
     let undo=sqlx::query_scalar("SELECT jsonb_build_array(cursor,table_name,operation,before_row-'id'-'updated_at_ms'-'indexed_at_ms'-'updated_at'-'created_at',after_row-'id'-'updated_at_ms'-'indexed_at_ms'-'updated_at'-'created_at')::text FROM shadow_v2.undo ORDER BY id").fetch_all(&mut *conn).await.unwrap();
     // Participant rows are emitted from a HashMap. Preserve statement/cursor
-    // ordering, but compare independent INSERT/DELETE rows within one run as
-    // a set. No UPDATE or cross-statement ordering is normalized.
+    // ordering, but compare independent INSERT/DELETE rows within each contiguous
+    // same-cursor/table/operation run as a set. UPDATE ordering is unchanged.
     let mut undo: Vec<Value> = undo
         .into_iter()
         .map(|row: String| serde_json::from_str(&row).unwrap())
