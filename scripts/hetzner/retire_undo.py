@@ -48,12 +48,18 @@ def verified_base(directory, receipt_path):
                 'decoder_revision':manifest['decoder_revision'], 'source_history_used':False}
     if any(receipt.get(k) != v for k,v in expected.items()):
         raise ValueError('restore receipt does not match recovery base')
-    # Full dump validation happens once before registration, not under writer lock.
-    h=hashlib.sha256()
-    with (directory/'database.dump').open('rb') as f:
-        for chunk in iter(lambda:f.read(1024*1024),b''): h.update(chunk)
-    if h.hexdigest()!=manifest['database_sha256']:
-        raise ValueError('verified base dump changed')
+    # Recheck both restoration inputs after the receipt was issued. A damaged
+    # UTXO export makes the base unrestorable even when the full dump is intact.
+    # Hashing happens before registration takes the canonical writer lock.
+    for filename,expected_hash,label in (
+        ('active-utxos.copy',manifest['active_utxos']['sha256'],'UTXO snapshot'),
+        ('database.dump',manifest['database_sha256'],'dump'),
+    ):
+        h=hashlib.sha256()
+        with (directory/filename).open('rb') as f:
+            for chunk in iter(lambda:f.read(1024*1024),b''): h.update(chunk)
+        if h.hexdigest()!=expected_hash:
+            raise ValueError('verified base '+label+' changed')
     return sha, manifest, receipt
 
 

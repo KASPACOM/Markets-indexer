@@ -122,6 +122,15 @@ class RetireUndo(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'artifact changed'): retire_undo.check_local_artifacts(self.c,self.key)
         with self.assertRaisesRegex(ValueError,'dump changed'): retire_undo.register(self.c,self.base,self.receipt)
 
+    def test_registration_rechecks_utxo_copy_after_successful_restore(self):
+        # A restore receipt predates registration. A subsequently damaged UTXO
+        # export must not become a new registered base that can authorize deletion.
+        self.c.execute('DELETE FROM shadow_v2.recovery_bases')
+        with (self.base/'active-utxos.copy').open('ab') as out: out.write(b'changed')
+        with self.assertRaisesRegex(ValueError,'UTXO snapshot changed'):
+            retire_undo.register(self.c,self.base,self.receipt)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.recovery_bases').fetchone(),(0,))
+
     def test_dry_run_changes_neither_cursor_nor_budget(self):
         before=self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone()
         result=retire_undo.retire(self.c,self.key)
