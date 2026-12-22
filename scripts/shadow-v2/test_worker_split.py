@@ -298,6 +298,7 @@ class WorkerSplit(unittest.TestCase):
                     (int(path.name.split('_')[0]),path.stem,hashlib.sha384(path.read_bytes()).digest()))
             with fixture.c.transaction():
                 fixture.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/003_worker_split.sql').read_text())
+                fixture.c.execute((ROOT/'crates/tn12-indexer-db/shadow-migrations/026_keyed_canonical_control.sql').read_text())
             os.environ[keys[0]]=make_conninfo(self.dsn,dbname=fixture.name)
             for key in keys[1:]:
                 name='split_full_'+uuid.uuid4().hex;banks.append(name)

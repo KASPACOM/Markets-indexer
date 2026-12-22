@@ -74,6 +74,7 @@ jobs:
     - run: python scripts/shadow-v2/test_indexed_fence.py
     - run: python scripts/shadow-v2/test_fence_heartbeat.py
     - run: python scripts/shadow-v2/test_indexed_control_writes.py
+    - run: python scripts/shadow-v2/test_canonical_control.py
     - run: python scripts/shadow-v2/test_database_safety.py
     - run: python scripts/shadow-v2/test_direct_sync.py
     - run: python scripts/shadow-v2/test_snapshot.py
