@@ -1,6 +1,6 @@
 {
   "public_schema": "all public tables at the recorded migration digest",
-  "migration_sha256": "c86afcf2d3c747f94792a666b2d25ca50af1d74ab4645173e636ba682db8ec31",
+  "migration_sha256": "4c99eb071a4b179af4614cf39230b86909f7b256c11eeeb53f859f39ba6268f5",
   "routes": [
     "/addresses/{address}/covenants",
     "/addresses/{address}/events",
