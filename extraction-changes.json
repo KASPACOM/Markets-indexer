@@ -27,7 +27,7 @@
   "crates/tn12-indexer-db/src/persist/rest_replay_fence.rs": "930793288407a466d5e1974732d65978608afeeffa1af3141fe3202f0465417f",
   "crates/tn12-indexer-db/src/persist/shadow.rs": "16874f65ac50e436a258a05c516d1a624e8c903d4fd934aee5999df282413fec",
   "crates/tn12-indexer-db/src/queries/kcc20_token_summaries.sql": "9c3c87a2f9c4e1e5b74faea7bf26e89db38f65c6319462d4c75652e0c178833c",
-  "crates/tn12-indexer-db/src/repo.rs": "e6d1bbd6deb171499477e82ad45304d0942030e9a359f9735c319e4b3f36f1ad",
+  "crates/tn12-indexer-db/src/repo.rs": "3b600ddde282b4a08b484c3653debf8185ac4c34993b88cb9e133d5cd117346d",
   "crates/tn12-indexer-db/src/shadow.rs": "0ccb483a5c580db17c2d7e2c03c5834cd3e082f727fddb7160b9c97e871d8b67",
   "crates/tn12-indexer-db/tests/shadow_v2.rs": "2927e21a57a7085a1f8d2577e5a1ad489f48dd2076a8360653690f1e247d382f",
   "crates/tn12-indexer-decoder/src/kcc20_standard.rs": "1b3397dec71ff4ad636eab479b2df9e525655389becb61dcce0ae64178ef6866",
