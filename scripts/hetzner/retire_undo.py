@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded retirement of consumed block undo; never deletes source evidence."""
+"""Bounded retirement of consumed undo; semantic mode retains relevance pins."""
 import argparse
 import hashlib
 import json
@@ -77,7 +77,7 @@ def register(connection, directory, receipt_path):
     return sha
 
 
-def retire(connection, base, *, limit=128, apply=False):
+def retire(connection, base, *, limit=128, apply=False, semantic=False):
     if not 1<=limit<=128: raise ValueError('row limit must be 1..128')
     with connection.transaction():
         connection.execute("SET LOCAL lock_timeout='250ms'; SET LOCAL statement_timeout='2s'")
@@ -91,13 +91,13 @@ def retire(connection, base, *, limit=128, apply=False):
             SELECT id,plan_id,table_name,coalesce(octet_length(before_row::text),0)+coalesce(octet_length(after_row::text),0)+256 AS bytes
             FROM shadow_v2.undo WHERE id>%s ORDER BY id LIMIT %s)
             SELECT u.id,u.bytes,x.sequence,
-              u.table_name='blocks' AND p.status='completed' AND p.id IS DISTINCT FROM %s
+              (u.table_name='blocks' OR %s) AND p.status='completed' AND p.id IS DISTINCT FROM %s
               AND p.created_at<clock_timestamp()-interval '7 days'
               AND x.completed_at<clock_timestamp()-interval '7 days' AND u.id<=x.undo_end
               AND x.sequence<=%s AS eligible
             FROM page u JOIN shadow_v2.plans p ON p.id=u.plan_id
             LEFT JOIN shadow_v2.completions x ON x.plan_id=p.id ORDER BY u.id''',
-            (meta[1],limit,control[0],proof[0])).fetchall()
+            (meta[1],limit,semantic,control[0],proof[0])).fetchall()
         eligible=[]; charged=0
         acknowledged=connection.execute('''SELECT count(*),min(p.sequence) FROM shadow_v2.bank_progress p
             JOIN shadow_v2.completions x ON x.sequence=p.sequence
@@ -113,6 +113,29 @@ def retire(connection, base, *, limit=128, apply=False):
         connection.execute('UPDATE shadow_v2.undo_retention SET scan_id=%s WHERE singleton',(last if rows else 0,))
         if not eligible: return dict(result,status='applied',reclaimed_bytes=0)
         if charged>control[2]: raise ValueError('retained-byte accounting mismatch')
+        pins_bytes=0
+        if semantic:
+            proposed_pin_bytes=connection.execute('''SELECT coalesce(sum(pg_column_size(ROW(plan_id,cursor,0::bigint))+256),0)
+                FROM (SELECT DISTINCT u.plan_id,u.cursor FROM shadow_v2.undo u
+                      WHERE id=ANY(%s) AND table_name<>'blocks' AND NOT EXISTS(
+                          SELECT 1 FROM shadow_v2.semantic_evidence_pins p
+                          WHERE p.plan_id=u.plan_id AND p.cursor=u.cursor)) pins''',([i for i,_ in eligible],)).fetchone()[0]
+            if proposed_pin_bytes>=charged:
+                # The scan cursor has advanced, but no evidence or pins changed.
+                # A page with no net savings must not starve later larger rows.
+                return dict(result,status='applied',reclaimed_bytes=0,skip_reason='pin_charge_exceeds_savings')
+            # This fixed-width record charge includes the stored charge column.
+            # Pins replace historical semantic-presence evidence, not source bodies.
+            pins_bytes=connection.execute('''WITH inserted AS (
+                INSERT INTO shadow_v2.semantic_evidence_pins(plan_id,cursor,logical_bytes)
+                SELECT DISTINCT plan_id,cursor,pg_column_size(ROW(plan_id,cursor,0::bigint))+256
+                FROM shadow_v2.undo WHERE id=ANY(%s) AND table_name<>'blocks'
+                ON CONFLICT DO NOTHING RETURNING logical_bytes)
+                SELECT coalesce(sum(logical_bytes),0) FROM inserted''',([i for i,_ in eligible],)).fetchone()[0]
+            if pins_bytes!=proposed_pin_bytes:
+                raise ValueError('semantic pin accounting changed')
+            connection.execute("SELECT set_config('shadow_v2.retire_semantic_undo','on',true)")
+        reclaimed=charged-pins_bytes
         floor=max(meta[0],max(s for _,s in eligible))
         connection.execute('UPDATE shadow_v2.undo_retention SET floor_sequence=%s WHERE singleton',(floor,))
         connection.execute("SELECT set_config('shadow_v2.retire_block_undo','on',true),set_config('shadow_v2.retire_base',%s,true)",(base,))
@@ -120,11 +143,11 @@ def retire(connection, base, *, limit=128, apply=False):
             DELETE FROM shadow_v2.undo WHERE id=ANY(%s) RETURNING coalesce(octet_length(before_row::text),0)+coalesce(octet_length(after_row::text),0)+256 AS bytes)
             SELECT count(*),coalesce(sum(bytes),0) FROM removed''',([i for i,_ in eligible],)).fetchone()
         if deleted!=(len(eligible),charged): raise ValueError('retirement accounting changed')
-        connection.execute('UPDATE shadow_v2.control SET retained_bytes=retained_bytes-%s WHERE singleton',(charged,))
-        connection.execute('UPDATE shadow_v2.undo_retention SET reclaimed_bytes=reclaimed_bytes+%s,retired_rows=retired_rows+%s WHERE singleton',(charged,len(eligible)))
+        connection.execute('UPDATE shadow_v2.control SET retained_bytes=retained_bytes-%s WHERE singleton',(reclaimed,))
+        connection.execute('UPDATE shadow_v2.undo_retention SET reclaimed_bytes=reclaimed_bytes+%s,retired_rows=retired_rows+%s WHERE singleton',(reclaimed,len(eligible)))
         connection.execute('INSERT INTO shadow_v2.undo_retirement_batches(manifest_sha256,floor_sequence,first_undo_id,last_undo_id,rows,reclaimed_bytes,owner_epoch,active_plan) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)',
-                           (base,floor,eligible[0][0],eligible[-1][0],len(eligible),charged,control[1],control[0]))
-        return dict(result,status='applied',retired=len(eligible),reclaimed_bytes=charged,floor_sequence=floor)
+                           (base,floor,eligible[0][0],eligible[-1][0],len(eligible),reclaimed,control[1],control[0]))
+        return dict(result,status='applied',retired=len(eligible),reclaimed_bytes=reclaimed,pin_bytes=pins_bytes,deleted_undo_bytes=charged,floor_sequence=floor)
 
 
 def main():
@@ -132,7 +155,7 @@ def main():
     sub=parser.add_subparsers(dest='command',required=True)
     p=sub.add_parser('register');p.add_argument('--base',required=True);p.add_argument('--receipt',required=True)
     p=sub.add_parser('run');p.add_argument('--base-key',required=True)
-    p.add_argument('--apply',action='store_true');p.add_argument('--batches',type=int,default=1)
+    p.add_argument('--semantic',action='store_true',help='Retire semantic undo only with permanent relevance pins');p.add_argument('--apply',action='store_true');p.add_argument('--batches',type=int,default=1)
     args=parser.parse_args()
     with psycopg.connect(os.environ['SHADOW_DATABASE_URL'],autocommit=True) as c:
         if args.command=='register':
@@ -142,7 +165,7 @@ def main():
         for _ in range(args.batches):
             if time.monotonic()-started>=10: break
             check_local_artifacts(c,args.base_key)
-            try: result=retire(c,args.base_key,apply=args.apply)
+            try: result=retire(c,args.base_key,apply=args.apply,semantic=args.semantic)
             except (psycopg.errors.LockNotAvailable,psycopg.errors.QueryCanceled):
                 print(json.dumps({'status':'yielded','retired':0}));break
             print(json.dumps(result),flush=True)

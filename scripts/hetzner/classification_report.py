@@ -92,6 +92,7 @@ def collect(connection, *, limit=64, after=(0, -1), expected_instance=None,
             raise ValueError('dataset identity mismatch')
         # Bound the indexed step page before joining plans. Do not select bodies here.
         rows = connection.execute("WITH page AS MATERIALIZED (SELECT plan_id,ordinal,kind,octet_length(evidence::text) AS bytes FROM shadow_v2.steps WHERE (plan_id,ordinal)>(%s,%s) ORDER BY plan_id,ordinal LIMIT %s) SELECT s.*,p.status,p.created_at<clock_timestamp()-interval '7 days' AS old_enough FROM page s JOIN shadow_v2.plans p ON p.id=s.plan_id ORDER BY plan_id,ordinal", (*after, limit)).fetchall()
+        pins_installed = connection.execute("SELECT to_regclass('shadow_v2.semantic_evidence_pins') IS NOT NULL").fetchone()[0]
         old_candidates = 0
         for plan, ordinal, kind, size, status, old_enough in rows:
             if time.monotonic()-started >= seconds:
@@ -112,6 +113,8 @@ def collect(connection, *, limit=64, after=(0, -1), expected_instance=None,
                 txid = body.get('transaction_id') if isinstance(body, dict) else None
                 txid = bytes.fromhex(txid) if isinstance(txid, str) and HASH.fullmatch(txid) else None
                 semantic, pending = connection.execute("SELECT EXISTS(SELECT 1 FROM shadow_v2.undo WHERE plan_id=%s AND cursor=%s AND table_name<>'blocks') OR EXISTS(SELECT 1 FROM public.covenant_actions WHERE txid=%s) OR EXISTS(SELECT 1 FROM public.covenant_utxos WHERE txid=%s) OR EXISTS(SELECT 1 FROM public.covenants WHERE genesis_txid=%s), EXISTS(SELECT 1 FROM public.indexer_deferred_decodes WHERE txid=%s AND status='pending')", (plan, ordinal, txid, txid, txid, txid)).fetchone()
+                if pins_installed and not semantic:
+                    semantic = connection.execute('SELECT EXISTS(SELECT 1 FROM shadow_v2.semantic_evidence_pins WHERE plan_id=%s AND cursor=%s)', (plan,ordinal)).fetchone()[0]
                 bucket, reason = classify(body, {'semantic': semantic, 'pending': pending})
                 if resolve_parents and reason in ('missing_or_non_plain_parent_script', 'plain_shape_requires_dependency_closure'):
                     hydrated, failure = parents.hydrate(body, (plan, ordinal), max_bytes-body_bytes-parents.loaded_bytes, max_body_bytes)

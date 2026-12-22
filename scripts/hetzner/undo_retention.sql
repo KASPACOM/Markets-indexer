@@ -1,5 +1,6 @@
 -- Explicit opt-in installation. No automatic startup or deletion.
--- Source bodies, semantic undo, acceptance receipts and public state stay intact.
+-- Source bodies, acceptance receipts and public state stay intact.
+-- Semantic undo is opt-in and leaves permanent, charged relevance pins.
 DO $$ BEGIN
  IF NOT EXISTS(SELECT 1 FROM shadow_v2.identity WHERE format_version=2) THEN
   RAISE EXCEPTION 'undo retirement requires format 2';
@@ -15,6 +16,31 @@ CREATE TABLE IF NOT EXISTS shadow_v2.recovery_bases (
     local_artifacts jsonb NOT NULL,
     verified_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+CREATE TABLE IF NOT EXISTS shadow_v2.semantic_evidence_pins (
+    plan_id bigint NOT NULL,
+    cursor bigint NOT NULL,
+    logical_bytes bigint NOT NULL CHECK(logical_bytes>0),
+    PRIMARY KEY(plan_id,cursor)
+);
+DROP TRIGGER IF EXISTS immutable_semantic_pin ON shadow_v2.semantic_evidence_pins;
+CREATE TRIGGER immutable_semantic_pin BEFORE UPDATE OR DELETE ON shadow_v2.semantic_evidence_pins
+FOR EACH ROW EXECUTE FUNCTION shadow_v2.immutable_record();
+REVOKE ALL ON shadow_v2.semantic_evidence_pins FROM PUBLIC;
+
+DO $$
+DECLARE permission record; role_name text;
+BEGIN
+    FOR permission IN
+        SELECT a.grantee FROM pg_class c,
+          LATERAL aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
+        WHERE c.oid='shadow_v2.control'::regclass AND a.privilege_type='SELECT'
+    LOOP
+        role_name:=CASE WHEN permission.grantee=0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(permission.grantee)) END;
+        EXECUTE format('GRANT SELECT ON shadow_v2.semantic_evidence_pins TO %s',role_name);
+    END LOOP;
+END $$;
+
+
 CREATE TABLE IF NOT EXISTS shadow_v2.undo_retention (
     singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
     floor_sequence bigint NOT NULL DEFAULT 0,
@@ -39,10 +65,15 @@ CREATE TABLE IF NOT EXISTS shadow_v2.undo_retirement_batches (
 CREATE OR REPLACE FUNCTION shadow_v2.guard_undo_retirement() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE c shadow_v2.control; r shadow_v2.undo_retention; seq bigint;
 BEGIN
-    -- Applies to the new block-undo path only. Existing step/semantic guards stay.
-    IF TG_TABLE_NAME<>'undo' OR TG_OP<>'DELETE' OR OLD.table_name<>'blocks'
+    -- Every non-block deletion needs both an explicit mode and a durable pin.
+    IF TG_TABLE_NAME<>'undo' OR TG_OP<>'DELETE'
        OR current_setting('shadow_v2.retire_block_undo',true) IS DISTINCT FROM 'on'
     THEN RAISE EXCEPTION 'split evidence retirement is not qualified'; END IF;
+    IF OLD.table_name<>'blocks' AND (
+       current_setting('shadow_v2.retire_semantic_undo',true) IS DISTINCT FROM 'on'
+       OR NOT EXISTS(SELECT 1 FROM shadow_v2.semantic_evidence_pins p
+                     WHERE p.plan_id=OLD.plan_id AND p.cursor=OLD.cursor))
+    THEN RAISE EXCEPTION 'semantic undo requires a permanent relevance pin'; END IF;
     SELECT * INTO STRICT c FROM shadow_v2.control WHERE singleton FOR UPDATE;
     SELECT * INTO STRICT r FROM shadow_v2.undo_retention WHERE singleton;
     SELECT x.sequence INTO seq FROM shadow_v2.completions x JOIN shadow_v2.plans p ON p.id=x.plan_id
