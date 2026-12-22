@@ -42,11 +42,19 @@ API reader's credentials or commit this file. The maintenance connection needs
 the explicitly installed maintenance schema's write privileges.
 
 The timer starts one worker two seconds after the previous invocation finishes.
-Each invocation is limited to eight batches and a ten-second loop deadline.
+Each invocation is limited to 64 batches and a ten-second loop deadline.
 Each batch keeps the existing 128-row, 8-MiB, 250-ms lock, and two-second statement
 limits. The unit adds a 30-second hard timeout, 256-MiB memory cap, half a CPU,
 and lower scheduling priority. A killed transaction rolls back normally. Lock
 contention yields without deleting evidence. No second parallel worker starts.
+
+The larger invocation allowance amortizes the two-second timer delay across
+small rows. In the DEV sample, eligible undo averaged about 882 logical bytes
+per row, while new evidence grew by about 4.6 GB/hour. Eight 128-row batches per
+timer interval could not match that rate even before database execution time
+or pin accounting. The per-transaction limits and loop deadline are unchanged.
+Measure the actual cleanup rate after activation; this allowance is not a
+throughput guarantee.
 
 Check artifact availability, logical bytes reclaimed, checkpoint progression,
 bank publication, WAL growth, and free disk space after activation. Stop the

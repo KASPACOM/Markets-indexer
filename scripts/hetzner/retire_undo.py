@@ -181,7 +181,7 @@ def main():
     with psycopg.connect(os.environ['SHADOW_DATABASE_URL'],autocommit=True) as c:
         if args.command=='register':
             print(json.dumps({'base_key':register(c,args.base,args.receipt)}));return
-        if not 1<=args.batches<=8: raise ValueError('batches must be 1..8')
+        if not 1<=args.batches<=64: raise ValueError('batches must be 1..64')
         started=time.monotonic()
         for _ in range(args.batches):
             if time.monotonic()-started>=10: break
