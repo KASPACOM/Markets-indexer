@@ -7,6 +7,10 @@
 mod shadow;
 mod shadow_direct;
 mod shadow_plain;
+mod shadow_chunk;
+pub use shadow_chunk::{ShadowChunkPolicy, ShadowChunkResult};
+#[cfg(test)]
+mod shadow_chunk_tests;
 pub mod current_import;
 mod shadow_identity;
 mod shadow_funding;

@@ -123,6 +123,19 @@ jobs:
         toolchain: 1.95.0
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
     - run: cargo test --locked -p tn12-indexer-db --test shadow_plain -- --nocapture
+    - run: cargo test --locked -p tn12-indexer-db --lib shadow_chunk_tests -- --nocapture
+    - name: Build persistent replay benchmark
+      run: |
+        cargo build --release --locked -p tn12-indexer-db --example shadow_chunk_bench
+        mkdir -p chunk-benchmark
+        strip -o chunk-benchmark/shadow_chunk_bench target/release/examples/shadow_chunk_bench
+        git rev-parse HEAD > chunk-benchmark/tested-sha.txt
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: chunk-benchmark
+        path: chunk-benchmark/
+        retention-days: 3
+
     - run: cargo test --locked -p tn12-indexer-db --test shadow_v2
     - run: cargo test --locked -p tn12-indexer-db --test shadow_direct_sync
     - run: cargo test --locked -p tn12-indexer-crawl bounded_notification
