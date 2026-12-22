@@ -29,7 +29,7 @@ pub async fn summary(pool: &PgPool) -> Result<DeferredDecodeSummary> {
 /// A read model must not present the last successfully decoded graph as current.
 pub async fn ensure_family_complete(conn: &mut sqlx::PgConnection, id: &[u8]) -> Result<()> {
     let pending:bool=sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM indexer_deferred_decodes WHERE status='pending' AND covenant_ids @> ARRAY[$1]::bytea[])"
+        include_str!("queries/pending_family.sql")
     ).bind(id).fetch_one(conn).await?;
     anyhow::ensure!(
         !pending,
