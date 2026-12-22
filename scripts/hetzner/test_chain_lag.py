@@ -28,6 +28,8 @@ class ChainLag(unittest.TestCase):
             c = self.checkpoints(); c['serving_ms'] = value
             with self.assertRaises(ValueError): lag.observations(c, self.source(), 20000)
         with self.assertRaises(ValueError): lag.observations(self.checkpoints(), self.source(), 21000)
+        c=self.checkpoints();c['serving_score']=200001
+        with self.assertRaises(ValueError): lag.observations(c,self.source(),20000)
 
     def test_invalid_budget_accounting_is_not_exported(self):
         for used, maximum in [(-1, 100), (101, 100), (1, 0), (True, 100), (0, None)]:

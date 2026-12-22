@@ -43,6 +43,8 @@ def observations(checkpoints, source, now):
     for stage in ('ingestion', 'serving'):
         checkpoint_ms = number(checkpoints[stage + '_ms'])
         score = number(checkpoints[stage + '_score'])
+        if score > tip:
+            raise ValueError('checkpoint is ahead of observed node head')
         if checkpoint_ms / 1000 > now + 5:
             raise ValueError('checkpoint timestamp is in the future')
         result.extend([
