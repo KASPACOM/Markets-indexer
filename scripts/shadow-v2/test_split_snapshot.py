@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 import uuid
 import psycopg
 from psycopg import sql
@@ -102,6 +104,23 @@ class SplitSnapshot(unittest.TestCase):
         with (self.base/'database.dump').open('ab') as out: out.write(b'corrupt')
         with self.assertRaisesRegex(ValueError,'checksum'): self.restore()
         self.assertFalse(self.receipt.exists())
+
+    def test_long_dump_survives_database_idle_transaction_timeout(self):
+        # Production closes idle transactions after one minute. Scale that down
+        # and delay the child process while the exporting connection is idle.
+        self.admin.execute(sql.SQL("ALTER DATABASE {} SET idle_in_transaction_session_timeout='50ms'").format(sql.Identifier(self.source)))
+        original_run = subprocess.run
+
+        def delayed_dump(command, **kwargs):
+            if Path(command[0]).name == 'pg_dump':
+                time.sleep(0.2)
+            return original_run(command, **kwargs)
+
+        with patch.object(snapshot.subprocess, 'run', side_effect=delayed_dump):
+            self.export()
+        self.restore()
+        with psycopg.connect(os.environ['SPLIT_BASE_SOURCE']) as fresh:
+            self.assertEqual(fresh.execute('SHOW idle_in_transaction_session_timeout').fetchone(), ('50ms',))
 
 
 if __name__ == '__main__': unittest.main()
