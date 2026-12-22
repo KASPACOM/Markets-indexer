@@ -12,7 +12,7 @@ mod direct_tests {
         tokio::task::JoinHandle<()>,
         tokio::task::JoinHandle<()>,
     ) {
-        fixtures_with_parent(accepted, canonical, None, 404).await
+        fixtures_with_parent(accepted, canonical, None, 404, None).await
     }
 
     async fn fixtures_with_parent(
@@ -20,6 +20,7 @@ mod direct_tests {
         canonical: bool,
         parent_txid: Option<String>,
         parent_status: u16,
+        parent_body: Option<serde_json::Value>,
     ) -> (
         String,
         crate::RestClient,
@@ -135,7 +136,7 @@ mod direct_tests {
                 let (status, content) = if is_parent {
                     (
                         parent_status,
-                        serde_json::json!({"transaction_id":parent_txid,"is_accepted":false})
+                        parent_body.clone().unwrap_or_else(|| serde_json::json!({"transaction_id":parent_txid,"is_accepted":false}))
                             .to_string(),
                     )
                 } else {
@@ -193,6 +194,38 @@ mod direct_tests {
         http.await.unwrap();
     }
     #[tokio::test]
+    async fn accepted_child_authenticates_retained_plain_parent_without_historical_rpc() {
+        let mut parent: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/pruned_funding_parent.json"))
+                .unwrap();
+        parent["is_accepted"] = serde_json::json!(true);
+        // This historical block deliberately has no RPC fixture. Asking the
+        // node to replay it would fail, as it does outside the retention root.
+        parent["accepting_block_hash"] = serde_json::json!("aa".repeat(32));
+        parent["accepting_block_blue_score"] = serde_json::json!(1);
+        parent["accepting_block_time"] = serde_json::json!(1000);
+        let id = parent["transaction_id"].as_str().unwrap().to_owned();
+        let (url, rest, txid, node, http) =
+            fixtures_with_parent(true, true, Some(id), 200, Some(parent)).await;
+        let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
+        let (body, anchor) = source.direct_transaction(&rest, &txid, 0).await.unwrap();
+        assert_eq!(body.inputs[0].previous_outpoint_amount, Some(1_685_564_100));
+        assert!(body.inputs[0].previous_outpoint_address.is_none());
+        assert_eq!(
+            anchor["direct_prevout_archives"][0]["kind"],
+            "txid-authenticated-plain-prevout"
+        );
+        assert_eq!(
+            anchor["direct_prevout_archives"][0]["parent"]["is_accepted"],
+            false
+        );
+        assert_eq!(anchor["direct_parent_evidence"], serde_json::json!([]));
+        drop(source);
+        node.await.unwrap();
+        http.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn accepted_child_uses_pruned_plain_parent_archive_without_parent_membership() {
         let parent: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/pruned_funding_parent.json"))
@@ -209,7 +242,7 @@ mod direct_tests {
         std::fs::write(&path,serde_json::to_vec(&serde_json::json!({"schema":"markets-prevout-archive/v1","network":"testnet-10","transactions":[parent]})).unwrap()).unwrap();
         for status in [404, 200, 503] {
             let (url, rest, txid, node, http) =
-                fixtures_with_parent(true, true, Some(id.clone()), status).await;
+                fixtures_with_parent(true, true, Some(id.clone()), status, None).await;
             let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
             let result = source
                 .direct_transaction_with_archive(&rest, &txid, 0, Some(&path))
@@ -239,7 +272,8 @@ mod direct_tests {
             http.await.unwrap();
         }
         // A missing archive configuration retains the original error.
-        let (url, rest, txid, node, http) = fixtures_with_parent(true, true, Some(id), 404).await;
+        let (url, rest, txid, node, http) =
+            fixtures_with_parent(true, true, Some(id), 404, None).await;
         let mut source = ShadowSource::connect(&url, "testnet-10").await.unwrap();
         assert!(source.direct_transaction(&rest, &txid, 0).await.is_err());
         drop(source);

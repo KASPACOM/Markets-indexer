@@ -63,18 +63,60 @@ impl ShadowSource {
                 continue;
             }
             let index: u64 = input.previous_outpoint_index.parse()?;
-            let parent_result = self
-                .direct_body(rest, &input.previous_outpoint_hash, confirmations)
-                .await;
+            let parent_result: Result<(
+                tn12_indexer_core::RestTxOutput,
+                Option<RestTransaction>,
+                Option<Value>,
+            )> = async {
+                let locator = rest
+                    .get_transaction_with_explicit_acceptance(&input.previous_outpoint_hash)
+                    .await?;
+                ensure!(
+                    locator.transaction_id == input.previous_outpoint_hash && locator.is_accepted,
+                    "direct parent identity or acceptance mismatch"
+                );
+                // The node already proved the child and its exact input outpoint.
+                // A consensus-ID-authenticated plain prevout needs no historical
+                // parent acceptance query, which may be outside node retention.
+                // Reuse the archive verifier and its metadata-stripping rules.
+                let bytes = serde_json::to_vec(&serde_json::json!({
+                    "schema": "markets-prevout-archive/v1",
+                    "network": self.network,
+                    "transactions": [&locator],
+                }))?;
+                if let Ok(archive) =
+                    crate::prevout_archive::ParentArchive::parse(&bytes, &self.network)
+                {
+                    if let Ok((output, mut proof)) =
+                        archive.plain_output(&input.previous_outpoint_hash, index)
+                    {
+                        proof["source"] = serde_json::json!("rest-transaction-id-authenticated");
+                        return Ok((output, None, Some(proof)));
+                    }
+                }
+                // Covenant parents and unsupported hash reconstructions keep
+                // the existing node acceptance and lineage requirements.
+                let (parent, _) = self
+                    .direct_body_from_locator(locator, &input.previous_outpoint_hash, confirmations)
+                    .await?;
+                let output = parent
+                    .outputs
+                    .iter()
+                    .find(|o| o.index == index)
+                    .context("direct sync parent output missing")?
+                    .clone();
+                Ok((output, Some(parent), None))
+            }
+            .await;
             let (output, parent) = match parent_result {
-                Ok((parent, _)) => {
-                    let output = parent
-                        .outputs
-                        .iter()
-                        .find(|o| o.index == index)
-                        .context("direct sync parent output missing")?
-                        .clone();
-                    (output, Some(parent))
+                Ok((output, parent, proof)) => {
+                    if let Some(proof) = proof {
+                        evidence_bytes = evidence_bytes
+                            .checked_add(serde_json::to_vec(&proof)?.len())
+                            .context("direct authenticated prevout evidence overflow")?;
+                        archive_proofs.push(proof);
+                    }
+                    (output, parent)
                 }
                 Err(error) => {
                     let missing = error
@@ -132,6 +174,16 @@ impl ShadowSource {
         confirmations: u64,
     ) -> Result<(RestTransaction, Value)> {
         let locator = rest.get_transaction_with_explicit_acceptance(txid).await?;
+        self.direct_body_from_locator(locator, txid, confirmations)
+            .await
+    }
+
+    async fn direct_body_from_locator(
+        &mut self,
+        locator: RestTransaction,
+        txid: &str,
+        confirmations: u64,
+    ) -> Result<(RestTransaction, Value)> {
         ensure!(
             locator.transaction_id == txid && locator.is_accepted,
             "direct transaction not accepted"
