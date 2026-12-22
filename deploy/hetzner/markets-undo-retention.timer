@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule bounded qualified Markets undo retirement
+
+[Timer]
+OnBootSec=120
+OnUnitInactiveSec=2
+AccuracySec=1
+Unit=markets-undo-retention.service
+
+[Install]
+WantedBy=timers.target
