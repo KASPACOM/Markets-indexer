@@ -18,7 +18,9 @@ SELECT json_build_object(
  'ingestion_score', c.checkpoint_score,
  'ingestion_ms', b.timestamp_ms,
  'serving_score', s.checkpoint_score,
- 'serving_ms', s.checkpoint_ms)
+ 'serving_ms', s.checkpoint_ms,
+ 'retained_bytes', c.retained_bytes,
+ 'max_retained_bytes', c.max_retained_bytes)
 FROM shadow_v2.control c
 LEFT JOIN blocks b ON b.hash=c.checkpoint_hash AND b.is_chain_block
 LEFT JOIN shadow_v2.serving s ON true;
@@ -53,12 +55,25 @@ def observations(checkpoints, source, now):
     return result
 
 
-def collect():
+def collect_checkpoints():
     completed = subprocess.run(
         ['docker', 'exec', '-i', 'markets-postgres', 'psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1',
          '-U', 'markets_admin', '-d', 'markets_v2'],
         input=SQL, capture_output=True, text=True, timeout=6, check=True)
-    checkpoints = json.loads(completed.stdout)
+    return json.loads(completed.stdout)
+
+
+def capacity_metrics(checkpoints):
+    retained = checkpoints["retained_bytes"]
+    maximum = checkpoints["max_retained_bytes"]
+    if type(retained) is not int or type(maximum) is not int or not 0 <= retained <= maximum or maximum <= 0:
+        raise ValueError("invalid capacity observation")
+    return [f"shadow_retained_evidence_bytes {retained}",
+            f"shadow_max_retained_evidence_bytes {maximum}",
+            f"markets_capacity_probe_checked_at_seconds {int(time.time())}"]
+
+
+def collect(checkpoints):
     request = urllib.request.Request(SOURCE, headers={'User-Agent': 'MarketsChainLag/1', 'Accept': 'application/json'})
     with urllib.request.urlopen(request, timeout=8) as response:
         source = json.loads(response.read(65537))
@@ -85,8 +100,15 @@ def main():
         'markets_lag_probe_success 0',
         f'markets_lag_probe_checked_at_seconds {int(time.time())}',
     ])
+    capacity = []
     try:
-        lines = collect()
+        checkpoints = collect_checkpoints()
+        capacity = capacity_metrics(checkpoints)
+        # Capacity remains observable even if the external source fails or hangs.
+        write_metrics(args.metrics_file, [
+            'markets_lag_probe_success 0',
+            f'markets_lag_probe_checked_at_seconds {int(time.time())}', *capacity])
+        lines = collect(checkpoints)
         success = 1
     except Exception as error:
         # Do not export old lag values or secret-bearing exception messages.
@@ -94,7 +116,7 @@ def main():
         print('Chain lag measurement failed: ' + type(error).__name__, flush=True)
     write_metrics(args.metrics_file, [
         f'markets_lag_probe_success {success}',
-        f'markets_lag_probe_checked_at_seconds {int(time.time())}', *lines])
+        f'markets_lag_probe_checked_at_seconds {int(time.time())}', *capacity, *lines])
     return 0 if success else 1
 
 
