@@ -23,6 +23,7 @@ async fn empty_history_queue_does_not_certify_coverage_or_require_fresh_serving(
     sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/003_worker_split.sql")).execute(&mut *tx).await.unwrap();
     sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/012_independent_history.sql")).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET retained_bytes=256,max_retained_bytes=320").execute(&pool).await.unwrap();
     let state=Serving::new(pool.clone(),[Router::new(),Router::new()]);
     let response=pinned(state.clone(),history_request("/health/history")).await.unwrap();
     assert_eq!(response.status(),StatusCode::OK);
@@ -32,6 +33,8 @@ async fn empty_history_queue_does_not_certify_coverage_or_require_fresh_serving(
     let response=pinned(state,history_request("/metrics")).await.unwrap();
     let metrics=String::from_utf8(to_bytes(response.into_body(),16384).await.unwrap().to_vec()).unwrap();
     assert!(metrics.contains("shadow_history_committed_total 0"));
+    assert!(metrics.lines().any(|line| line == "shadow_retained_evidence_bytes 256"));
+    assert!(metrics.lines().any(|line| line == "shadow_max_retained_evidence_bytes 320"));
     assert!(metrics.contains("shadow_history_jobs{state=\"needs_review\"} 0"));
     assert!(!sqlx::query_scalar::<_,bool>("SELECT ready FROM shadow_v2.serving").fetch_one(&pool).await.unwrap());
 }
