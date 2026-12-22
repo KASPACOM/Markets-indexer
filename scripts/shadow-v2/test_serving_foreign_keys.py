@@ -126,8 +126,24 @@ class ForeignKeyImpact(unittest.TestCase):
         with patch.object(fk,'MAX_KEY_BYTES',1):
             proof=self.proof()
             proof.observe('child',None,{'id':2,'parent_id':1})
-        self.assertFalse(proof.complete)
+        self.assertTrue(proof.complete)
+        self.assertEqual(proof.key_bytes, 0)
         self.assertEqual(len(self.required(proof)),1)
+
+    def test_byte_overflow_keeps_unrelated_constraints_incremental(self):
+        self.c.execute('CREATE TABLE other_parent(id integer PRIMARY KEY); CREATE TABLE other_child(id integer PRIMARY KEY,parent_id integer REFERENCES other_parent(id))')
+        proof = self.proof()
+        with patch.object(fk, 'MAX_KEY_BYTES', 1):
+            proof.observe('child', None, {'id': 2, 'parent_id': 1})
+        self.assertTrue(proof.complete)
+        self.assertEqual(proof.key_bytes, 0)
+        self.assertEqual([r['child_table'] for r in self.required(proof)], ['child'])
+        # Later invalid work on another table must still be observed.
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            with self.c.transaction():
+                self.apply(proof, 'other_child', None, {'id': 1, 'parent_id': 999})
+                serving.verify_constraints(self.c, proof)
+        serving.verify_constraints(self.c)
 
     def test_changed_child_and_removed_parent_cannot_escape_validation(self):
         with self.assertRaises(psycopg.errors.ForeignKeyViolation):
@@ -201,7 +217,9 @@ class ForeignKeyImpact(unittest.TestCase):
         proof=self.proof()
         with patch.object(fk,'MAX_KEY_BYTES',1):
             proof.observe('parent',{'id':2},None)
-        self.assertFalse(proof.complete)
+        self.assertTrue(proof.complete)
+        self.assertEqual(proof.key_bytes, 0)
+        self.assertEqual(len(self.required(proof)), 1)
 
     def test_paged_parent_keys_preserve_other_proofs(self):
         proof=self.proof()
