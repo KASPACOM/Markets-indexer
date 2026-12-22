@@ -103,7 +103,7 @@ def retire(connection, base, *, limit=128, apply=False, semantic=False):
     with connection.transaction():
         connection.execute("SET LOCAL lock_timeout='250ms'; SET LOCAL statement_timeout='2s'")
         control=connection.execute('SELECT active_plan,epoch,retained_bytes FROM shadow_v2.control WHERE singleton FOR UPDATE').fetchone()
-        meta=connection.execute('SELECT floor_sequence,scan_id FROM shadow_v2.undo_retention WHERE singleton').fetchone()
+        meta=connection.execute('SELECT floor_sequence,scan_id FROM shadow_v2.undo_retention WHERE singleton FOR UPDATE').fetchone()
         proof=connection.execute("SELECT b.completion_sequence FROM shadow_v2.recovery_bases b,shadow_v2.identity i,shadow_v2.control c WHERE b.manifest_sha256=%s AND b.instance_id=i.instance_id AND i.format_version=2 AND b.decoder_revision=c.seed_manifest->>'decoder_revision'",(base,)).fetchone()
         if proof is None: raise ValueError('verified recovery base missing')
         # Read a bounded PK page before eligibility joins. No scan through all

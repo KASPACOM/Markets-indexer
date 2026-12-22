@@ -107,12 +107,17 @@ CREATE TRIGGER split_evidence_pin BEFORE DELETE ON shadow_v2.undo
 FOR EACH ROW EXECUTE FUNCTION shadow_v2.guard_undo_retirement();
 
 -- Row locks require UPDATE privilege. Keep the projector read-only on control;
--- this fixed-path trigger takes only the coordination lock as its trusted owner.
+-- this fixed-path trigger takes only the recovery-floor lock as its trusted owner.
+-- Do not lock control here: publication already holds serving, whereas canonical
+-- completion takes control before serving. Retirement locks control then this
+-- floor row before reading acknowledgements, preventing a regression race.
 CREATE OR REPLACE FUNCTION shadow_v2.guard_bank_retention_floor() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE minimum_sequence bigint;
 BEGIN
-    PERFORM 1 FROM shadow_v2.control WHERE singleton FOR SHARE;
-    IF NEW.sequence<(SELECT floor_sequence FROM shadow_v2.undo_retention WHERE singleton) THEN
+    SELECT floor_sequence INTO STRICT minimum_sequence
+      FROM shadow_v2.undo_retention WHERE singleton FOR SHARE;
+    IF NEW.sequence<minimum_sequence THEN
         RAISE EXCEPTION 'bank crosses undo recovery floor; restore a verified base';
     END IF;
     RETURN NEW;
