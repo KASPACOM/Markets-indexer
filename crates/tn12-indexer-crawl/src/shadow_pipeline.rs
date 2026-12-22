@@ -28,6 +28,10 @@ pub struct PreparedWindow {
 }
 
 impl PreparedWindow {
+    pub fn is_expired(&self) -> bool {
+        self.prepared_at.elapsed() > Duration::from_secs(30)
+    }
+
     /// Call only after admission commits; keep the slot until application ends.
     pub fn release_committed_spool(&mut self) {
         self.plan.spooled.take();
@@ -138,6 +142,9 @@ mod spool_release_tests {
         let mut spool=crate::preparation_spool::StepSpool::new().unwrap();
         spool.push(&serde_json::json!({"kind":"apply","evidence":{}})).unwrap();
         let mut window=PreparedWindow{base:anchor.clone(),plan:ShadowPlan{target:anchor,steps:serde_json::json!([]),spooled:Some(spool)},prepared_at:std::time::Instant::now(),source_epoch:0,_slot:slots.clone().acquire_owned().await.unwrap()};
+        assert!(!window.is_expired());
+        window.prepared_at = std::time::Instant::now() - Duration::from_secs(31);
+        assert!(window.is_expired(), "queued work must retain its original observation age");
         window.release_committed_spool();
         assert!(window.plan.spooled.is_none());
         assert_eq!(slots.available_permits(),0);

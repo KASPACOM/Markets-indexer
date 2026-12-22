@@ -233,6 +233,7 @@ async fn main() -> Result<()> {
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/020_history_ready_frontier.sql")).execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/021_history_scoped_probe.sql")).execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/023_coalesced_fence_heartbeat.sql")).execute(&mut *tx).await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/026_keyed_canonical_control.sql")).execute(&mut *tx).await?;
             sqlx::query("SELECT shadow_v2.history_set_decoder($1)")
                 .bind(shadow::repair_decoder_revision()).execute(&mut *tx).await?;
             tx.commit().await?;
@@ -295,6 +296,7 @@ async fn main() -> Result<()> {
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/003_worker_split.sql"))
                 .execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/017_paged_preparation.sql")).execute(&mut *tx).await?;
+            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/026_keyed_canonical_control.sql")).execute(&mut *tx).await?;
             tx.commit().await?;
             let mut validation=pool.begin().await?;
             sqlx::query("SET LOCAL lock_timeout='5s'").execute(&mut *validation).await?;
