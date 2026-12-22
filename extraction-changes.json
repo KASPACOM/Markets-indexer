@@ -36,5 +36,6 @@
   "scripts/shadow-v2/snapshot.py": "071b374bc016427b696c2e0a5099f8f1511d5d1e8ff625bb636242303e08f6a2",
   "scripts/shadow-v2/test_archive.py": "dac403b46cf0bbc120c8e8077ede3826acc9b5215381e59b89a213216e5539ad",
   "scripts/shadow-v2/test_coordination.py": "16f8001f578605a3aed3ef764d1761199bff854091a18e725f65dc05e5d6f935",
-  "scripts/shadow-v2/test_snapshot.py": "1924f046fca4d093be0a54a7618477f4bb8b9d8dc52bea1d9545d20dd23aa394"
+  "scripts/shadow-v2/test_snapshot.py": "1924f046fca4d093be0a54a7618477f4bb8b9d8dc52bea1d9545d20dd23aa394",
+  "crates/tn12-indexer-db/tests/repo.rs": "2f028a6fa6d8e78ac76f21f17bb6b719e110d4f33973467749c4a3c6fcdabd7d"
 }
