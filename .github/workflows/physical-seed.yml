@@ -5,6 +5,8 @@ on:
   pull_request:
     paths:
       - scripts/shadow-v2/**
+      - scripts/hetzner/*ret*
+      - scripts/hetzner/*classification_report.py
       - scripts/dev/**
       - .github/workflows/physical-seed.yml
   workflow_dispatch:
@@ -65,6 +67,11 @@ jobs:
           python scripts/shadow-v2/test_serving_undo_batches.py -v 2>&1 | tee evidence/serving-undo-batches.txt
           python scripts/shadow-v2/test_serving_bank_key.py -v 2>&1 | tee evidence/serving-bank-key.txt
           python scripts/shadow-v2/test_serving_page_commit.py -v 2>&1 | tee evidence/serving-page-commit.txt
+          python scripts/shadow-v2/test_split_snapshot.py -v 2>&1 | tee evidence/split-snapshot.txt
+          python scripts/shadow-v2/test_recovery_bank_seed.py -v 2>&1 | tee evidence/recovery-bank-seed.txt
+          python scripts/hetzner/test_retire_undo.py -v 2>&1 | tee evidence/undo-retirement.txt
+          python scripts/hetzner/test_retention.py -v 2>&1 | tee evidence/body-retention.txt
+          python -m unittest discover -s scripts/hetzner -p test_classification_report.py -v 2>&1 | tee evidence/classification.txt
           python scripts/shadow-v2/test_clone_provenance.py -v 2>&1 | tee evidence/provenance.txt
           python scripts/dev/test_clone_attestor.py -v 2>&1 | tee evidence/attestor.txt
           python scripts/dev/test_checkpoint_supplement.py -v 2>&1 | tee evidence/checkpoint.txt
