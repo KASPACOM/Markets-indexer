@@ -12,7 +12,8 @@ class ChainLag(unittest.TestCase):
 
     def checkpoints(self):
         return {'ingestion_score': 100000, 'ingestion_ms': 5600000,
-                'serving_score': 99900, 'serving_ms': 5590000}
+                'serving_score': 99900, 'serving_ms': 5590000,
+                'retained_bytes': 256, 'max_retained_bytes': 320}
 
     def test_advancing_but_four_hours_behind(self):
         result = lag.observations(self.checkpoints(), self.source(), 20000)
@@ -43,19 +44,21 @@ class ChainLag(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'metrics'
             path.write_text('markets_lag_probe_success 1\nmarkets_chain_lag_seconds 0\n')
-            with patch('sys.argv', ['probe', '--metrics-file', str(path)]), patch.object(lag, 'collect', side_effect=KeyboardInterrupt):
+            with patch('sys.argv', ['probe', '--metrics-file', str(path)]), patch.object(lag, 'collect_checkpoints', return_value=self.checkpoints()), patch.object(lag, 'collect', side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
                     lag.main()
             self.assertIn('markets_lag_probe_success 0', path.read_text())
             self.assertNotIn('markets_chain_lag_seconds', path.read_text())
+            self.assertIn('shadow_retained_evidence_bytes 256', path.read_text())
+            self.assertIn('shadow_max_retained_evidence_bytes 320', path.read_text())
 
     def test_success_replaces_initial_failure_with_complete_sample(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'metrics'
-            def collect():
+            def collect(checkpoints):
                 self.assertIn('markets_lag_probe_success 0', path.read_text())
                 return lag.observations(self.checkpoints(), self.source(), 20000)
-            with patch('sys.argv', ['probe', '--metrics-file', str(path)]), patch.object(lag, 'collect', side_effect=collect):
+            with patch('sys.argv', ['probe', '--metrics-file', str(path)]), patch.object(lag, 'collect_checkpoints', return_value=self.checkpoints()), patch.object(lag, 'collect', side_effect=collect):
                 self.assertEqual(lag.main(), 0)
             self.assertIn('markets_lag_probe_success 1', path.read_text())
             self.assertIn('stage="ingestion"', path.read_text())
@@ -65,11 +68,27 @@ class ChainLag(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'metrics'
             path.write_text('markets_chain_lag_seconds 0\n')
-            with patch('sys.argv', ['probe', '--metrics-file', str(path)]), patch.object(lag, 'collect', side_effect=ValueError('bad')):
+            with patch('sys.argv', ['probe', '--metrics-file', str(path)]), patch.object(lag, 'collect_checkpoints', return_value=self.checkpoints()), patch.object(lag, 'collect', side_effect=ValueError('bad')):
                 self.assertEqual(lag.main(), 1)
             self.assertIn('markets_lag_probe_success 0', path.read_text())
             self.assertNotIn('markets_chain_lag_seconds', path.read_text())
+            self.assertIn('shadow_retained_evidence_bytes 256', path.read_text())
+            self.assertIn('shadow_max_retained_evidence_bytes 320', path.read_text())
             self.assertEqual(list(Path(folder).iterdir()), [path])
 
+
+    def test_capacity_rejects_bad_accounting_and_accepts_empty_dataset(self):
+        for retained, maximum in [(-1, 320), (321, 320), (True, 320), (1, 0), (1, None)]:
+            with self.assertRaises(ValueError):
+                lag.capacity_metrics(dict(retained_bytes=retained, max_retained_bytes=maximum))
+        self.assertIn('shadow_retained_evidence_bytes 0', lag.capacity_metrics(dict(retained_bytes=0,max_retained_bytes=320)))
+
+    def test_database_failure_clears_old_capacity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'metrics'
+            path.write_text('shadow_retained_evidence_bytes 0\nshadow_max_retained_evidence_bytes 320\n')
+            with patch('sys.argv', ['probe', '--metrics-file', str(path)]), patch.object(lag, 'collect_checkpoints', side_effect=ValueError):
+                self.assertEqual(lag.main(), 1)
+            self.assertNotIn('shadow_retained_evidence_bytes', path.read_text())
 
 if __name__ == '__main__': unittest.main()
