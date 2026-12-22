@@ -37,3 +37,7 @@ impl WindowWorkTarget {
         blocks <= 1 || (inputs <= self.inputs && body_bytes <= self.body_bytes)
     }
 }
+
+#[cfg(test)]
+#[path = "shadow_work_target_tests.rs"]
+mod tests;
