@@ -30,3 +30,27 @@ Required regression evidence includes pin immutability, missing-pin rejection,
 cross-batch accounting, atomic rollback, classification after the last preimage
 is gone, source-unavailable restore, and continued bank publication across reorg.
 Live volume qualification and sustained catch-up remain separate gates.
+
+## Automatic worker
+
+The optional `deploy/hetzner/markets-undo-retention.service` and timer remain
+disabled until an isolated full-volume restore, cleanup rehearsal, and live
+canary pass. Install the tested `retire_undo.py` under the service's script path.
+Write a root-only, mode-0600 `/etc/markets-indexer/undo-retention.env` containing
+`SHADOW_DATABASE_URL` and the registered `MARKETS_UNDO_BASE_KEY`. Do not reuse the
+API reader's credentials or commit this file. The maintenance connection needs
+the explicitly installed maintenance schema's write privileges.
+
+The timer starts one worker two seconds after the previous invocation finishes.
+Each invocation is limited to eight batches and a ten-second loop deadline.
+Each batch keeps the existing 128-row, 8-MiB, 250-ms lock, and two-second statement
+limits. The unit adds a 30-second hard timeout, 256-MiB memory cap, half a CPU,
+and lower scheduling priority. A killed transaction rolls back normally. Lock
+contention yields without deleting evidence. No second parallel worker starts.
+
+Check artifact availability, logical bytes reclaimed, checkpoint progression,
+bank publication, WAL growth, and free disk space after activation. Stop the
+timer if cleanup causes pressure or gains less headroom than ingestion consumes.
+Stopping this timer does not stop ingestion. Keep the registered recovery base
+and receipt while they support the replay floor. This timer does not enable
+general source-body retention or shrink database files.
