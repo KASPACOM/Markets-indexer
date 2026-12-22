@@ -391,6 +391,36 @@ mod tests {
     use super::*;
 
     #[sqlx::test(migrations = false)]
+    async fn expired_admission_rolls_back_ownership_and_fresh_retry_succeeds(pool: PgPool) {
+        sqlx::raw_sql(shadow::MIGRATION).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE shadow_v2.control SET checkpoint_hash=$1,checkpoint_score=10")
+            .bind(vec![0u8;32]).execute(&pool).await.unwrap();
+        let before: (i64, Option<String>, Option<i64>, i64) = sqlx::query_as(
+            "SELECT epoch,owner_id,active_plan,revision FROM shadow_v2.control")
+            .fetch_one(&pool).await.unwrap();
+        // First case expired in the queue; second expires while obtaining the fence.
+        for expiry_checks in [[true, true], [false, true]] {
+            let mut checks = expiry_checks.into_iter();
+            let admitted = acquire_fresh_observed(&pool, "test", None, &[0;32], before.3,
+                || checks.next().expect("only pre/post acquisition checks")).await.unwrap();
+            assert!(admitted.is_none());
+            let after: (i64, Option<String>, Option<i64>, i64) = sqlx::query_as(
+                "SELECT epoch,owner_id,active_plan,revision FROM shadow_v2.control")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(before, after, "expiry must not leave ownership or effects behind");
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.plans")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(count, 0);
+        }
+        let (tx, epoch) = acquire_fresh_observed(&pool, "fresh", None, &[0;32], before.3,
+            || false).await.unwrap().expect("fresh evidence can retry immediately");
+        assert_eq!(epoch, before.0 + 1);
+        tx.rollback().await.unwrap();
+        assert!(acquire_fresh_observed(&pool, "wrong-revision", None, &[0;32], before.3+1,
+            || false).await.is_err(), "fresh age does not bypass revision fencing");
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn concurrent_same_checkpoint_completion_rejects_stale_prepared_admission(pool: PgPool) {
         sqlx::raw_sql(shadow::MIGRATION)
             .execute(&pool)
