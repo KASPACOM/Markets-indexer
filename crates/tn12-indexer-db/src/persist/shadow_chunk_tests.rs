@@ -11,6 +11,8 @@ async fn setup(pool: &PgPool, steps: Value) -> (PgPersister, i64, i64) {
         .unwrap();
     // Exercise the same keyed/coalesced ownership checks as the DEV writer.
     for migration in [
+        include_str!("../../shadow-migrations/013_indexed_fence.sql"),
+        include_str!("../../shadow-migrations/014_indexed_control_writes.sql"),
         include_str!("../../shadow-migrations/023_coalesced_fence_heartbeat.sql"),
         include_str!("../../shadow-migrations/026_keyed_canonical_control.sql"),
     ] {
@@ -163,6 +165,10 @@ async fn chunk_plain_timeout_falls_back_to_one_valid_step(pool: PgPool) {
     // The writer's normal query-limit setup is preserved; a separate helper
     // trigger below arms the timeout before the acceptance INSERT.
     sqlx::raw_sql("CREATE FUNCTION shadow_v2.test_arm_timeout() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM set_config('statement_timeout','80ms',true); RETURN NEW; END $$; CREATE TRIGGER test_arm AFTER UPDATE ON shadow_v2.control FOR EACH ROW EXECUTE FUNCTION shadow_v2.test_arm_timeout();").execute(&pool).await.unwrap();
+    // The deployed fence coalesces recent heartbeats. Force its next write so
+    // timeout injection does not depend on the speed of preceding setup calls.
+    sqlx::query("UPDATE shadow_v2.control SET heartbeat_at=clock_timestamp()-interval '1 second' WHERE singleton")
+        .execute(&pool).await.unwrap();
     let policy = ShadowChunkPolicy {
         max_elapsed: Duration::from_millis(1),
         ..Default::default()
