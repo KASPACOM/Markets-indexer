@@ -124,6 +124,7 @@ jobs:
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
     - run: cargo test --locked -p tn12-indexer-db --test shadow_plain -- --nocapture
     - run: cargo test --locked -p tn12-indexer-db --lib shadow_chunk_tests -- --nocapture
+    - run: cargo test --locked -p tn12-indexer-db --test repo ordered_chunk_preserves_orderbook_fills_and_remaining_listing -- --nocapture
     - name: Build persistent replay benchmark
       run: |
         cargo build --release --locked -p tn12-indexer-db --example shadow_chunk_bench

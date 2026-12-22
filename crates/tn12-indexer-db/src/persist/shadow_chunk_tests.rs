@@ -9,6 +9,15 @@ async fn setup(pool: &PgPool, steps: Value) -> (PgPersister, i64, i64) {
         .execute(pool)
         .await
         .unwrap();
+    // Exercise the same keyed/coalesced ownership checks as the DEV writer.
+    for migration in [
+        include_str!("../../shadow-migrations/013_indexed_fence.sql"),
+        include_str!("../../shadow-migrations/014_indexed_control_writes.sql"),
+        include_str!("../../shadow-migrations/023_coalesced_fence_heartbeat.sql"),
+        include_str!("../../shadow-migrations/026_keyed_canonical_control.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(pool).await.unwrap();
+    }
     sqlx::query("UPDATE shadow_v2.control SET checkpoint_hash=$1,history_start_hash=$1,source_validated=true").bind(vec![1u8;32]).execute(pool).await.unwrap();
     sqlx::query("SELECT shadow_v2.install_guards()")
         .execute(pool)
@@ -156,6 +165,10 @@ async fn chunk_plain_timeout_falls_back_to_one_valid_step(pool: PgPool) {
     // The writer's normal query-limit setup is preserved; a separate helper
     // trigger below arms the timeout before the acceptance INSERT.
     sqlx::raw_sql("CREATE FUNCTION shadow_v2.test_arm_timeout() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM set_config('statement_timeout','80ms',true); RETURN NEW; END $$; CREATE TRIGGER test_arm AFTER UPDATE ON shadow_v2.control FOR EACH ROW EXECUTE FUNCTION shadow_v2.test_arm_timeout();").execute(&pool).await.unwrap();
+    // The deployed fence coalesces recent heartbeats. Force its next write so
+    // timeout injection does not depend on the speed of preceding setup calls.
+    sqlx::query("UPDATE shadow_v2.control SET heartbeat_at=clock_timestamp()-interval '1 second' WHERE singleton")
+        .execute(&pool).await.unwrap();
     let policy = ShadowChunkPolicy {
         max_elapsed: Duration::from_millis(1),
         ..Default::default()
@@ -440,4 +453,117 @@ async fn chunk_real_token_lineage_matches_scalar_balances(pool: PgPool) {
         semantic_snapshot(&mut pool.acquire().await.unwrap()).await,
         expected
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chunk_covenant_effects_roll_back_when_later_step_fails(pool: PgPool) {
+    let mut first = shadow_history_scope_tests::fixture(&pool).await;
+    first.accepting_block_time = Some(2000);
+    let mut invalid = first.clone();
+    invalid.transaction_id = "invalid-transaction-id".into();
+    let (writer, epoch, plan) = setup(
+        &pool,
+        steps(vec![
+            serde_json::to_value(first).unwrap(),
+            serde_json::to_value(invalid).unwrap(),
+        ]),
+    )
+    .await;
+    let before = semantic_snapshot(&mut pool.acquire().await.unwrap()).await;
+    // A sequence records that the covenant write really ran, even after rollback.
+    sqlx::raw_sql("CREATE SEQUENCE shadow_v2.test_covenant_attempts; CREATE FUNCTION shadow_v2.test_covenant_attempt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval('shadow_v2.test_covenant_attempts'); RETURN NEW; END $$; CREATE TRIGGER test_covenant_attempt AFTER INSERT ON covenant_utxos FOR EACH ROW EXECUTE FUNCTION shadow_v2.test_covenant_attempt();")
+        .execute(&pool).await.unwrap();
+    let result = writer
+        .apply_shadow_chunk(
+            epoch,
+            plan,
+            0,
+            ShadowChunkPolicy {
+                max_elapsed: Duration::from_secs(30),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "malformed later transaction must reject the entire chunk"
+    );
+    let attempted: bool =
+        sqlx::query_scalar("SELECT is_called FROM shadow_v2.test_covenant_attempts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(attempted, "must fail after a real covenant mutation");
+    assert_eq!(cursor(&pool, plan).await, 0);
+    assert_eq!(
+        semantic_snapshot(&mut pool.acquire().await.unwrap()).await,
+        before
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chunk_committed_covenant_resumes_through_scalar_dispatch(pool: PgPool) {
+    let mut first = shadow_history_scope_tests::fixture(&pool).await;
+    first.accepting_block_time = Some(2000);
+    let mut second = first.clone();
+    second.transaction_id = hex::encode([4u8; 32]);
+    let mut input = first.inputs[0].clone();
+    input.previous_outpoint_hash = first.transaction_id.clone();
+    input.previous_outpoint_index = "0".into();
+    input.previous_outpoint_amount = Some(30);
+    second.inputs = vec![input];
+    let first_id = hex::decode(&first.transaction_id).unwrap();
+    let second_id = hex::decode(&second.transaction_id).unwrap();
+    let (writer, epoch, plan) = setup(
+        &pool,
+        steps(vec![
+            serde_json::to_value(first).unwrap(),
+            serde_json::to_value(second).unwrap(),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        writer
+            .apply_shadow_chunk(
+                epoch,
+                plan,
+                0,
+                ShadowChunkPolicy {
+                    max_steps: 1,
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap()
+            .scalar_steps,
+        1
+    );
+    assert_eq!(cursor(&pool, plan).await, 1);
+    // The first commit is visible through a separate connection before resuming.
+    let first_active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM covenant_utxos WHERE txid=$1 AND status='active')",
+    )
+    .bind(&first_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(first_active);
+    drop(writer);
+    let restarted = PgPersister::new(pool.clone());
+    restarted.apply_shadow_step(epoch, plan, 1).await.unwrap();
+    assert_eq!(cursor(&pool, plan).await, 2);
+    let first_spent: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM covenant_utxos WHERE txid=$1 AND status='spent' AND spent_by_txid=$2)")
+        .bind(&first_id).bind(&second_id).fetch_one(&pool).await.unwrap();
+    assert!(first_spent);
+    let active: (i64, i64) = sqlx::query_as("SELECT count(*),coalesce(sum(amount_sompi),0)::bigint FROM covenant_utxos WHERE status='active'")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(active, (1, 30));
+    let attributed: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT cursor FROM shadow_v2.undo WHERE plan_id=$1 ORDER BY cursor",
+    )
+    .bind(plan)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attributed, vec![0, 1]);
 }
