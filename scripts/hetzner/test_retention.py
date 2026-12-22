@@ -62,6 +62,18 @@ class Database(unittest.TestCase):
         self.c.execute('UPDATE shadow_v2.control SET active_plan=%s',(p,))
         self.assertEqual(retire(self.c,apply=True)['status'],'busy')
         self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.steps').fetchone()[0],1)
+
+    def test_semantic_pin_blocks_python_and_database_body_retirement(self):
+        plan=self.add()
+        self.c.execute(Path(__file__).with_name('retention.sql').read_text())
+        self.c.execute('INSERT INTO shadow_v2.semantic_evidence_pins VALUES(%s,0,304)',(plan,))
+        self.assertEqual(retire(self.c,apply=False)['eligible'],0)
+        self.assertEqual(retire(self.c,apply=True)['retired'],0)
+        self.c.execute('UPDATE shadow_v2.retention_floor SET plan_id=%s,blue_score=100',(plan,))
+        with self.c.transaction():
+            self.c.execute("SET LOCAL shadow_v2.retire_unrelated='on'")
+            with self.assertRaisesRegex(psycopg.Error,'append only'):
+                with self.c.transaction(): self.c.execute('DELETE FROM shadow_v2.steps WHERE plan_id=%s',(plan,))
     def test_boundary_and_deletions_rollback_together_on_accounting_error(self):
         p=self.add(); self.c.execute('UPDATE shadow_v2.control SET retained_bytes=0')
         with self.assertRaisesRegex(ValueError,'accounting mismatch'): retire(self.c,apply=True)

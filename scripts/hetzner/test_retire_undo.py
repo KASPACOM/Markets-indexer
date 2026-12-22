@@ -29,12 +29,18 @@ class RetireUndo(unittest.TestCase):
         self.c.execute("UPDATE shadow_v2.control SET seed_manifest=jsonb_build_object('decoder_revision','fixture','source_identity',jsonb_build_object('decoder_revision','fixture'))")
         self.c.execute('CREATE TABLE covenant_utxos(txid bytea,vout int,status text,PRIMARY KEY(txid,vout))')
         self.c.execute('CREATE TABLE blocks(hash bytea PRIMARY KEY,blue_score bigint,timestamp_ms bigint,is_chain_block boolean)')
+        self.c.execute('CREATE TABLE tiny_fixture(id integer PRIMARY KEY)')
         self.c.execute('SELECT shadow_v2.install_guards()')
         self.epoch,self.plan=self.fixture.begin([{'kind':'apply','evidence':{'unknown':'retain me'}}])
         with self.c.transaction():
             self.c.execute('SELECT shadow_v2.fence(%s,%s)',(self.epoch,self.plan))
             self.c.execute('INSERT INTO blocks VALUES(%s,20,1000,true)',(test_worker_split.H1,))
-            self.c.execute("INSERT INTO fixture VALUES(1,'semantic retained')")
+            value='x'*100 if self._testMethodName=='test_multiple_batches_for_one_cursor_charge_pin_once' else 'semantic retained'
+            self.c.execute('INSERT INTO fixture VALUES(1,%s)',(value,))
+            if self._testMethodName=='test_tiny_semantic_page_advances_without_pin_or_deletion':
+                self.c.execute('INSERT INTO tiny_fixture VALUES(1)')
+            if self._testMethodName=='test_multiple_batches_for_one_cursor_charge_pin_once':
+                self.c.execute("INSERT INTO fixture VALUES(2,repeat('x',100))")
             self.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(self.epoch,self.plan))
         self.fixture.finish(self.epoch,self.plan)
         # Age fixture records, never live state. Triggers remain enabled for all tests.
@@ -122,6 +128,124 @@ class RetireUndo(unittest.TestCase):
         self.assertEqual(result['eligible'],1);self.assertEqual(result['retired'],0)
         self.assertEqual(self.c.execute('SELECT scan_id FROM shadow_v2.undo_retention').fetchone(),(0,))
         self.assertEqual(self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone(),before)
+
+    def test_semantic_retirement_preserves_relevance_and_charges_pins(self):
+        epoch=self.c.execute("SELECT shadow_v2.acquire('active-semantic')").fetchone()[0]
+        active=self.c.execute("SELECT shadow_v2.begin_canonical(%s,%s,%s,21,'[]')",(epoch,test_worker_split.H1,bytes([3])*32)).fetchone()[0]
+        before=self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone()[0]
+        self.c.execute('UPDATE shadow_v2.control SET max_retained_bytes=retained_bytes')
+        result=retire_undo.retire(self.c,self.key,apply=True,semantic=True)
+        self.assertEqual(result['retired'],2)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.undo').fetchone(),(0,))
+        self.assertEqual(self.c.execute('SELECT plan_id,cursor FROM shadow_v2.semantic_evidence_pins').fetchall(),[(self.plan,0)])
+        charged=self.c.execute('SELECT sum(logical_bytes) FROM shadow_v2.semantic_evidence_pins').fetchone()[0]
+        self.assertEqual(result['pin_bytes'],charged)
+        self.assertEqual(result['reclaimed_bytes'],result['deleted_undo_bytes']-charged)
+        self.assertEqual(self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone(),(before-result['reclaimed_bytes'],))
+        self.assertEqual(self.c.execute('SELECT active_plan,epoch FROM shadow_v2.control').fetchone(),(active,epoch))
+        self.assertEqual(self.c.execute('SELECT value FROM fixture WHERE id=1').fetchone(),('semantic retained',))
+        self.c.execute('CREATE TABLE covenant_actions(txid bytea); CREATE TABLE covenants(genesis_txid bytea); CREATE TABLE indexer_deferred_decodes(txid bytea,status text)')
+        import classification_report
+        report=classification_report.collect(self.c)
+        self.assertEqual(report['categories'],{'relevant':1})
+        self.assertEqual(report['retirable_records'],0)
+        # A second pass neither inserts nor charges another pin.
+        self.c.execute('UPDATE shadow_v2.undo_retention SET scan_id=0')
+        self.assertEqual(retire_undo.retire(self.c,self.key,apply=True,semantic=True)['retired'],0)
+        self.assertEqual(self.c.execute('SELECT sum(logical_bytes) FROM shadow_v2.semantic_evidence_pins').fetchone()[0],charged)
+
+    def test_semantic_pin_is_required_and_immutable(self):
+        self.c.execute('UPDATE shadow_v2.undo_retention SET floor_sequence=%s',(self.seq,))
+        with self.c.transaction():
+            self.c.execute("SELECT set_config('shadow_v2.retire_block_undo','on',true),set_config('shadow_v2.retire_semantic_undo','on',true),set_config('shadow_v2.retire_base',%s,true)",(self.key,))
+            with self.assertRaisesRegex(psycopg.Error,'permanent relevance pin'):
+                with self.c.transaction(): self.c.execute("DELETE FROM shadow_v2.undo WHERE table_name='fixture'")
+        retire_undo.retire(self.c,self.key,apply=True,semantic=True)
+        for statement in ('DELETE FROM shadow_v2.semantic_evidence_pins','UPDATE shadow_v2.semantic_evidence_pins SET cursor=1'):
+            with self.assertRaisesRegex(psycopg.Error,'append only'): self.c.execute(statement)
+        with self.assertRaises(psycopg.Error): self.c.execute('DELETE FROM shadow_v2.steps')
+
+    def test_semantic_pin_and_deletion_rollback_together(self):
+        self.c.execute("CREATE FUNCTION reject_retirement_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected audit failure'; END $$; CREATE TRIGGER reject_retirement_audit BEFORE INSERT ON shadow_v2.undo_retirement_batches FOR EACH ROW EXECUTE FUNCTION reject_retirement_audit();")
+        before=self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone()
+        with self.assertRaisesRegex(psycopg.Error,'injected audit failure'):
+            retire_undo.retire(self.c,self.key,apply=True,semantic=True)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.undo').fetchone(),(2,))
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.semantic_evidence_pins').fetchone(),(0,))
+        self.assertEqual(self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone(),before)
+
+    def test_tiny_semantic_page_advances_without_pin_or_deletion(self):
+        # A tiny old semantic row costs less than its permanent pin. Skip it,
+        # preserving data and allowing the next bounded page to be inspected.
+        row=self.c.execute("SELECT id FROM shadow_v2.undo WHERE table_name='tiny_fixture'").fetchone()[0]
+        self.c.execute('UPDATE shadow_v2.undo_retention SET scan_id=%s',(row-1,))
+        before=self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone()
+        result=retire_undo.retire(self.c,self.key,apply=True,semantic=True,limit=1)
+        self.assertEqual(result['skip_reason'],'pin_charge_exceeds_savings')
+        self.assertEqual(result['retired'],0)
+        self.assertEqual(self.c.execute('SELECT scan_id FROM shadow_v2.undo_retention').fetchone(),(row,))
+        self.assertEqual(self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone(),before)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.semantic_evidence_pins').fetchone(),(0,))
+
+    def test_multiple_batches_for_one_cursor_charge_pin_once(self):
+        results=[retire_undo.retire(self.c,self.key,apply=True,semantic=True,limit=1) for _ in range(3)]
+        self.assertEqual([r['retired'] for r in results],[1,1,1])
+        self.assertEqual(sum(r['pin_bytes']>0 for r in results),1)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.semantic_evidence_pins').fetchone(),(1,))
+
+    def test_semantic_pin_survives_source_unavailable_restore(self):
+        retire_undo.retire(self.c,self.key,apply=True,semantic=True)
+        base=Path(self.temp.name)/'after-retirement'
+        manifest=split_snapshot.backup(argparse.Namespace(source_env='UNDO_BASE_SOURCE',output=str(base),decoder_revision='fixture'))
+        target='pin_restore_'+uuid.uuid4().hex
+        self.fixture.admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8'").format(sql.Identifier(target)))
+        self.addCleanup(lambda:self.fixture.admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(target))))
+        os.environ['PIN_RESTORE_TARGET']=make_conninfo(self.fixture.dsn,dbname=target)
+        split_snapshot.restore(argparse.Namespace(target_env='PIN_RESTORE_TARGET',input=str(base),decoder_revision='fixture',instance_id=manifest['state']['identity']['instance_id'],receipt=str(Path(self.temp.name)/'pin-receipt.json')))
+        with psycopg.connect(os.environ['PIN_RESTORE_TARGET']) as restored:
+            self.assertEqual(restored.execute('SELECT plan_id,cursor FROM shadow_v2.semantic_evidence_pins').fetchall(),[(self.plan,0)])
+            self.assertEqual(restored.execute('SELECT count(*) FROM shadow_v2.steps').fetchone(),(1,))
+            self.assertEqual(restored.execute('SELECT count(*) FROM shadow_v2.undo').fetchone(),(0,))
+
+
+@unittest.skipUnless(os.environ.get('SHADOW_TEST_ADMIN_DSN'),'requires disposable PostgreSQL')
+class SemanticBankReplay(unittest.TestCase):
+    def test_consumed_semantic_undo_can_retire_before_reorg_and_both_bank_replay(self):
+        import test_serving_retry
+        fixture=test_serving_retry.ServingRetry('runTest');fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.c.execute('ALTER TABLE covenant_utxos ADD COLUMN vout int DEFAULT 0')
+        for env in fixture.keys[1:]:
+            with psycopg.connect(os.environ[env],autocommit=True) as bank:
+                bank.execute('ALTER TABLE covenant_utxos ADD COLUMN vout int DEFAULT 0')
+        for value in ('first semantic state long enough for net reclamation','second semantic state'):
+            fixture.complete(value)
+            with patch.object(serving.subprocess,'run'):
+                self.assertTrue(fixture.build())
+        fixture.c.execute("UPDATE shadow_v2.control SET seed_manifest=jsonb_build_object('decoder_revision','fixture','source_identity',jsonb_build_object('decoder_revision','fixture'))")
+        fixture.c.execute("UPDATE shadow_v2.plans SET created_at=clock_timestamp()-interval '8 days' WHERE id=(SELECT plan_id FROM shadow_v2.completions WHERE sequence=1)")
+        with fixture.c.transaction():
+            fixture.c.execute('SET LOCAL session_replication_role=replica')
+            fixture.c.execute("UPDATE shadow_v2.completions SET completed_at=clock_timestamp()-interval '8 days' WHERE sequence=1")
+        fixture.c.execute(Path(__file__).with_name('undo_retention.sql').read_text())
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        base=Path(temp.name)/'base';receipt=Path(temp.name)/'receipt.json'
+        manifest=split_snapshot.backup(argparse.Namespace(source_env=fixture.keys[0],output=str(base),decoder_revision='fixture'))
+        name='semantic_replay_restore_'+uuid.uuid4().hex
+        fixture.fixture.admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8'").format(sql.Identifier(name)))
+        self.addCleanup(lambda:fixture.fixture.admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(name))))
+        os.environ['SEMANTIC_REPLAY_TARGET']=make_conninfo(fixture.fixture.dsn,dbname=name)
+        split_snapshot.restore(argparse.Namespace(target_env='SEMANTIC_REPLAY_TARGET',input=str(base),decoder_revision='fixture',instance_id=manifest['state']['identity']['instance_id'],receipt=str(receipt)))
+        key=retire_undo.register(fixture.c,base,receipt)
+        result=retire_undo.retire(fixture.c,key,apply=True,semantic=True)
+        self.assertGreater(result['retired'],0)
+        self.assertEqual(result['floor_sequence'],1)
+        for value,reorg in (('reorg after retirement',True),('new update after reorg',False)):
+            fixture.complete(value,reorg=reorg)
+            with patch.object(serving.subprocess,'run'):
+                self.assertTrue(fixture.build())
+            fixture.assert_bank_value(value)
+        self.assertEqual(fixture.published()['sequence'],4)
 
 
 if __name__=='__main__': unittest.main()
