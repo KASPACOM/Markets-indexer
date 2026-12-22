@@ -1,5 +1,7 @@
 """Real PostgreSQL concurrency and rollback tests; creates disposable databases."""
 import argparse
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -137,6 +139,18 @@ class RetireUndo(unittest.TestCase):
             with self.assertRaisesRegex(OSError,'artifact sync failure'):
                 retire_undo.register(self.c,self.base,self.receipt)
         self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.recovery_bases').fetchone(),(0,))
+
+    def test_semantic_worker_emits_json_after_committing_cleanup(self):
+        output=io.StringIO()
+        argv=['retire_undo.py','run','--base-key',self.key,'--semantic','--apply']
+        with patch.object(sys,'argv',argv), patch.dict(os.environ,{'SHADOW_DATABASE_URL':os.environ['UNDO_BASE_SOURCE']}), contextlib.redirect_stdout(output):
+            retire_undo.main()
+        result=json.loads(output.getvalue())
+        self.assertEqual(result['status'],'applied')
+        self.assertEqual(result['retired'],2)
+        self.assertIsInstance(result['pin_bytes'],int)
+        self.assertIsInstance(result['reclaimed_bytes'],int)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.undo').fetchone(),(0,))
 
     def test_dry_run_changes_neither_cursor_nor_budget(self):
         before=self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone()

@@ -147,12 +147,12 @@ def retire(connection, base, *, limit=128, apply=False, semantic=False):
                 return dict(result,status='applied',reclaimed_bytes=0,skip_reason='pin_charge_exceeds_savings')
             # This fixed-width record charge includes the stored charge column.
             # Pins replace historical semantic-presence evidence, not source bodies.
-            pins_bytes=connection.execute('''WITH inserted AS (
+            pins_bytes=int(connection.execute('''WITH inserted AS (
                 INSERT INTO shadow_v2.semantic_evidence_pins(plan_id,cursor,logical_bytes)
                 SELECT DISTINCT plan_id,cursor,pg_column_size(ROW(plan_id,cursor,0::bigint))+256
                 FROM shadow_v2.undo WHERE id=ANY(%s) AND table_name<>'blocks'
                 ON CONFLICT DO NOTHING RETURNING logical_bytes)
-                SELECT coalesce(sum(logical_bytes),0) FROM inserted''',([i for i,_ in eligible],)).fetchone()[0]
+                SELECT coalesce(sum(logical_bytes),0) FROM inserted''',([i for i,_ in eligible],)).fetchone()[0])
             if pins_bytes!=proposed_pin_bytes:
                 raise ValueError('semantic pin accounting changed')
             connection.execute("SELECT set_config('shadow_v2.retire_semantic_undo','on',true)")
