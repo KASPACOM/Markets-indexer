@@ -52,8 +52,11 @@ def retire(connection, days=7, limit=128, apply=False):
             installed = True
         scan = connection.execute('SELECT scan_plan,scan_ordinal FROM shadow_v2.retention_floor').fetchone() if installed else (0,-1)
         rows = connection.execute("SELECT s.plan_id,s.ordinal,p.target_score FROM shadow_v2.steps s JOIN shadow_v2.plans p ON p.id=s.plan_id WHERE (s.plan_id,s.ordinal)>(%s,%s) AND p.status='completed' AND p.created_at<clock_timestamp()-make_interval(days=>%s) AND s.kind='apply' AND NOT EXISTS (SELECT 1 FROM shadow_v2.undo u WHERE u.plan_id=s.plan_id AND u.cursor=s.ordinal AND u.table_name<>'blocks') ORDER BY s.plan_id,s.ordinal LIMIT %s", (*scan,days,limit)).fetchall()
+        pins_installed = connection.execute("SELECT to_regclass('shadow_v2.semantic_evidence_pins') IS NOT NULL").fetchone()[0]
         eligible=[]
         for plan, ordinal, score in rows:
+            if pins_installed and connection.execute('SELECT EXISTS(SELECT 1 FROM shadow_v2.semantic_evidence_pins WHERE plan_id=%s AND cursor=%s)', (plan,ordinal)).fetchone()[0]:
+                continue
             body=connection.execute('SELECT evidence FROM shadow_v2.steps WHERE plan_id=%s AND ordinal=%s',(plan,ordinal)).fetchone()[0]
             pinned = connection.execute("SELECT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events a JOIN shadow_v2.steps repair ON repair.kind='funding_repair' AND repair.evidence @> jsonb_build_object('parents',jsonb_build_array(jsonb_build_object('transaction_id',encode(a.txid,'hex')))) WHERE a.plan_id=%s AND a.cursor=%s AND a.kind='accepted')", (plan,ordinal)).fetchone()[0]
             if unrelated(body) and not pinned: eligible.append((plan,ordinal,score))

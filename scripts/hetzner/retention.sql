@@ -39,6 +39,31 @@ DROP TRIGGER IF EXISTS shadow_retention_step ON shadow_v2.steps;
 CREATE TRIGGER shadow_retention_step BEFORE INSERT ON shadow_v2.steps
 FOR EACH ROW EXECUTE FUNCTION shadow_v2.guard_retention_step();
 
+CREATE TABLE IF NOT EXISTS shadow_v2.semantic_evidence_pins (
+    plan_id bigint NOT NULL,
+    cursor bigint NOT NULL,
+    logical_bytes bigint NOT NULL CHECK(logical_bytes>0),
+    PRIMARY KEY(plan_id,cursor)
+);
+DROP TRIGGER IF EXISTS immutable_semantic_pin ON shadow_v2.semantic_evidence_pins;
+CREATE TRIGGER immutable_semantic_pin BEFORE UPDATE OR DELETE ON shadow_v2.semantic_evidence_pins
+FOR EACH ROW EXECUTE FUNCTION shadow_v2.immutable_record();
+REVOKE ALL ON shadow_v2.semantic_evidence_pins FROM PUBLIC;
+
+DO $$
+DECLARE permission record; role_name text;
+BEGIN
+    FOR permission IN
+        SELECT a.grantee FROM pg_class c,
+          LATERAL aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
+        WHERE c.oid='shadow_v2.control'::regclass AND a.privilege_type='SELECT'
+    LOOP
+        role_name:=CASE WHEN permission.grantee=0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(permission.grantee)) END;
+        EXECUTE format('GRANT SELECT ON shadow_v2.semantic_evidence_pins TO %s',role_name);
+    END LOOP;
+END $$;
+
+
 -- Database-side eligibility repeats the conservative classifier. A caller cannot
 -- use the maintenance marker to delete relevant or unclassified evidence.
 CREATE OR REPLACE FUNCTION shadow_v2.unrelated_transport(body jsonb) RETURNS boolean
@@ -87,6 +112,7 @@ BEGIN
            AND EXISTS(SELECT 1 FROM shadow_v2.retention_floor f JOIN shadow_v2.plans owned ON owned.id=p WHERE f.plan_id>=p AND f.blue_score>=owned.target_score)
            AND EXISTS(SELECT 1 FROM shadow_v2.plans WHERE id=p AND status='completed' AND created_at<clock_timestamp()-interval '7 days')
            AND NOT EXISTS(SELECT 1 FROM shadow_v2.undo WHERE plan_id=p AND cursor=o AND table_name<>'blocks')
+           AND NOT EXISTS(SELECT 1 FROM shadow_v2.semantic_evidence_pins WHERE plan_id=p AND cursor=o)
            AND NOT EXISTS(
                SELECT 1 FROM shadow_v2.acceptance_events a JOIN shadow_v2.steps repair
                ON repair.kind='funding_repair' AND repair.evidence @> jsonb_build_object('parents',jsonb_build_array(jsonb_build_object('transaction_id',encode(a.txid,'hex'))))
