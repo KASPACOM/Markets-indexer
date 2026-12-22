@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 from unittest.mock import patch
@@ -214,13 +216,72 @@ class RetireUndo(unittest.TestCase):
                 with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                     with self.c.transaction(): self.c.execute(statement)
             self.assertFalse(self.c.execute("SELECT has_function_privilege(current_user,'shadow_v2.guard_bank_retention_floor()','EXECUTE')").fetchone()[0])
+        # Publication may already hold serving while canonical completion holds
+        # control. Its floor guard must not ask for control in the reverse order.
         with psycopg.connect(os.environ['UNDO_BASE_SOURCE']) as owner:
             owner.execute('SELECT 1 FROM shadow_v2.control FOR UPDATE')
+            with self.c.transaction():
+                self.c.execute("SET LOCAL lock_timeout='250ms'")
+                self.c.execute('SELECT 1 FROM shadow_v2.serving FOR UPDATE')
+                self.c.execute(sql.SQL('SET LOCAL ROLE {}').format(sql.Identifier(role)))
+                self.c.execute("UPDATE shadow_v2.bank_progress SET sequence=sequence WHERE bank='a'")
+        with psycopg.connect(os.environ['UNDO_BASE_SOURCE']) as owner:
+            owner.execute('SELECT 1 FROM shadow_v2.undo_retention FOR UPDATE')
             with self.assertRaises(psycopg.errors.LockNotAvailable):
                 with self.c.transaction():
                     self.c.execute("SET LOCAL lock_timeout='250ms'")
                     self.c.execute(sql.SQL('SET LOCAL ROLE {}').format(sql.Identifier(role)))
                     self.c.execute("UPDATE shadow_v2.bank_progress SET sequence=sequence WHERE bank='a'")
+
+    def wait_for_lock(self, pid, finished):
+        deadline=time.monotonic()+2
+        while time.monotonic()<deadline and not finished.is_set():
+            if self.c.execute('SELECT cardinality(pg_blocking_pids(%s))>0',(pid,)).fetchone()[0]: return
+            time.sleep(.005)
+        self.fail('expected a blocked concurrent operation')
+
+    def test_regression_committed_first_is_seen_before_retirement(self):
+        result=[];finished=threading.Event()
+        with psycopg.connect(os.environ['UNDO_BASE_SOURCE']) as ack, psycopg.connect(os.environ['UNDO_BASE_SOURCE'],autocommit=True) as worker:
+            ack.execute("UPDATE shadow_v2.bank_progress SET sequence=0 WHERE bank='b'")
+            def run():
+                try: result.append(retire_undo.retire(worker,self.key,apply=True))
+                except Exception as error: result.append(error)
+                finally: finished.set()
+            thread=threading.Thread(target=run);thread.start()
+            try: self.wait_for_lock(worker.info.backend_pid,finished)
+            finally: ack.commit();thread.join(3)
+            self.assertFalse(thread.is_alive())
+            # A bounded yield under scheduler delay is safe; retry after release.
+            if isinstance(result[0],psycopg.errors.LockNotAvailable):
+                result[0]=retire_undo.retire(worker,self.key,apply=True)
+            self.assertIsInstance(result[0],dict)
+            self.assertEqual(result[0]['retired'],0)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.undo').fetchone(),(2,))
+
+    def test_retirement_committed_first_rejects_waiting_regression(self):
+        result=[];finished=threading.Event()
+        with psycopg.connect(os.environ['UNDO_BASE_SOURCE'],autocommit=True) as ack:
+            def run():
+                try:
+                    with ack.transaction():
+                        ack.execute("SET LOCAL lock_timeout='2s'")
+                        ack.execute("UPDATE shadow_v2.bank_progress SET sequence=0 WHERE bank='b'")
+                    result.append('unexpected success')
+                except Exception as error: result.append(error)
+                finally: finished.set()
+            thread=None
+            try:
+                with self.c.transaction():
+                    self.run_retirement()
+                    thread=threading.Thread(target=run);thread.start()
+                    self.wait_for_lock(ack.info.backend_pid,finished)
+            finally:
+                if thread is not None: thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertIsInstance(result[0],psycopg.Error)
+            self.assertIn('recovery floor',str(result[0]))
+        self.assertEqual(self.c.execute("SELECT sequence FROM shadow_v2.bank_progress WHERE bank='b'").fetchone(),(self.seq,))
 
     def test_semantic_retirement_preserves_relevance_and_charges_pins(self):
         epoch=self.c.execute("SELECT shadow_v2.acquire('active-semantic')").fetchone()[0]
