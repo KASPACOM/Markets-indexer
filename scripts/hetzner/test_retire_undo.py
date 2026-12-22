@@ -131,6 +131,13 @@ class RetireUndo(unittest.TestCase):
             retire_undo.register(self.c,self.base,self.receipt)
         self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.recovery_bases').fetchone(),(0,))
 
+    def test_artifact_sync_failure_cannot_register_a_recovery_base(self):
+        self.c.execute('DELETE FROM shadow_v2.recovery_bases')
+        with patch('retire_undo.os.fsync',side_effect=OSError('injected artifact sync failure')):
+            with self.assertRaisesRegex(OSError,'artifact sync failure'):
+                retire_undo.register(self.c,self.base,self.receipt)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.recovery_bases').fetchone(),(0,))
+
     def test_dry_run_changes_neither_cursor_nor_budget(self):
         before=self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone()
         result=retire_undo.retire(self.c,self.key)

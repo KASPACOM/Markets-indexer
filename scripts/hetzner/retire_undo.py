@@ -34,6 +34,20 @@ def check_local_artifacts(connection, base):
     if len(row[0])!=4: raise ValueError('recovery artifact inventory incomplete')
 
 
+def sync_artifacts(inventory):
+    # Checksums and a restore can read dirty filesystem cache. Flush the files
+    # and their directory entries before a committed DB record permits deletion.
+    directories=set()
+    for name in inventory:
+        path=Path(name)
+        with path.open('rb') as f: os.fsync(f.fileno())
+        directories.update(path.parents)
+    for directory in sorted(directories,key=lambda p:len(p.parts),reverse=True):
+        fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+
+
 def verified_base(directory, receipt_path):
     directory = Path(directory)
     raw = (directory/'manifest.json').read_bytes()
@@ -66,6 +80,7 @@ def verified_base(directory, receipt_path):
 def register(connection, directory, receipt_path):
     inventory=artifacts(directory,receipt_path)
     sha, manifest, receipt = verified_base(directory, receipt_path)
+    sync_artifacts(inventory)
     if inventory!=artifacts(directory,receipt_path): raise ValueError('recovery artifacts changed during validation')
     state = manifest['state']
     with connection.transaction():
