@@ -4,6 +4,9 @@
 mod direct;
 #[path = "shadow_history.rs"]
 mod history;
+#[path = "shadow_work_target.rs"]
+mod work_target;
+use work_target::WindowWorkTarget;
 use crate::{
     durable_inbox::ChainAnchor,
     durable_join::{DurableJoin, JOIN_CACHE_BYTES, JOIN_PLAN_BYTES as PLAN_BYTES},
@@ -163,6 +166,7 @@ pub struct ShadowSource {
     serving_coordination: Option<sqlx::PgPool>,
     invalidation_epoch: Option<i64>,
     spooling: bool,
+    work_target: WindowWorkTarget,
 }
 pub struct ShadowPlan {
     pub target: ChainAnchor,
@@ -193,11 +197,8 @@ impl ShadowPlan {
 }
 
 // Scheduling targets, never rejection limits for a single valid block.
-const WINDOW_INPUT_TARGET: usize = 1024;
-const WINDOW_BODY_BYTES_TARGET: usize = 512 * 1024;
-
-fn enforce_work_target(blocks: usize, inputs: usize, bytes: usize) -> Result<()> {
-    ensure!(blocks <= 1 || (inputs <= WINDOW_INPUT_TARGET && bytes <= WINDOW_BODY_BYTES_TARGET),
+fn enforce_work_target(target: WindowWorkTarget, blocks: usize, inputs: usize, bytes: usize) -> Result<()> {
+    ensure!(target.allows(blocks, inputs, bytes),
         "shadow source work target exceeded");
     Ok(())
 }
@@ -496,6 +497,7 @@ fn prefix_confirmations(requested: u64, sink: u64, last_score: u64) -> u64 {
 
 impl ShadowSource {
     pub async fn connect(endpoint: &str, network: &str) -> Result<Self> {
+        let work_target = WindowWorkTarget::from_env().map_err(anyhow::Error::msg)?;
         let (socket, _) = tokio::time::timeout(
             Duration::from_secs(10),
             tokio_tungstenite::connect_async_with_config(
@@ -521,6 +523,7 @@ impl ShadowSource {
             serving_coordination: None,
             invalidation_epoch: None,
             spooling: false,
+            work_target,
         };
         let info: Serializable<GetServerInfoResponse> = source
             .call(
@@ -588,6 +591,8 @@ impl ShadowSource {
         tracing::info!(
             concurrency,
             decode_concurrency = 2,
+            window_input_target = self.work_target.inputs,
+            window_body_bytes_target = self.work_target.body_bytes,
             "shadow body fetch policy"
         );
         Ok(())
@@ -1009,7 +1014,7 @@ impl ShadowSource {
             for tx in &window.transactions {
                 input_count = input_count.saturating_add(tx.inputs.len());
                 body_bytes = body_bytes.saturating_add(serde_json::to_vec(tx)?.len());
-                enforce_work_target(event.added_chain_block_hashes.len(), input_count, body_bytes)?;
+                enforce_work_target(self.work_target, event.added_chain_block_hashes.len(), input_count, body_bytes)?;
                 steps.push(json!({"kind":"apply","evidence":tx}));
             }
         }
@@ -1808,12 +1813,12 @@ mod work_target_tests {
 
     #[test]
     fn dense_multi_block_windows_shrink_but_single_blocks_make_progress() {
-        assert!(enforce_work_target(16, 1024, 512 * 1024).is_ok());
+        assert!(enforce_work_target(WindowWorkTarget::default(), 16, 1024, 512 * 1024).is_ok());
         for (inputs, bytes) in [(1025, 1), (1, 512 * 1024 + 1)] {
-            let error = enforce_work_target(2, inputs, bytes).unwrap_err();
+            let error = enforce_work_target(WindowWorkTarget::default(), 2, inputs, bytes).unwrap_err();
             assert!(preparation_overflow(&error));
-            assert!(enforce_work_target(1, inputs, bytes).is_ok());
+            assert!(enforce_work_target(WindowWorkTarget::default(), 1, inputs, bytes).is_ok());
         }
-        assert!(enforce_work_target(1, usize::MAX, usize::MAX).is_ok());
+        assert!(enforce_work_target(WindowWorkTarget::default(), 1, usize::MAX, usize::MAX).is_ok());
     }
 }
