@@ -880,7 +880,14 @@ async fn apply_plan_with_sync_mode(
         let writer = PgPersister::for_wrpc(writer_pool.clone(), network.to_owned())?
             .with_bounded_writer_lock_wait();
         let mut ordinal = cursor;
+        let chunk_policy = tn12_indexer_db::persist::ShadowChunkPolicy::configured()?;
         while ordinal < count {
+            if let Some(policy) = chunk_policy {
+                let chunk = writer.apply_shadow_chunk(epoch, plan, ordinal, policy).await?;
+                anyhow::ensure!(chunk.steps() > 0, "replay cursor changed during chunk application");
+                ordinal += chunk.steps();
+                continue;
+            }
             let plain = writer
                 .apply_shadow_plain_batch(epoch, plan, ordinal)
                 .await?;

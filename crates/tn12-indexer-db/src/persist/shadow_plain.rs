@@ -15,7 +15,7 @@ fn public_key_script(value: &str) -> bool {
     hex::decode(value).is_ok_and(|s| s.len() == 34 && s[0] == 0x20 && s[33] == 0xac)
 }
 
-fn candidate(body: &RestTransaction, decoders: &DecoderRegistry) -> bool {
+pub(super) fn candidate(body: &RestTransaction, decoders: &DecoderRegistry) -> bool {
     body.version == 0
         && body.subnetwork_id == "0000000000000000000000000000000000000000"
         && body.payload.as_deref().is_none_or(str::is_empty)
@@ -114,6 +114,27 @@ impl PgPersister {
             tx.rollback().await?;
             return Ok(0);
         }
+        let count = self
+            .apply_shadow_plain_bodies(&mut tx, epoch, plan, cursor, &bodies)
+            .await?;
+        if count == 0 {
+            tx.rollback().await?;
+            return Ok(0);
+        }
+        tx.commit().await?;
+        tracing::debug!(plan, cursor, count, "shadow plain transfer batch committed");
+        Ok(count)
+    }
+    /// Caller holds the canonical fence and writer lock. No effects occur on
+    /// fallback; a successful prefix records every acceptance and step cursor.
+    pub(super) async fn apply_shadow_plain_bodies(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        epoch: i64,
+        plan: i64,
+        cursor: i64,
+        bodies: &[RestTransaction],
+    ) -> Result<i64> {
         let txids: Vec<Vec<u8>> = bodies
             .iter()
             .map(|b| hex::decode(&b.transaction_id))
@@ -143,22 +164,21 @@ impl PgPersister {
         // Any stored involvement needs scalar processing, even if the source
         // presents a standard signature and public-key outputs.
         let involved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM covenant_utxos WHERE txid=ANY($1)) OR EXISTS(SELECT 1 FROM covenant_actions WHERE txid=ANY($1)) OR EXISTS(SELECT 1 FROM covenants WHERE genesis_txid=ANY($1)) OR EXISTS(SELECT 1 FROM covenant_utxos u JOIN unnest($2::bytea[],$3::int[]) p(txid,vout) ON u.txid=p.txid AND u.vout=p.vout)")
-            .bind(&txids).bind(&parents).bind(&vouts).fetch_one(&mut *tx).await?;
+            .bind(&txids).bind(&parents).bind(&vouts).fetch_one(&mut **tx).await?;
         let blocks_match: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM unnest($1::bytea[],$2::bigint[],$3::bigint[]) e(hash,score,time) LEFT JOIN blocks b ON b.hash=e.hash WHERE b.hash IS NULL OR NOT b.is_chain_block OR b.blue_score IS DISTINCT FROM e.score OR b.timestamp_ms IS DISTINCT FROM e.time)")
-            .bind(&hashes).bind(scores).bind(times).fetch_one(&mut *tx).await?;
+            .bind(&hashes).bind(scores).bind(times).fetch_one(&mut **tx).await?;
         if involved
             || !blocks_match
-            || deferred_decode::pending_dependency(&mut tx, &bodies, &[], None).await?
+            || deferred_decode::pending_dependency(tx, &bodies, &[], None).await?
         {
-            tx.rollback().await?;
             return Ok(0);
         }
         // Includes historical acceptance-map guards and block replacements.
-        Self::check_transactions_acceptance(&mut tx, &txids, &hashes).await?;
+        Self::check_transactions_acceptance(tx, &txids, &hashes).await?;
         let count = bodies.len() as i64;
         let cursors: Vec<i64> = (cursor..cursor + count).collect();
         sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) SELECT $1,e.cursor,'accepted',e.txid,e.hash FROM unnest($2::bigint[],$3::bytea[],$4::bytea[]) e(cursor,txid,hash)")
-            .bind(plan).bind(&cursors).bind(txids).bind(hashes).execute(&mut *tx).await?;
+            .bind(plan).bind(&cursors).bind(txids).bind(hashes).execute(&mut **tx).await?;
         // The fence and writer lock remain held for this entire transaction.
         // There are no public effects between these ordinals. Keep every step
         // journal/revision while avoiding repeated updates of the same rows.
@@ -188,11 +208,9 @@ impl PgPersister {
         .bind(plan)
         .bind(cursor)
         .bind(count)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         anyhow::ensure!(recorded == count, "shadow plain progress update mismatch");
-        tx.commit().await?;
-        tracing::debug!(plan, cursor, count, "shadow plain transfer batch committed");
         Ok(count)
     }
 }
@@ -239,16 +257,24 @@ mod tests {
             );
         }
         let mut multi = source.clone();
-        let mut input=multi["inputs"][0].clone();
-        input["sig_op_count"]=serde_json::json!("2");
+        let mut input = multi["inputs"][0].clone();
+        input["sig_op_count"] = serde_json::json!("2");
         multi["inputs"].as_array_mut().unwrap().push(input);
-        assert!(candidate(&serde_json::from_value(multi.clone()).unwrap(),&registry));
-        for count in ["0","256","not-a-count",""] {
-            let mut bad=multi.clone();bad["inputs"][1]["sig_op_count"]=serde_json::json!(count);
-            assert!(!candidate(&serde_json::from_value(bad).unwrap(),&registry));
+        assert!(candidate(
+            &serde_json::from_value(multi.clone()).unwrap(),
+            &registry
+        ));
+        for count in ["0", "256", "not-a-count", ""] {
+            let mut bad = multi.clone();
+            bad["inputs"][1]["sig_op_count"] = serde_json::json!(count);
+            assert!(!candidate(&serde_json::from_value(bad).unwrap(), &registry));
         }
-        multi["inputs"][1]["previous_outpoint_script"]=serde_json::json!(format!("aa20{}87","11".repeat(32)));
-        assert!(!candidate(&serde_json::from_value(multi).unwrap(),&registry));
+        multi["inputs"][1]["previous_outpoint_script"] =
+            serde_json::json!(format!("aa20{}87", "11".repeat(32)));
+        assert!(!candidate(
+            &serde_json::from_value(multi).unwrap(),
+            &registry
+        ));
         let mut bound = source;
         bound["outputs"][0]["covenant_id"] = serde_json::json!("04".repeat(32));
         assert!(!candidate(

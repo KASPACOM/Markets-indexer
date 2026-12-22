@@ -1,0 +1,231 @@
+use super::*;
+
+fn body(id: u8, version: u16) -> Value {
+    serde_json::json!({"transaction_id":hex::encode([id;32]),"version":version,"subnetwork_id":"00".repeat(20),"payload":"","is_accepted":true,"accepting_block_hash":"02".repeat(32),"accepting_block_blue_score":2,"accepting_block_time":2000,"inputs":[{"previous_outpoint_hash":"01".repeat(32),"previous_outpoint_index":"0","sig_op_count":"1","signature_script":format!("41{}","11".repeat(65)),"previous_outpoint_amount":10,"previous_outpoint_script":format!("20{}ac","22".repeat(32))}],"outputs":[{"index":0,"amount":10,"script_public_key":format!("20{}ac","22".repeat(32))}]})
+}
+async fn setup(pool: &PgPool, steps: Value) -> (PgPersister, i64, i64) {
+    sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,2,2,'{}',2000,true,2000)").bind(vec![2u8;32]).execute(pool).await.unwrap();
+    sqlx::raw_sql(crate::shadow::MIGRATION)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_hash=$1,history_start_hash=$1,source_validated=true").bind(vec![1u8;32]).execute(pool).await.unwrap();
+    sqlx::query("SELECT shadow_v2.install_guards()")
+        .execute(pool)
+        .await
+        .unwrap();
+    let epoch = sqlx::query_scalar("SELECT shadow_v2.acquire('chunks-test')")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let plan=sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,2,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control").bind(epoch).bind(vec![2u8;32]).bind(steps).fetch_one(pool).await.unwrap();
+    (PgPersister::new(pool.clone()), epoch, plan)
+}
+fn steps(bodies: Vec<Value>) -> Value {
+    Value::Array(
+        bodies
+            .into_iter()
+            .map(|b| serde_json::json!({"kind":"apply","evidence":b}))
+            .collect(),
+    )
+}
+async fn cursor(pool: &PgPool, plan: i64) -> i64 {
+    sqlx::query_scalar("SELECT cursor FROM shadow_v2.plans WHERE id=$1")
+        .bind(plan)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chunk_soft_bytes_never_reject_a_large_step(pool: PgPool) {
+    let (writer, epoch, plan) = setup(&pool, steps(vec![body(3, 0), body(4, 0)])).await;
+    let policy = ShadowChunkPolicy {
+        max_bytes: 1,
+        ..Default::default()
+    };
+    let a = writer
+        .apply_shadow_chunk(epoch, plan, 0, policy)
+        .await
+        .unwrap();
+    assert_eq!(a.steps(), 1);
+    assert_eq!(cursor(&pool, plan).await, 1);
+    assert_eq!(
+        writer
+            .apply_shadow_chunk(epoch, plan, 1, policy)
+            .await
+            .unwrap()
+            .steps(),
+        1
+    );
+    assert_eq!(cursor(&pool, plan).await, 2);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chunk_slow_step_commits_once_then_continues(pool: PgPool) {
+    let (writer, epoch, plan) = setup(&pool, steps(vec![body(3, 1), body(4, 1)])).await;
+    sqlx::raw_sql("CREATE FUNCTION shadow_v2.test_delay() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(2.05); RETURN NEW; END $$; CREATE TRIGGER test_delay BEFORE INSERT ON shadow_v2.acceptance_events FOR EACH ROW EXECUTE FUNCTION shadow_v2.test_delay();").execute(&pool).await.unwrap();
+    let policy = ShadowChunkPolicy {
+        max_elapsed: Duration::from_millis(1),
+        ..Default::default()
+    };
+    assert_eq!(
+        writer
+            .apply_shadow_chunk(epoch, plan, 0, policy)
+            .await
+            .unwrap()
+            .steps(),
+        1
+    );
+    assert_eq!(
+        writer
+            .apply_shadow_chunk(epoch, plan, 0, policy)
+            .await
+            .unwrap()
+            .steps(),
+        0
+    );
+    assert_eq!(
+        writer
+            .apply_shadow_chunk(epoch, plan, 1, policy)
+            .await
+            .unwrap()
+            .steps(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shadow_v2.acceptance_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chunk_failure_rolls_back_effects_and_cursor(pool: PgPool) {
+    let mut invalid = body(4, 1);
+    invalid["transaction_id"] = serde_json::json!("bad-id");
+    let (writer, epoch, plan) = setup(&pool, steps(vec![body(3, 0), invalid])).await;
+    let policy = ShadowChunkPolicy {
+        max_elapsed: Duration::from_secs(30),
+        ..Default::default()
+    };
+    assert!(writer
+        .apply_shadow_chunk(epoch, plan, 0, policy)
+        .await
+        .is_err());
+    assert_eq!(cursor(&pool, plan).await, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shadow_v2.acceptance_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(writer
+        .apply_shadow_chunk(epoch + 1, plan, 0, policy)
+        .await
+        .is_err());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chunk_stops_before_a_different_acceptance_block(pool: PgPool) {
+    let mut other = body(4, 0);
+    other["accepting_block_hash"] = serde_json::json!("05".repeat(32));
+    let (writer, epoch, plan) = setup(&pool, steps(vec![body(3, 0), other])).await;
+    assert_eq!(
+        writer
+            .apply_shadow_chunk(epoch, plan, 0, ShadowChunkPolicy::default())
+            .await
+            .unwrap()
+            .steps(),
+        1
+    );
+    assert_eq!(cursor(&pool, plan).await, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chunk_plain_timeout_falls_back_to_one_valid_step(pool: PgPool) {
+    let (writer, epoch, plan) = setup(&pool, steps(vec![body(3, 0), body(4, 0)])).await;
+    // Per-statement setting is injected when the plain batch reads stored involvement.
+    // No global environment mutation or other test interference.
+    sqlx::raw_sql("CREATE FUNCTION shadow_v2.test_delay() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM set_config('statement_timeout','80ms',true); PERFORM pg_sleep(0.06); RETURN NEW; END $$; CREATE TRIGGER test_delay BEFORE INSERT ON shadow_v2.acceptance_events FOR EACH ROW EXECUTE FUNCTION shadow_v2.test_delay();").execute(&pool).await.unwrap();
+    // PostgreSQL arms timeouts at statement entry: the trigger sets it for the
+    // next command, so configure it at connection startup as well in this pool.
+    // The writer's normal query-limit setup is preserved; a separate helper
+    // trigger below arms the timeout before the acceptance INSERT.
+    sqlx::raw_sql("CREATE FUNCTION shadow_v2.test_arm_timeout() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM set_config('statement_timeout','80ms',true); RETURN NEW; END $$; CREATE TRIGGER test_arm AFTER UPDATE ON shadow_v2.control FOR EACH ROW EXECUTE FUNCTION shadow_v2.test_arm_timeout();").execute(&pool).await.unwrap();
+    let policy = ShadowChunkPolicy {
+        max_elapsed: Duration::from_millis(1),
+        ..Default::default()
+    };
+    assert_eq!(
+        writer
+            .apply_shadow_chunk(epoch, plan, 0, policy)
+            .await
+            .unwrap()
+            .steps(),
+        1
+    );
+    assert_eq!(cursor(&pool, plan).await, 1);
+    assert_eq!(
+        writer
+            .apply_shadow_chunk(epoch, plan, 1, policy)
+            .await
+            .unwrap()
+            .steps(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shadow_v2.acceptance_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn chunk_step_limit_and_non_apply_boundary(pool: PgPool) {
+    let mut input = steps((3..23).map(|id| body(id, 0)).collect());
+    input.as_array_mut().unwrap().insert(17,serde_json::json!({"kind":"anchor","evidence":{"hash":"06".repeat(32),"score":3,"time":3000,"daa":3,"parents":[]}}));
+    let (writer, epoch, plan) = setup(&pool, input).await;
+    let policy = ShadowChunkPolicy {
+        max_elapsed: Duration::from_secs(30),
+        ..Default::default()
+    };
+    assert_eq!(
+        writer
+            .apply_shadow_chunk(epoch, plan, 0, policy)
+            .await
+            .unwrap()
+            .steps(),
+        16
+    );
+    assert_eq!(
+        writer
+            .apply_shadow_chunk(epoch, plan, 16, policy)
+            .await
+            .unwrap()
+            .steps(),
+        1
+    );
+    assert_eq!(
+        writer
+            .apply_shadow_chunk(epoch, plan, 17, policy)
+            .await
+            .unwrap()
+            .steps(),
+        1
+    );
+    assert_eq!(
+        writer
+            .apply_shadow_chunk(epoch, plan, 18, policy)
+            .await
+            .unwrap()
+            .steps(),
+        3
+    );
+    assert_eq!(cursor(&pool, plan).await, 21);
+}

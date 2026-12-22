@@ -45,11 +45,37 @@ impl PgPersister {
         .bind(cursor)
         .fetch_one(&mut **conn)
         .await?;
-        let evidence: Value = step.get("evidence");
-        match step.get::<String, _>("kind").as_str() {
+        self.apply_shadow_loaded_step(
+            conn,
+            epoch,
+            plan,
+            cursor,
+            step.get::<String, _>("kind").as_str(),
+            step.get("evidence"),
+            None,
+        )
+        .await
+    }
+
+    /// Internal dispatch after the caller fences and loads the exact durable
+    /// cursor. Row guards and finish_step retain all ownership/undo checks.
+    pub(super) async fn apply_shadow_loaded_step(
+        &self,
+        conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        epoch: i64,
+        plan: i64,
+        cursor: i64,
+        kind: &str,
+        evidence: Value,
+        decoded: Option<RestTransaction>,
+    ) -> Result<bool> {
+        match kind {
             "apply" => {
                 let direct = evidence["_direct_sync"] == true;
-                let mut body: RestTransaction = serde_json::from_value(evidence)?;
+                let mut body = match decoded {
+                    Some(body) => body,
+                    None => serde_json::from_value(evidence)?,
+                };
                 anyhow::ensure!(
                     body.is_accepted
                         && body.accepting_block_hash.is_some()

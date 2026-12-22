@@ -328,7 +328,16 @@ pub(super) async fn apply_with_mode(
     let application_started = std::time::Instant::now();
     let mut plain_steps = 0i64;
     let mut scalar_steps = 0i64;
+    let chunk_policy = tn12_indexer_db::persist::ShadowChunkPolicy::configured()?;
     while cursor < count {
+        if let Some(policy) = chunk_policy {
+            let chunk = writer.apply_shadow_chunk(epoch, plan, cursor, policy).await?;
+            ensure!(chunk.steps() > 0, "canonical cursor changed during chunk application");
+            cursor += chunk.steps();
+            plain_steps += chunk.plain_steps;
+            scalar_steps += chunk.scalar_steps;
+            continue;
+        }
         let plain = writer.apply_shadow_plain_batch(epoch, plan, cursor).await?;
         if plain == 0 {
             writer.apply_shadow_step(epoch, plan, cursor).await?;
