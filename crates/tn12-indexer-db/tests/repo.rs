@@ -20721,7 +20721,15 @@ async fn kcc20_owner_portfolio_reuses_open_owner_order_projection(pool: PgPool) 
 #[sqlx::test(migrations = "./migrations")]
 async fn kcc20_owner_portfolio_refresh_updates_once_and_rolls_back_atomically(pool: PgPool) {
     sqlx::raw_sql(
-        "CREATE TABLE portfolio_events(op TEXT NOT NULL);          CREATE FUNCTION record_portfolio_event() RETURNS trigger LANGUAGE plpgsql AS $$          BEGIN INSERT INTO portfolio_events VALUES(TG_OP); RETURN NULL; END $$;          CREATE TRIGGER record_event AFTER INSERT OR UPDATE OR DELETE          ON kcc20_owner_portfolio_assets FOR EACH ROW EXECUTE FUNCTION record_portfolio_event();          INSERT INTO kcc20_owner_orders(order_id,side,status,token_id,owner,remaining_token_amount,address,created_at_ms,refreshed_at_ms)          VALUES('refresh-order','ask','open',decode(repeat('31',32),'hex'),repeat('21',32),'5','test',100,100);",
+        r#"
+        CREATE TABLE portfolio_events(op TEXT NOT NULL);
+        CREATE FUNCTION record_portfolio_event() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO portfolio_events VALUES(TG_OP); RETURN NULL; END $$;
+        CREATE TRIGGER record_event AFTER INSERT OR UPDATE OR DELETE
+        ON kcc20_owner_portfolio_assets FOR EACH ROW EXECUTE FUNCTION record_portfolio_event();
+        INSERT INTO kcc20_owner_orders(order_id,side,status,token_id,owner,remaining_token_amount,address,created_at_ms,refreshed_at_ms)
+        VALUES('refresh-order','ask','open',decode(repeat('31',32),'hex'),repeat('21',32),'5','test',100,100);
+        "#,
     ).execute(&pool).await.unwrap();
     repo::refresh_kcc20_owner_portfolio_assets(&pool)
         .await
@@ -20754,11 +20762,17 @@ async fn kcc20_owner_portfolio_refresh_updates_once_and_rolls_back_atomically(po
             .await
             .unwrap();
     sqlx::raw_sql(
-        "CREATE FUNCTION reject_portfolio_refresh() RETURNS trigger LANGUAGE plpgsql AS $$          BEGIN RAISE EXCEPTION 'injected refresh failure'; END $$;          CREATE TRIGGER reject_refresh AFTER INSERT OR UPDATE OR DELETE          ON kcc20_owner_portfolio_assets FOR EACH STATEMENT EXECUTE FUNCTION reject_portfolio_refresh();          UPDATE kcc20_owner_orders SET status='cancelled';",
+        r#"
+        CREATE FUNCTION reject_portfolio_refresh() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected refresh failure'; END $$;
+        CREATE TRIGGER reject_refresh AFTER DELETE
+        ON kcc20_owner_portfolio_assets FOR EACH ROW EXECUTE FUNCTION reject_portfolio_refresh();
+        UPDATE kcc20_owner_orders SET status='cancelled';
+        INSERT INTO kcc20_owner_orders(order_id,side,status,token_id,owner,remaining_token_amount,address,created_at_ms,refreshed_at_ms) VALUES('surviving-order','ask','open',decode(repeat('32',32),'hex'),repeat('21',32),'7','test',100,100);
+        "#,
     ).execute(&pool).await.unwrap();
-    assert!(repo::refresh_kcc20_owner_portfolio_assets(&pool)
-        .await
-        .is_err());
+    let error = repo::refresh_kcc20_owner_portfolio_assets(&pool).await.unwrap_err();
+    assert!(format!("{error:#}").contains("injected refresh failure"));
     let after: serde_json::Value =
         sqlx::query_scalar("SELECT to_jsonb(p) FROM kcc20_owner_portfolio_assets p")
             .fetch_one(&pool)
@@ -20772,6 +20786,12 @@ async fn kcc20_owner_portfolio_refresh_updates_once_and_rolls_back_atomically(po
     repo::refresh_kcc20_owner_portfolio_assets(&pool)
         .await
         .unwrap();
+    let remaining: Vec<(String, String)> = sqlx::query_as(
+        "SELECT encode(canonical_token_id,'hex'), open_ask_amount::TEXT FROM kcc20_owner_portfolio_assets",
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(remaining, vec![("32".repeat(32), "7".to_string())]);
+    sqlx::query("UPDATE kcc20_owner_orders SET status='cancelled'").execute(&pool).await.unwrap();
+    repo::refresh_kcc20_owner_portfolio_assets(&pool).await.unwrap();
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM kcc20_owner_portfolio_assets")
         .fetch_one(&pool)
         .await
