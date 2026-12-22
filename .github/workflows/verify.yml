@@ -77,6 +77,10 @@ jobs:
     - run: python scripts/shadow-v2/test_database_safety.py
     - run: python scripts/shadow-v2/test_direct_sync.py
     - run: python scripts/shadow-v2/test_snapshot.py
+    - run: python scripts/shadow-v2/test_identity_pending_count.py
+    - run: python scripts/shadow-v2/test_split_snapshot.py
+    - run: python scripts/shadow-v2/test_recovery_bank_seed.py
+    - run: python scripts/hetzner/test_retire_undo.py
     - run: python scripts/shadow-v2/test_archive.py
     - run: python scripts/hetzner/test_retention.py
     - run: python3 -m unittest discover -s scripts/hetzner -p test_classification_report.py -v

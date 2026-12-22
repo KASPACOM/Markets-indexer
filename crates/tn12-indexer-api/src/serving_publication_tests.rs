@@ -654,3 +654,20 @@ async fn explicit_strict_read_crossing_thirty_seconds_is_rejected(pool: PgPool) 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(observed.load(Ordering::SeqCst), 1);
 }
+
+#[sqlx::test(migrations = false)]
+async fn capacity_metrics_are_canonical_even_when_serving_is_not_ready(pool: PgPool) {
+    fixture(&pool).await;
+    sqlx::raw_sql("ALTER TABLE shadow_v2.serving ADD COLUMN checkpoint_score bigint; CREATE TABLE shadow_v2.control(checkpoint_score bigint,revision bigint,epoch bigint,source_checked_at timestamptz,retained_bytes bigint,max_retained_bytes bigint); INSERT INTO shadow_v2.control VALUES(123,456,7,NULL,90,100)")
+        .execute(&pool).await.unwrap();
+    let serving = Serving::new(pool.clone(), [Router::new(), Router::new()]);
+    let request = Request::builder().uri("/metrics").body(Body::empty()).unwrap();
+    let response = pinned(serving, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 16384).await.unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+    assert!(text.contains("shadow_retained_evidence_bytes 90\n"));
+    assert!(text.contains("shadow_max_retained_evidence_bytes 100\n"));
+    assert!(text.contains("markets_capacity_probe_checked_at_seconds "));
+    assert!(text.contains("shadow_ready 0\n"));
+}
