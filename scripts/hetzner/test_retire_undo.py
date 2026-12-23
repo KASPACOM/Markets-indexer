@@ -205,6 +205,21 @@ class RetireUndo(unittest.TestCase):
         self.assertEqual([r['scan_source'] for r in rows],['global','frontier'])
         self.assertEqual(rows[1]['retired'],1)
 
+    def test_frontier_pauses_at_young_page_without_skipping_global_sweep(self):
+        cursor=self.prepare_frontier()
+        self.c.execute('UPDATE shadow_v2.plans SET created_at=clock_timestamp() WHERE id=%s',(self.plan,))
+        result=retire_undo.retire(self.c,self.key,semantic=True,apply=True,after_id=cursor)
+        self.assertEqual(result['retired'],0)
+        self.assertTrue(result['priority_waiting_age'])
+        self.assertEqual(result['next_scan_id'],0)
+        self.assertEqual(self.c.execute('SELECT scan_id FROM shadow_v2.undo_retention').fetchone()[0],1000000)
+        self.assertEqual(retire_undo.frontier_cursor(self.c,self.key),cursor)
+        # Once the same page ages, the priority lane revisits and retires it.
+        self.c.execute("UPDATE shadow_v2.plans SET created_at=clock_timestamp()-interval '8 days' WHERE id=%s",(self.plan,))
+        result=retire_undo.retire(self.c,self.key,semantic=True,apply=True,
+                                 after_id=retire_undo.frontier_cursor(self.c,self.key))
+        self.assertEqual(result['retired'],1)
+
     def test_completed_block_undo_reclaims_at_full_budget_with_active_plan(self):
         epoch=self.c.execute("SELECT shadow_v2.acquire('active')").fetchone()[0]
         plan=self.c.execute("SELECT shadow_v2.begin_canonical(%s,%s,%s,21,'[]')",(epoch,test_worker_split.H1,bytes([3])*32)).fetchone()[0]
