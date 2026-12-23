@@ -926,3 +926,6 @@ async fn parent_retired_before_admission_does_not_create_active_repair(pool: PgP
         .unwrap();
     assert!(active.is_none());
 }
+
+#[path = "shadow_fast_ingestion/mod.rs"]
+mod fast_ingestion;

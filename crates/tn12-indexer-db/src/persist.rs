@@ -6,6 +6,8 @@
 
 mod shadow;
 mod shadow_plain;
+#[cfg(test)]
+mod shadow_plain_tests;
 pub mod current_import;
 mod shadow_identity;
 mod shadow_funding;
