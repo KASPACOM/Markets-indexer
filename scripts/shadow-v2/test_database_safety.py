@@ -163,6 +163,24 @@ class DatabaseSafety(unittest.TestCase):
                 self.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)', (epoch, plan))
         self.assertEqual(self.snapshot(), before)
 
+    def test_disable_legacy_cap_preserves_state_and_nonnegative_accounting(self):
+        epoch=self.acquire()
+        plan=self.begin(epoch)
+        before=self.snapshot()
+        maximum=self.scalar('SELECT max_retained_bytes FROM shadow_v2.control')
+        disabled=(1<<63)-1
+        self.assertEqual(self.increase_budget(maximum,disabled),[(disabled,)])
+        before['shadow_v2.control'][0]['max_retained_bytes']=disabled
+        self.assertEqual(self.snapshot(),before)
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.c.execute('UPDATE shadow_v2.control SET retained_bytes=-1')
+        self.assertEqual(self.snapshot(),before)
+        with self.c.transaction():
+            self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            self.c.execute('UPDATE covenant_utxos SET amount_sompi=7 WHERE txid=%s',(H1,))
+            self.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(epoch,plan))
+        self.assertEqual(self.scalar('SELECT cursor FROM shadow_v2.plans WHERE id=%s',(plan,)),1)
+
     def test_budget_failure_before_plan_preserves_published_state(self):
         epoch = self.acquire()
         self.c.execute('UPDATE shadow_v2.control SET max_retained_bytes=1')
