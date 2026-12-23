@@ -5,13 +5,11 @@ had about 957 GiB free. Cleanup was repeatedly walking ineligible retained rows
 before returning to old reclaimable rows. The cleanup timer and a heartbeat did
 not establish that space was being reclaimed.
 
-Compute the maximum undo ID covered by a verified recovery base and a completion
-older than seven days once per maintenance invocation. Scan only through that
-boundary and wrap immediately when the saved cursor is beyond it. Every deletion
-still checks completed status, plan age, both serving banks, the active plan,
-relevance pins, recovery floor, and byte accounting. A cached boundary can only
-reduce a batch's search space; it cannot authorize a deletion. Build the covering
-completion-time index concurrently before installing it on the live database.
+Cleanup is supplied by the priority-frontier implementation in PR253/254.
+It preserves a global scan and gives eligible completed undo a separate durable
+priority cursor, returning to its age boundary instead of walking younger data.
+Every deletion still checks completed status, plan age, both serving banks, the
+active plan, relevance pins, recovery floor, and byte accounting.
 
 A history job that returns the explicit empty preparation result for a known
 block older than seven days moves to `needs_review` with `outside_retention`.
