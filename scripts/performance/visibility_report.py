@@ -70,7 +70,8 @@ def report(events, min_duration_ms=3_600_000):
     all_latencies = latencies + [math.inf] * len(unresolved)
     p95, p99 = (percentile(all_latencies, p) for p in (0.95, 0.99))
     duration = queues[-1]["at_ms"] - queues[0]["at_ms"] if len(queues) > 1 else 0
-    covered = bool(accepted) and len(queues) > 1 and queues[0]["at_ms"] <= min(accepted.values()) and queues[-1]["at_ms"] >= max(visible.values(), default=max(accepted.values()))
+    last_observation = max((*accepted.values(), *visible.values()), default=0)
+    covered = bool(accepted) and len(queues) > 1 and queues[0]["at_ms"] <= min(accepted.values()) and queues[-1]["at_ms"] >= last_observation
     nongrowing = covered and duration >= min_duration_ms and queues[-1]["pending"] <= queues[0]["pending"] and queues[-1]["oldest_age_ms"] <= queues[0]["oldest_age_ms"]
     def finite(value):
         return value if value is not None and math.isfinite(value) else None

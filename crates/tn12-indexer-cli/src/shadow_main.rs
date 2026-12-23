@@ -658,21 +658,17 @@ async fn apply_plan(
         let mut unrelated = 0i64;
         while ordinal < count {
             let classification_started = std::time::Instant::now();
-            let advanced = if filtered {
-                writer.apply_shadow_plain_batch(epoch, plan, ordinal).await?
-            } else {
-                0
-            };
-            tracing::debug!(stage="plain_admission_and_commit", plan, ordinal,
-                transactions=advanced, elapsed_us=classification_started.elapsed().as_micros() as u64,
-                "shadow stage timing");
-            if advanced > 0 {
-                ordinal += advanced;
-                unrelated += advanced;
+            let (advanced, plain) = if filtered {
+                writer.apply_shadow_ingestion_window(epoch, plan, ordinal).await?
             } else {
                 writer.apply_shadow_step(epoch, plan, ordinal).await?;
-                ordinal += 1;
-            }
+                (1, 0)
+            };
+            tracing::debug!(stage="ingestion_window", plan, ordinal,
+                transactions=advanced, plain, elapsed_us=classification_started.elapsed().as_micros() as u64,
+                "shadow stage timing");
+            ordinal += advanced;
+            unrelated += plain;
         }
         tracing::info!(stage="application", plan, transactions=count-cursor, unrelated,
             filtered, elapsed_us=apply_started.elapsed().as_micros() as u64,

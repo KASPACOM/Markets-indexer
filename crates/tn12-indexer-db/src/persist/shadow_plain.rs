@@ -63,6 +63,38 @@ impl PgPersister {
         plan: i64,
         cursor: i64,
     ) -> Result<i64> {
+        Ok(self.try_shadow_plain_window(epoch, plan, cursor).await?.0)
+    }
+
+    /// Process one bounded window, returning (processed steps, plain steps).
+    /// A denied candidate prefix uses scalar processing once per ordinal instead
+    /// of repeatedly probing overlapping windows. Each scalar commit retains its
+    /// own fence, ordering, recovery and deferral checks.
+    pub async fn apply_shadow_ingestion_window(
+        &self,
+        epoch: i64,
+        plan: i64,
+        cursor: i64,
+    ) -> Result<(i64, i64)> {
+        let (committed, examined) = self.try_shadow_plain_window(epoch, plan, cursor).await?;
+        if committed > 0 {
+            return Ok((committed, committed));
+        }
+        let count = examined.max(1);
+        for ordinal in cursor..cursor + count {
+            self.apply_shadow_step(epoch, plan, ordinal).await?;
+        }
+        Ok((count, 0))
+    }
+
+    // The second count carries the denied prefix to the caller. It is local to
+    // this attempt, never a cached classification or permission to skip work.
+    async fn try_shadow_plain_window(
+        &self,
+        epoch: i64,
+        plan: i64,
+        cursor: i64,
+    ) -> Result<(i64, i64)> {
         let end = cursor
             .checked_add(MAX_STEPS)
             .context("shadow cursor overflow")?;
@@ -108,7 +140,7 @@ impl PgPersister {
         }
         if bodies.is_empty() {
             tx.rollback().await?;
-            return Ok(0);
+            return Ok((0, 0));
         }
         tx.rollback().await?;
         tracing::debug!(
@@ -126,7 +158,7 @@ impl PgPersister {
             .await?;
         if stored > cursor {
             tx.rollback().await?;
-            return Ok(0);
+            return Ok((0, 0));
         }
         anyhow::ensure!(stored == cursor, "shadow plain batch is out of order");
         self.acquire_persist_writer_lock(&mut tx).await?;
@@ -168,7 +200,7 @@ impl PgPersister {
             || !authenticated_plain_inputs(&mut tx, &bodies).await?
         {
             tx.rollback().await?;
-            return Ok(0);
+            return Ok((0, bodies.len() as i64));
         }
         // Includes historical acceptance-map guards and block replacements.
         Self::check_transactions_acceptance(&mut tx, &txids, &hashes).await?;
@@ -210,7 +242,7 @@ impl PgPersister {
         anyhow::ensure!(recorded == count, "shadow plain progress update mismatch");
         tx.commit().await?;
         tracing::debug!(plan, cursor, count, "shadow plain transfer batch committed");
-        Ok(count)
+        Ok((count, count))
     }
 }
 
