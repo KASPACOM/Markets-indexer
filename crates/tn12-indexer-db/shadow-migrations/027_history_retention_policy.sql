@@ -7,13 +7,17 @@ BEGIN
  PERFORM 1 FROM shadow_v2.history_control WHERE singleton FOR UPDATE;
  SELECT * INTO j FROM shadow_v2.history_jobs WHERE id=p_id AND lease_epoch=p_epoch AND lease_owner=p_owner AND state='preparing' AND lease_until>clock_timestamp() FOR UPDATE;
  IF NOT FOUND THEN RETURN false; END IF;
- -- Normalize only the existing worker's explicit empty preparation result.
+ -- Legacy empty preparation results are ambiguous and must remain retryable.
  -- Network errors retain their existing short retry policy.
  IF p_kind='source_unavailable' AND p_error=absence THEN kind:='evidence_pending'; END IF;
- -- Park only the explicit empty preparation result for a known old block.
- -- Network, integrity and unknown-age errors retain their own handling.
- IF kind='evidence_pending' AND p_error=absence AND EXISTS (
-  SELECT 1 FROM public.blocks b WHERE b.hash=j.block_hash
+ -- Only a real parent lookup reporting absence may trigger retention policy.
+ -- Empty preparation can mean scheduling yield or missing canonical maturity.
+ IF kind='source_missing' AND EXISTS (
+  SELECT 1 FROM public.blocks b
+  JOIN public.indexer_deferred_decodes d ON d.sequence=j.obligation_sequence
+  CROSS JOIN shadow_v2.control c
+  WHERE b.hash=j.block_hash AND d.status='pending'
+   AND d.blue_score<=c.checkpoint_score-1000
    AND b.timestamp_ms>0
    AND b.timestamp_ms<(extract(epoch FROM clock_timestamp()-interval '7 days')*1000)::bigint
  ) THEN kind:='outside_retention'; END IF;
@@ -23,7 +27,7 @@ BEGIN
              WHEN kind='evidence_pending' AND failures>=3 THEN 900
              ELSE least(300,5*power(2,least(j.attempts,6)))::integer END;
  UPDATE shadow_v2.history_jobs SET
- state=CASE WHEN kind IN ('oversized','integrity','unsupported','outside_retention') OR (failures>=3 AND kind NOT IN ('source_unavailable','evidence_pending')) THEN 'needs_review' ELSE 'retry' END,
+ state=CASE WHEN kind IN ('oversized','integrity','unsupported','outside_retention') OR (failures>=3 AND kind NOT IN ('source_unavailable','source_missing','evidence_pending')) THEN 'needs_review' ELSE 'retry' END,
  evidence=NULL,affected=NULL,evidence_digest=NULL,lease_owner=NULL,lease_until=NULL,
  error_kind=left(kind,64),last_error=left(p_error,512),consecutive_failures=failures,
  next_attempt_at=clock_timestamp()+make_interval(secs=>delay),updated_at=clock_timestamp()
