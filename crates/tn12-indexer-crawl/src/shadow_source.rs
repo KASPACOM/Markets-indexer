@@ -161,6 +161,7 @@ pub struct ShadowSource {
     body_sources: Vec<ShadowSource>,
     budget: Arc<AtomicUsize>,
     serving_coordination: Option<sqlx::PgPool>,
+    retained_direct_inputs: Option<sqlx::PgPool>,
     invalidation_epoch: Option<i64>,
     spooling: bool,
 }
@@ -519,6 +520,7 @@ impl ShadowSource {
             body_sources: Vec::new(),
             budget: Arc::new(AtomicUsize::new(0)),
             serving_coordination: None,
+            retained_direct_inputs: None,
             invalidation_epoch: None,
             spooling: false,
         };

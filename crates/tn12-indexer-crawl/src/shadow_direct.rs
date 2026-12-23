@@ -5,6 +5,12 @@ use crate::RestClient;
 use tn12_indexer_core::RestTransaction;
 
 impl ShadowSource {
+    /// Preparation hints only. Direct admission must recheck these exact rows
+    /// under the canonical fence before creating a plan or applying effects.
+    pub fn use_retained_direct_inputs(&mut self, pool: sqlx::PgPool) {
+        self.retained_direct_inputs = Some(pool);
+    }
+
     pub async fn direct_block_is_canonical(&mut self, hash: &str, score: u64) -> Result<bool> {
         self.budget.store(0, Ordering::Relaxed);
         let reply: Serializable<GetBlockResponse> = self
@@ -54,10 +60,43 @@ impl ShadowSource {
         let mut parents = Vec::new();
         let mut archive = None;
         let mut archive_proofs = Vec::new();
+        let mut stored_proofs = Vec::new();
         let mut evidence_bytes = serde_json::to_vec(&body)?.len();
         // Hydrate only authentication fields. Never apply historical parent
         // outputs: a parent body is not proof that its siblings remain unspent.
         for input in &mut body.inputs {
+            if let Some(pool) = &self.retained_direct_inputs {
+                let id = hex::decode(&input.previous_outpoint_hash)?;
+                let vout: i32 = input.previous_outpoint_index.parse()?;
+                ensure!(id.len() == 32 && vout >= 0, "invalid direct input outpoint");
+                let row: Option<(Vec<u8>, Vec<u8>, i64, Vec<u8>, String)> = sqlx::query_as(
+                    "SELECT u.created_block,u.covenant_id,u.amount_sompi,u.script_pubkey,u.address \
+                     FROM covenant_utxos u JOIN blocks b ON b.hash=u.created_block \
+                     WHERE u.txid=$1 AND u.vout=$2 AND u.status='active' \
+                     AND u.spent_block IS NULL AND u.spent_by_txid IS NULL AND b.is_chain_block \
+                     AND octet_length(u.script_pubkey)<=1048576 AND octet_length(u.address)<=256",
+                ).bind(id).bind(vout).fetch_optional(pool).await?;
+                if let Some((created, covenant, amount, script, address)) = row {
+                    let amount = u64::try_from(amount)?;
+                    let script = hex::encode(script);
+                    ensure!(input.previous_outpoint_amount.is_none_or(|v| v == amount)
+                        && input.previous_outpoint_script.as_deref().is_none_or(|v| v == script)
+                        && input.previous_outpoint_address.as_deref().is_none_or(|v| v == address),
+                        "retained direct input conflicts with node metadata");
+                    let proof = serde_json::json!({"txid":input.previous_outpoint_hash,
+                        "vout":vout,"created_block":hex::encode(created),
+                        "covenant_id":hex::encode(covenant),"amount":amount,
+                        "script":script,"address":address});
+                    evidence_bytes = evidence_bytes.checked_add(serde_json::to_vec(&proof)?.len())
+                        .context("direct retained evidence overflow")?;
+                    ensure!(evidence_bytes <= 4 * 1024 * 1024, "direct parent evidence byte budget exceeded");
+                    input.previous_outpoint_script = Some(script);
+                    input.previous_outpoint_amount = Some(amount);
+                    input.previous_outpoint_address = Some(address);
+                    stored_proofs.push(proof);
+                    continue;
+                }
+            }
             if input.previous_outpoint_script.is_some() && input.previous_outpoint_amount.is_some()
             {
                 continue;
@@ -121,6 +160,9 @@ impl ShadowSource {
         anchor["direct_parent_evidence"] = serde_json::to_value(parents)?;
         if !archive_proofs.is_empty() {
             anchor["direct_prevout_archives"] = serde_json::to_value(archive_proofs)?;
+        }
+        if !stored_proofs.is_empty() {
+            anchor["direct_stored_prevouts"] = serde_json::to_value(stored_proofs)?;
         }
         Ok((body, anchor))
     }

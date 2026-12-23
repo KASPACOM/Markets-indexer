@@ -27,6 +27,8 @@ impl PgPersister {
             .bind(owner)
             .fetch_one(&mut *conn)
             .await?;
+        self.acquire_persist_writer_lock(&mut conn).await?;
+        Self::check_direct_stored_prevouts(&mut conn, body, anchor).await?;
         let (hash, score): (Vec<u8>, i64) =
             sqlx::query_as("SELECT checkpoint_hash,checkpoint_score FROM shadow_v2.control")
                 .fetch_one(&mut *conn)
@@ -95,6 +97,46 @@ impl PgPersister {
         }
         conn.commit().await?;
         Ok((epoch, plan))
+    }
+
+    async fn check_direct_stored_prevouts(
+        conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        body: &RestTransaction,
+        anchor: &Value,
+    ) -> Result<()> {
+        let Some(proofs) = anchor.get("direct_stored_prevouts") else { return Ok(()) };
+        let proofs = proofs.as_array().context("invalid retained direct input proofs")?;
+        anyhow::ensure!(proofs.len() <= 32 && serde_json::to_vec(proofs)?.len() <= 4 * 1024 * 1024,
+            "retained direct input proof budget exceeded");
+        let mut seen = HashSet::new();
+        for proof in proofs {
+            let txid = proof["txid"].as_str().context("retained input lacks txid")?;
+            let vout = i32::try_from(proof["vout"].as_u64().context("retained input lacks vout")?)?;
+            let amount = proof["amount"].as_u64().context("retained input lacks amount")?;
+            let script = proof["script"].as_str().context("retained input lacks script")?;
+            let address = proof["address"].as_str().context("retained input lacks address")?;
+            let id = hex::decode(txid)?;
+            let created = hex::decode(proof["created_block"].as_str().context("retained input lacks block")?)?;
+            let covenant = hex::decode(proof["covenant_id"].as_str().context("retained input lacks covenant")?)?;
+            anyhow::ensure!(id.len() == 32 && created.len() == 32 && covenant.len() == 32
+                && seen.insert((id.clone(), vout)), "invalid or duplicate retained direct input");
+            let input = body.inputs.iter().find(|i| i.previous_outpoint_hash == txid
+                && i.previous_outpoint_index.parse::<i32>().ok() == Some(vout))
+                .context("retained proof is not a child input")?;
+            anyhow::ensure!(input.previous_outpoint_amount == Some(amount)
+                && input.previous_outpoint_script.as_deref() == Some(script)
+                && input.previous_outpoint_address.as_deref() == Some(address),
+                "retained direct input metadata changed");
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM covenant_utxos u JOIN blocks b ON b.hash=u.created_block \
+                 WHERE u.txid=$1 AND u.vout=$2 AND u.status='active' AND u.spent_block IS NULL \
+                 AND u.spent_by_txid IS NULL AND b.is_chain_block AND u.created_block=$3 \
+                 AND u.covenant_id=$4 AND u.amount_sompi=$5 AND u.script_pubkey=$6 AND u.address=$7)",
+            ).bind(id).bind(vout).bind(created).bind(covenant).bind(i64::try_from(amount)?)
+                .bind(hex::decode(script)?).bind(address).fetch_one(&mut **conn).await?;
+            anyhow::ensure!(valid, "retained direct input changed since preparation");
+        }
+        Ok(())
     }
 
     pub(super) async fn shadow_direct_repeat(
