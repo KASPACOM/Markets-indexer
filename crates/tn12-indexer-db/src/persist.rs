@@ -2677,6 +2677,11 @@ impl PgPersister {
         let claim_from_payload: Option<claim::ClaimedDeployment> = if opaque { None } else {
             tx.payload.as_deref().and_then(claim::parse_payload_envelope)
         };
+        let protocol_hints = if opaque { Vec::new() } else {
+            tn12_indexer_decoder::protocol_identifier::read_protocol_identifier(
+                tx.payload.as_deref().unwrap_or_default(),
+            ).unwrap_or_default()
+        };
         let mut wrapper_reveal_is_action = false;
         let mut wrapper_controller_output_indexes: HashSet<i32> = HashSet::new();
 
@@ -2817,7 +2822,7 @@ impl PgPersister {
                 let mut is_kcom_action = false;
                 if let Some(reveal) = reveal.as_ref() {
                     if let Some(classification) =
-                        (!opaque).then(|| classify_reveal_checked(&self.decoders, &sig_script, reveal)).transpose()?.flatten()
+                        (!opaque).then(|| classify_reveal_with_protocols(&self.decoders, &sig_script, reveal, &protocol_hints)).transpose()?.flatten()
                     {
                         if is_kcc20_template(&classification.template_name) {
                             refresh_kcc20_markets = true;
@@ -6177,7 +6182,16 @@ fn classify_reveal_checked(
     signature_script: &[u8],
     reveal: &[u8],
 ) -> Result<Option<RevealClassification>> {
-    if let Some(decoder) = decoders.find_for_reveal(reveal) {
+    classify_reveal_with_protocols(decoders, signature_script, reveal, &[])
+}
+
+fn classify_reveal_with_protocols(
+    decoders: &DecoderRegistry,
+    signature_script: &[u8],
+    reveal: &[u8],
+    protocols: &[String],
+) -> Result<Option<RevealClassification>> {
+    if let Some(decoder) = decoders.find_for_reveal_with_protocols(reveal, protocols) {
         let template_name = decoder.name().to_string();
         let mut args = Some(tn12_indexer_decoder::interpretation("constructor", decoder.decode_constructor(reveal))?);
         if template_name == "KCC20" {

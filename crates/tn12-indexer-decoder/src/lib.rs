@@ -41,6 +41,7 @@ pub fn revision() -> &'static str {
     REVISION.get_or_init(|| {
         let mut hash = blake3::Hasher::new();
         hash.update(include_bytes!("lib.rs"));
+        hash.update(include_bytes!("protocol_identifier.rs"));
         hash.update(include_bytes!("api_payment_channel.rs"));
         hash.update(include_bytes!("inscriptions.rs"));
         hash.update(include_bytes!("kaspa_fomo_round.rs"));
@@ -68,6 +69,7 @@ pub fn revision() -> &'static str {
     }).as_str()
 }
 
+pub mod protocol_identifier;
 pub mod api_payment_channel;
 pub mod inscriptions;
 pub mod kaspa_fomo_round;
@@ -203,6 +205,32 @@ pub mod registry {
 
         pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn TemplateDecoder>> {
             self.decoders.iter()
+        }
+
+        /// Try hinted families first, but preserve the canonical first match even
+        /// for overlapping/custom decoders. No decoder is tried twice.
+        pub fn find_for_reveal_with_protocols(
+            &self,
+            reveal: &[u8],
+            protocols: &[String],
+        ) -> Option<&Arc<dyn TemplateDecoder>> {
+            if protocols.is_empty() { return self.find_for_reveal(reveal); }
+            let mut tried = vec![false; self.decoders.len()];
+            let mut preferred = None;
+            for (index, decoder) in self.decoders.iter().enumerate() {
+                if super::protocol_identifier::suggests_template(protocols, decoder.name()) {
+                    tried[index] = true;
+                    if decoder.matches_reveal_script(reveal) {
+                        preferred = Some(index);
+                        break;
+                    }
+                }
+            }
+            for (index, decoder) in self.decoders.iter().enumerate() {
+                if Some(index) == preferred { return Some(decoder); }
+                if !tried[index] && decoder.matches_reveal_script(reveal) { return Some(decoder); }
+            }
+            None
         }
 
         pub fn find_for_reveal(&self, reveal: &[u8]) -> Option<&Arc<dyn TemplateDecoder>> {
