@@ -389,6 +389,14 @@ impl RestClient {
         self.get_fresh_acceptance_transaction(txid).await
     }
 
+    /// Untrusted accepting-block hint for the direct wRPC verifier only.
+    /// Strict REST servers reject our recovery nonce, and may serve cached hints.
+    /// Callers must obtain the body, current acceptance and ordering from the node
+    /// before applying anything; this method must not authorize REST-only recovery.
+    pub(crate) async fn get_transaction_locator(&self, txid: &str) -> Result<RestTransaction> {
+        self.get_acceptance_transaction(txid, &ParentResponseBudget::default(), false).await
+    }
+
     pub(crate) async fn get_transaction_with_budget(
         &self, txid: &str, budget: &ParentResponseBudget,
     ) -> Result<RestTransaction> {
@@ -1010,6 +1018,62 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn direct_locator_contract_preserves_fresh_recovery_requirements() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (locator, cached) in [(true, true), (false, true), (false, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = RestClient::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 8192];
+                let len = stream.read(&mut buf).await.unwrap();
+                let request = std::str::from_utf8(&buf[..len]).unwrap().to_ascii_lowercase();
+                assert_eq!(request.contains("source_observation="), !locator);
+                if !locator {
+                    assert!(request.contains("cache-control: no-cache, no-store, max-age=0"));
+                    assert!(request.contains("pragma: no-cache"));
+                }
+                let body = serde_json::json!({"transaction_id":"11".repeat(32),"is_accepted":true,
+                    "accepting_block_hash":"22".repeat(32),"accepting_block_blue_score":2,
+                    "inputs":[],"outputs":[]}).to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+                let response = if cached {
+                    response.replacen("\r\n", "\r\nAge: 3600\r\nCF-Cache-Status: HIT\r\n", 1)
+                } else { crate::source_observation::fresh_test_response(response) };
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let result = if locator { client.get_transaction_locator(&"11".repeat(32)).await }
+                else { client.get_transaction_with_explicit_acceptance(&"11".repeat(32)).await };
+            assert_eq!(result.is_ok(), locator || !cached, "locator={locator} cached={cached}: {result:?}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_locator_rejects_missing_acceptance_coordinates_and_wrong_identity() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for body in [
+            serde_json::json!({"transaction_id":"11".repeat(32)}),
+            serde_json::json!({"transaction_id":"11".repeat(32),"is_accepted":true}),
+            serde_json::json!({"transaction_id":"33".repeat(32),"is_accepted":true,
+                "accepting_block_hash":"22".repeat(32),"accepting_block_blue_score":2}),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = RestClient::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 8192];
+                stream.read(&mut buf).await.unwrap();
+                let body = body.to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            assert!(client.get_transaction_locator(&"11".repeat(32)).await.is_err());
+            server.await.unwrap();
+        }
+    }
 
     fn search_row(id: &str) -> serde_json::Value {
         serde_json::json!({
