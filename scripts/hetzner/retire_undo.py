@@ -154,7 +154,7 @@ def retire(connection, base, *, limit=128, apply=False, semantic=False, after_id
                 eligible.append((identifier,sequence));charged+=size
             last=identifier
         waiting_age=after_id is not None and bool(rows) and not eligible and all(row[4] for row in rows)
-        next_cursor=0 if waiting_age or not rows else last
+        next_cursor=scan if waiting_age else (last if rows else 0)
         result={'status':'dry_run','inspected':len(rows),'eligible':len(eligible),'eligible_bytes':charged,'retired':0,
                 'next_scan_id':next_cursor,'priority_waiting_age':waiting_age,'scan_source':'global' if after_id is None else 'frontier'}
         if not apply: return result
@@ -211,9 +211,13 @@ def main():
     sub=parser.add_subparsers(dest='command',required=True)
     p=sub.add_parser('register');p.add_argument('--base',required=True);p.add_argument('--receipt',required=True)
     p=sub.add_parser('run');p.add_argument('--base-key',required=True)
-    p.add_argument('--semantic',action='store_true',help='Retire semantic undo only with permanent relevance pins');p.add_argument('--apply',action='store_true');p.add_argument('--batches',type=int,default=1)
+    p.add_argument('--semantic',action='store_true',help='Retire semantic undo only with permanent relevance pins');p.add_argument('--apply',action='store_true');p.add_argument('--batches',type=int,default=None)
     p.add_argument('--prioritize-frontier',action='store_true',help='Alternate frontier pages with the preserved full scan')
     args=parser.parse_args()
+    if args.command=='run':
+        if args.batches is None: args.batches=2 if args.prioritize_frontier else 1
+        if args.prioritize_frontier and args.batches<2:
+            parser.error('--prioritize-frontier requires at least two batches')
     with psycopg.connect(os.environ['SHADOW_DATABASE_URL'],autocommit=True) as c:
         if args.command=='register':
             print(json.dumps({'base_key':register(c,args.base,args.receipt)}));return
