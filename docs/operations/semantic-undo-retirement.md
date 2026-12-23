@@ -62,9 +62,3 @@ timer if cleanup causes pressure or gains less headroom than ingestion consumes.
 Stopping this timer does not stop ingestion. Keep the registered recovery base
 and receipt while they support the replay floor. This timer does not enable
 general source-body retention or shrink database files.
-
-The installer requires the covering index in `undo_retention_index.sql`. Run that
-file outside a transaction before `undo_retention.sql`; the latter rejects a
-missing or invalid index. Inspect any failed concurrent build before retrying.
-The worker computes a mature, backup-covered scan boundary once per invocation
-and wraps at that boundary rather than traversing the younger retained tail.

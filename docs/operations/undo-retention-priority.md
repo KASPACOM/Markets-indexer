@@ -1,0 +1,13 @@
+# Reclamation scan priority
+
+A complete scan can spend hours revisiting old undo that has no format-2 completion record. Meanwhile, later completed plans become eligible under the existing seven-day minimum. On December 23, a page near undo ID 11.5 million contained no eligible records; a page after the last retired completion, near ID 36.7 million, contained 128 eligible records. The canonical writer had reached its evidence limit.
+
+Add opt-in `retire_undo.py run --prioritize-frontier` to alternate two bounded scans. The full scan runs first and retains its persisted cursor. The priority scan starts at remaining undo for the last retired completion, or immediately after that completion's undo end. It persists a separate per-base cursor in the existing worker watermarks, in the same commit as retirement. Pages with no net savings still advance that cursor, so subsequent invocations can reach later profitable rows. No schema or eligibility change is required.
+
+Each invocation still uses at most 64 total pages and the existing ten-second scheduling deadline. Both lanes retain the same 128-row / 8 MiB transaction bounds, lock and statement timeouts, recovery-base identity, artifact checks, bank acknowledgements, active-plan exclusion, age checks and exact charged relevance pins. Deletion, accounting and recovery floor remain atomic. Priority scans never overwrite the full-scan cursor. Source bodies, active state and acceptance receipts remain retained.
+
+If no recovery floor exists, the worker uses the full scan. An exhausted priority scan restarts from the frontier on its next invocation. Later invocations reconsider newly aged evidence. This reduces scheduling starvation; it does not prove that sufficient eligible evidence exists or that total storage growth is bounded. Recovery-base rotation and source-evidence classification remain separate work.
+
+Validation must cover a full evidence budget with an active plan, remaining rows in the frontier plan, an empty frontier plan, missing bank proof, dry-run immutability and preservation of the full-scan cursor. Run the existing rollback, pin accounting and concurrency suite as well. A live canary must distinguish reclaimed bytes from any concurrent budget increase and measure checkpoint progress separately from direct-node catch-up.
+
+Rollout: save the current script and service definition; copy the qualified script; add `--prioritize-frontier` to the existing maintenance worker. Do not start a second worker or alter writer ownership. Rollback removes the flag and restores the previous script. No rollback of already qualified deletions is required because the deletion protocol is unchanged.

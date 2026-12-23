@@ -98,51 +98,75 @@ def register(connection, directory, receipt_path):
     return sha
 
 
-def retirement_horizon(connection, base):
-    # Compute once per invocation without taking the canonical write lock.
-    # MAX does not assume clock timestamps and completion IDs are monotonic.
+def frontier_cursor(connection, base):
+    # Scheduling hint only. The deletion transaction rechecks every proof.
+    # Revisit remaining rows of the last retired completion before its successor.
+    # Existing (plan_id,cursor,id) and sequence indexes bound this lookup.
     with connection.transaction():
-        return connection.execute("""SELECT coalesce(max(x.undo_end),0)
-            FROM shadow_v2.completions x
-            WHERE x.sequence<=(SELECT completion_sequence FROM shadow_v2.recovery_bases WHERE manifest_sha256=%s)
-              AND x.completed_at<statement_timestamp()-interval '7 days'""",(base,)).fetchone()[0]
+        connection.execute("SET LOCAL statement_timeout='2s'")
+        saved=connection.execute('SELECT cursor FROM shadow_v2.worker_watermarks WHERE worker=%s',
+                                 ('undo_retention_frontier:'+base,)).fetchone()
+        if saved and saved[0]>0: return saved[0]
+        row=connection.execute('''SELECT coalesce(u.id-1,x.undo_end)
+            FROM shadow_v2.undo_retention r
+            JOIN shadow_v2.completions x ON x.sequence=r.floor_sequence
+            LEFT JOIN LATERAL (
+                SELECT id FROM shadow_v2.undo WHERE plan_id=x.plan_id
+                ORDER BY cursor,id LIMIT 1
+            ) u ON true WHERE r.singleton''').fetchone()
+        return row[0] if row else None
 
 
-def retire(connection, base, *, limit=128, apply=False, semantic=False, horizon=None):
+def retire(connection, base, *, limit=128, apply=False, semantic=False, after_id=None):
     if not 1<=limit<=128: raise ValueError('row limit must be 1..128')
-    if horizon is None: horizon=retirement_horizon(connection,base)
     with connection.transaction():
         connection.execute("SET LOCAL lock_timeout='250ms'; SET LOCAL statement_timeout='2s'")
         control=connection.execute('SELECT active_plan,epoch,retained_bytes FROM shadow_v2.control WHERE singleton FOR UPDATE').fetchone()
         meta=connection.execute('SELECT floor_sequence,scan_id FROM shadow_v2.undo_retention WHERE singleton FOR UPDATE').fetchone()
         proof=connection.execute("SELECT b.completion_sequence FROM shadow_v2.recovery_bases b,shadow_v2.identity i,shadow_v2.control c WHERE b.manifest_sha256=%s AND b.instance_id=i.instance_id AND i.format_version=2 AND b.decoder_revision=c.seed_manifest->>'decoder_revision'",(base,)).fetchone()
         if proof is None: raise ValueError('verified recovery base missing')
+        scan=meta[1] if after_id is None else after_id
+        if not isinstance(scan,int) or isinstance(scan,bool) or scan<0: raise ValueError('scan cursor must be non-negative')
         # Read a bounded PK page before eligibility joins. No scan through all
         # old plans while holding the canonical fence, even if none are eligible.
         rows=connection.execute('''WITH page AS MATERIALIZED (
             SELECT id,plan_id,table_name,coalesce(octet_length(before_row::text),0)+coalesce(octet_length(after_row::text),0)+256 AS bytes
-            FROM shadow_v2.undo WHERE id>%s AND id<=%s ORDER BY id LIMIT %s)
+            FROM shadow_v2.undo WHERE id>%s ORDER BY id LIMIT %s)
             SELECT u.id,u.bytes,x.sequence,
               (u.table_name='blocks' OR %s) AND p.status='completed' AND p.id IS DISTINCT FROM %s
               AND p.created_at<clock_timestamp()-interval '7 days'
               AND x.completed_at<clock_timestamp()-interval '7 days' AND u.id<=x.undo_end
-              AND x.sequence<=%s AS eligible
+              AND x.sequence<=%s AS eligible,
+              x.completed_at IS NOT NULL AND (
+                p.created_at>=clock_timestamp()-interval '7 days'
+                OR x.completed_at>=clock_timestamp()-interval '7 days') AS too_young
             FROM page u JOIN shadow_v2.plans p ON p.id=u.plan_id
             LEFT JOIN shadow_v2.completions x ON x.plan_id=p.id ORDER BY u.id''',
-            (meta[1] if meta[1]<horizon else 0,horizon,limit,semantic,control[0],proof[0])).fetchall()
+            (scan,limit,semantic,control[0],proof[0])).fetchall()
         eligible=[]; charged=0
         acknowledged=connection.execute('''SELECT count(*),min(p.sequence) FROM shadow_v2.bank_progress p
             JOIN shadow_v2.completions x ON x.sequence=p.sequence
             WHERE p.bank IN ('a','b') AND p.revision=x.revision AND p.checkpoint_hash=x.target_hash AND p.reorg_epoch=x.reorg_epoch''').fetchone()
-        last=meta[1]
-        for identifier,size,sequence,ok in rows:
+        last=scan
+        for identifier,size,sequence,ok,_too_young in rows:
             if ok and acknowledged[0]==2 and sequence<=acknowledged[1]:
                 if charged+size>MAX_BYTES: break
                 eligible.append((identifier,sequence));charged+=size
             last=identifier
-        result={'status':'dry_run','inspected':len(rows),'eligible':len(eligible),'eligible_bytes':charged,'retired':0,'scan_horizon':horizon}
+        waiting_age=after_id is not None and bool(rows) and not eligible and all(row[4] for row in rows)
+        next_cursor=0 if waiting_age or not rows else last
+        result={'status':'dry_run','inspected':len(rows),'eligible':len(eligible),'eligible_bytes':charged,'retired':0,
+                'next_scan_id':next_cursor,'priority_waiting_age':waiting_age,'scan_source':'global' if after_id is None else 'frontier'}
         if not apply: return result
-        connection.execute('UPDATE shadow_v2.undo_retention SET scan_id=%s WHERE singleton',(last if rows else 0,))
+        if after_id is None:
+            connection.execute('UPDATE shadow_v2.undo_retention SET scan_id=%s WHERE singleton',(last if rows else 0,))
+        else:
+            # Persist priority progress even on pages with no eligible/net-saving
+            # rows. Keep this in the same commit as any deletion and accounting.
+            connection.execute('''INSERT INTO shadow_v2.worker_watermarks(worker,cursor)
+                VALUES(%s,%s) ON CONFLICT(worker) DO UPDATE
+                SET cursor=EXCLUDED.cursor,updated_at=clock_timestamp()''',
+                ('undo_retention_frontier:'+base,next_cursor))
         if not eligible: return dict(result,status='applied',reclaimed_bytes=0)
         if charged>control[2]: raise ValueError('retained-byte accounting mismatch')
         pins_bytes=0
@@ -188,23 +212,41 @@ def main():
     p=sub.add_parser('register');p.add_argument('--base',required=True);p.add_argument('--receipt',required=True)
     p=sub.add_parser('run');p.add_argument('--base-key',required=True)
     p.add_argument('--semantic',action='store_true',help='Retire semantic undo only with permanent relevance pins');p.add_argument('--apply',action='store_true');p.add_argument('--batches',type=int,default=1)
+    p.add_argument('--prioritize-frontier',action='store_true',help='Alternate frontier pages with the preserved full scan')
     args=parser.parse_args()
     with psycopg.connect(os.environ['SHADOW_DATABASE_URL'],autocommit=True) as c:
         if args.command=='register':
             print(json.dumps({'base_key':register(c,args.base,args.receipt)}));return
         if not 1<=args.batches<=64: raise ValueError('batches must be 1..64')
         started=time.monotonic()
-        try: horizon=retirement_horizon(c,args.base_key)
-        except psycopg.errors.QueryCanceled:
-            print(json.dumps({'status':'yielded','retired':0,'stage':'mature_horizon'}));return
-        for _ in range(args.batches):
+        frontier=None
+        frontier_enabled=args.prioritize_frontier
+        if frontier_enabled:
+            check_local_artifacts(c,args.base_key)
+            try:
+                frontier=frontier_cursor(c,args.base_key)
+                frontier_enabled=frontier is not None
+            except (psycopg.errors.LockNotAvailable,psycopg.errors.QueryCanceled):
+                frontier_enabled=False
+                print(json.dumps({'status':'priority_unavailable','retired':0}),flush=True)
+        for batch in range(args.batches):
             if time.monotonic()-started>=10: break
             check_local_artifacts(c,args.base_key)
-            try: result=retire(c,args.base_key,apply=args.apply,semantic=args.semantic,horizon=horizon)
+            try:
+                # Global goes first: the priority lane cannot consume the whole
+                # invocation deadline and starve older eligible rows.
+                use_frontier=frontier_enabled and batch%2==1
+                result=retire(c,args.base_key,apply=args.apply,semantic=args.semantic,
+                              after_id=frontier if use_frontier else None)
             except (psycopg.errors.LockNotAvailable,psycopg.errors.QueryCanceled):
                 print(json.dumps({'status':'yielded','retired':0}));break
             print(json.dumps(result),flush=True)
-            if result['inspected']<128: break
+            if use_frontier:
+                frontier=result['next_scan_id']
+                if result['inspected']<128 or result['priority_waiting_age']:
+                    frontier_enabled=False
+            elif result['inspected']<128 and not frontier_enabled:
+                break
 
 
 if __name__=='__main__': main()
