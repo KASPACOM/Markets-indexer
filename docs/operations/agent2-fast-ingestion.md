@@ -1,0 +1,90 @@
+# Agent 2: isolated qualification handoff
+
+## Version and activation
+
+The provisional base is `73903e0be7583343f34334d917e7a47bb987c9d1`, not
+current develop. Agent 1 must qualify the base and publish a verified fixture
+bundle before live comparison. Keep that reference image unchanged.
+
+Build the candidate from the combined code/test head, recording its commit and
+image digest. Decoder identity remains the existing `decoder-compatibility.txt`
+pin. No schema migration is introduced by this increment.
+
+Set `SHADOW_RELEVANCE_FILTER=true` only on the candidate. Unset it or set it to
+`false` on the reference. The default is disabled. Normal recognition remains
+the fallback for unknown, unsupported, marked, unmarked and potentially relevant
+transactions. The fast path never depends on platform registration or TX-sync.
+
+Classification reads immutable steps before taking the writer fence. Admission
+then checks acceptance, stored domain involvement, pending dependencies and
+authenticated parent output facts under the existing writer lock. Earlier
+outputs in the batch are available to later transactions. Missing parent proof
+forces scalar processing. There is no negative membership cache.
+
+The batch retains every original body, acceptance receipt, cursor and journal
+entry. It skips domain processing only for proven unrelated transfers. Evidence
+retirement remains disabled pending future-spend and archive closure proof.
+
+## Paired replay
+
+Agent 1 supplies two stopped, isolated database restores with matching source
+state, identity, decoder and checkpoint. The tool refuses identical database
+targets, active ownership, mismatched snapshots and previously replayed input.
+The comparison role needs read access to `pg_control_system()` for target
+identity checks. The runtime binary retains its existing writer permissions.
+
+Provide `REFERENCE_DATABASE_URL` and `CANDIDATE_DATABASE_URL` through secret
+environment files. Do not put credentials in command arguments or reports.
+The fixture JSON contains deterministic SELECT queries named `balances`,
+`orders`, `fees` and `utxos`, plus queries for every other preserved protocol
+family. Deferred raw evidence, acceptance and seed coverage are always compared.
+
+```bash
+python3 scripts/performance/replay_compare.py \
+  --archive "$FIXTURE_ARCHIVE" --queries "$FIXTURE_QUERIES" \
+  --reference-binary "$REFERENCE_BINARY" --candidate-binary "$CANDIDATE_BINARY" \
+  --decoder-revision "$DECODER_REVISION"
+```
+
+Replay elapsed time is not node-acceptance latency. Confirm the candidate logs
+show nonzero `unrelated` admissions before attributing a speed change to filtering.
+Test large parent bodies as well as many small transfers: SQL byte accounting
+still has serialization cost even when returned JSON is bounded.
+
+## Measurement and remaining gates
+
+With `RUST_LOG=info`, stage logs report source fetch/preparation, application and
+projection. Debug logs additionally report plain classification and admission.
+Application includes decoding and trigger-based undo; these are not yet measured
+independently. Do not present combined timing as separate stage measurements.
+
+Use `storage_sample.py` with the isolated target's `SHADOW_DATABASE_URL` for
+database/table/index bytes, cluster WAL and lock waiters. Measure filesystem
+headroom separately. WAL counters require an isolated cluster or attribution to
+other cluster activity, and reset detection.
+
+`visibility_report.py` consumes node acceptance and verified public query
+observations from one monotonic clock domain. Its module documentation defines
+the JSONL input. Missing transactions stay in the denominator; a late result
+remains valid. The queue endpoint check alone does not establish sustained load.
+
+Outstanding qualification: Agent 1's seed and fixtures; mixed funded protocol
+replay; independent decoding/application/undo timings; 60-minute representative
+and 1.5x peak runs; cleanup/repair/API contention; and 24-hour live operation.
+No live throughput or p95 claim follows from these synthetic tests.
+
+Further implementation remains for off-writer protocol decoding, independently
+scheduled repair with persisted backoff/pruned-evidence status, and safe evidence
+compaction. Existing missing-identity deferral and coverage fences are preserved.
+This increment does not claim to implement that entire scheduling/retention work.
+
+## Rollback
+
+Agent 1 stops the candidate writer, preserves its database and pending plan,
+then restarts the same candidate image with `SHADOW_RELEVANCE_FILTER=false`.
+Existing scalar replay resumes the identical plan format. No data rewrite or
+database reset is needed. Returning to another image requires Agent 1 to verify
+its schema/decoder compatibility; never infer that from the filter switch.
+
+Code and test branches are separate from the proposal. Record exact-head CI,
+deployment, correctness, latency and storage results independently.
