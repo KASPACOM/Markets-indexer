@@ -16,13 +16,6 @@ CREATE TABLE IF NOT EXISTS shadow_v2.recovery_bases (
     local_artifacts jsonb NOT NULL,
     verified_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
-DO $$ BEGIN
- IF NOT EXISTS(SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
-   WHERE c.relnamespace='shadow_v2'::regnamespace AND c.relname='undo_retirement_maturity'
-     AND i.indrelid='shadow_v2.completions'::regclass AND i.indisvalid AND i.indisready) THEN
-  RAISE EXCEPTION 'install and validate undo_retention_index.sql outside a transaction first';
- END IF;
-END $$;
 CREATE TABLE IF NOT EXISTS shadow_v2.semantic_evidence_pins (
     plan_id bigint NOT NULL,
     cursor bigint NOT NULL,
