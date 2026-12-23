@@ -8,11 +8,15 @@ not establish that space was being reclaimed.
 Cleanup is supplied by the priority-frontier implementation in PR253/254.
 It preserves a global scan and gives eligible completed undo a separate durable
 priority cursor, returning to its age boundary instead of walking younger data.
+A young-only page preserves its starting cursor until it ages; only exhaustion
+resets the cursor. The priority option defaults to two batches so both lanes run.
 Every deletion still checks completed status, plan age, both serving banks, the
 active plan, relevance pins, recovery floor, and byte accounting.
 
-A history job that returns the explicit empty preparation result for a known
-block older than seven days moves to `needs_review` with `outside_retention`.
+A mature history job whose parent lookup explicitly reports missing data for a
+known block older than seven days moves to `needs_review` with `outside_retention`.
+An empty preparation result can also mean a scheduling delay. It never establishes
+missing source data and remains retryable after the canonical checkpoint advances.
 Its deferred record remains pending and coverage stays incomplete. This is an
 active retry policy, not proof that the data was pruned. Available old jobs may
 still complete. Recent jobs, unknown timestamps and network errors stay retryable.
