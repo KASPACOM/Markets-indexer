@@ -92,24 +92,28 @@ async fn prepare_one(
     let Some((id, epoch, sequence, decoder)) = job else {
         return Ok(false);
     };
-    let result: Result<Option<(Value,Value,i64)>> = async {
+    let result: Result<(Option<(Value,Value,i64)>, Option<String>)> = async {
         // Network availability must not regress a repair already supported locally.
         let local=writer.prepare_history_job(*sequence, decoder).await?;
-        if local.is_some() {return Ok(local);}
-        let more = if let (Some(rest),Some(source),Some(job))=(rest,source,job) {
+        if local.is_some() {return Ok((local,None));}
+        let collected = if let (Some(rest),Some(source),Some(job))=(rest,source,job) {
             super::history_parents::collect(pool,rest,source,owner,job).await?
-        } else {return Ok(None);};
+        } else {return Ok((None,None));};
         let prepared=writer.prepare_history_job(*sequence, decoder).await?;
-        if prepared.is_none() && more {
+        if prepared.is_none() && collected == super::history_parents::Collection::More {
             // Retain the page checkpoint and promptly yield to another job. The
             // subsequent failure report is lease-fenced and cannot overwrite it.
             sqlx::query("SELECT shadow_v2.history_parent_continue($1,$2,$3)")
                 .bind(id).bind(epoch).bind(owner).execute(pool).await?;
         }
-        Ok(prepared)
+        let missing=match collected {
+            super::history_parents::Collection::Missing(id)=>Some(id),
+            _=>None,
+        };
+        Ok((prepared,missing))
     }.await;
     let (kind, error) = match result {
-        Ok(Some((evidence, affected, source_epoch))) => {
+        Ok((Some((evidence, affected, source_epoch)), _)) => {
             // A lease lost to another worker cannot publish this preparation.
             let result: std::result::Result<bool, sqlx::Error> = sqlx::query_scalar("SELECT shadow_v2.history_prepared($1,$2,$3,$4,$5,$6)")
                 .bind(id)
@@ -125,7 +129,11 @@ async fn prepare_one(
                 Err(error) => ("database", error.to_string()),
             }
         }
-        Ok(None) => (
+        Ok((None, Some(parent))) => (
+            "source_missing",
+            format!("source returned missing parent {parent}; coverage remains incomplete"),
+        ),
+        Ok((None, None)) => (
             "source_unavailable",
             "retained evidence or preceding dependency unavailable; coverage remains incomplete"
                 .into(),
