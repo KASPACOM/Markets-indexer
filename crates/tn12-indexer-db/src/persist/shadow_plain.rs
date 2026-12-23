@@ -68,17 +68,9 @@ impl PgPersister {
             .context("shadow cursor overflow")?;
         let mut tx = self.pool.begin().await?;
         Self::set_persist_query_limits(&mut tx).await?;
-        let stored: i64 = sqlx::query_scalar("SELECT cursor FROM shadow_v2.fence($1,$2)")
-            .bind(epoch)
-            .bind(plan)
-            .fetch_one(&mut *tx)
-            .await?;
-        if stored > cursor {
-            tx.rollback().await?;
-            return Ok(0);
-        }
-        anyhow::ensure!(stored == cursor, "shadow plain batch is out of order");
-        self.acquire_persist_writer_lock(&mut tx).await?;
+        // Preparation reads immutable evidence without holding the canonical
+        // fence. A takeover or retirement is checked again before any effects.
+        let classification_started = std::time::Instant::now();
         // Bound transferred JSON before decoding. A large or non-apply step
         // terminates the prefix; it is never omitted from the scalar path.
         let mut bodies = Vec::new();
@@ -118,6 +110,26 @@ impl PgPersister {
             tx.rollback().await?;
             return Ok(0);
         }
+        tx.rollback().await?;
+        tracing::debug!(
+            stage = "plain_classification",
+            transactions = bodies.len(),
+            elapsed_us = classification_started.elapsed().as_micros() as u64,
+            "shadow stage timing"
+        );
+        let mut tx = self.pool.begin().await?;
+        Self::set_persist_query_limits(&mut tx).await?;
+        let stored: i64 = sqlx::query_scalar("SELECT cursor FROM shadow_v2.fence($1,$2)")
+            .bind(epoch)
+            .bind(plan)
+            .fetch_one(&mut *tx)
+            .await?;
+        if stored > cursor {
+            tx.rollback().await?;
+            return Ok(0);
+        }
+        anyhow::ensure!(stored == cursor, "shadow plain batch is out of order");
+        self.acquire_persist_writer_lock(&mut tx).await?;
         let txids: Vec<Vec<u8>> = bodies
             .iter()
             .map(|b| hex::decode(&b.transaction_id))
