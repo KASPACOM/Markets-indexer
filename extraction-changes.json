@@ -18,7 +18,7 @@
   "crates/tn12-indexer-crawl/src/durable_join.rs": "0a796e446fe54b4fe30ac6a3d71bbfd1b42b300a3753140c7356a8695767a37a",
   "crates/tn12-indexer-crawl/src/lib.rs": "190cf84eb462c7eaaf5406f2ab120b1da92f1ca896e3bf2bb7a1d6b01d5a72ea",
   "crates/tn12-indexer-crawl/src/live_recovery.rs": "cbd4316ba48548737c701418ba37818cac1d3d24adf392b51be79cc64200df07",
-  "crates/tn12-indexer-crawl/src/rpc/rest.rs": "ebda720d25e9e150cf6e5aa151301554663a7aac7f192cf25fff0c2effe56b4d",
+  "crates/tn12-indexer-crawl/src/rpc/rest.rs": "b6aede8518713418fcc9fab640d13b522dead5f03c3e6a79d243c0c84771dabf",
   "crates/tn12-indexer-crawl/src/shadow_source.rs": "f82c494716c3827529256b936e8310e1e41c2bf8eb686640eb05a36cbb96dc57",
   "crates/tn12-indexer-db/shadow-migrations/001_coordination.sql": "5e0c3e3fab3c91d9374c62854c1b4e91072e3320f4304b3cafab704dca9b6ec4",
   "crates/tn12-indexer-db/src/deferred_decode.rs": "c335cab7e9a712acf2ef7975e738824a1bb8db0b9b015204045b8897b7c78ec5",
