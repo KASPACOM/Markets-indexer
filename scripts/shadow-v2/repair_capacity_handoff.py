@@ -8,7 +8,7 @@ from serving import BANK_LOCKS, BUILDER_LOCK, connect, identity, one, require
 TABLE = 'indexer_deferred_decode_capacity'
 
 
-def repair(source, bank, expected_instance, old_limit, new_limit):
+def repair(source, bank, expected_instance, old_limit, new_limit, expected_bank):
     require(new_limit > old_limit > 0, 'only an explicitly approved capacity increase is supported')
     require(one(source, 'SELECT pg_try_advisory_lock(%s) AS locked', (BUILDER_LOCK,))['locked'], 'serving builder is active')
     label = None
@@ -16,6 +16,7 @@ def repair(source, bank, expected_instance, old_limit, new_limit):
         origin = identity(source)
         require(str(origin['instance_id']) == expected_instance and origin['network'] == 'testnet-10' and origin['format_version'] == 2, 'wrong DEV source')
         state = one(bank, 'SELECT * FROM serving_v2.bank')
+        require(state['bank'] == expected_bank, 'requested bank does not match connection')
         label = state['bank']
         require(one(source, 'SELECT pg_try_advisory_lock(%s) AS locked', (BANK_LOCKS[label],))['locked'], 'bank is busy')
         require(one(source, 'SELECT bank FROM shadow_v2.serving')['bank'] != label, 'selected bank cannot be changed')
@@ -52,7 +53,7 @@ def main():
     p.add_argument('--new-limit', type=int, required=True)
     args=p.parse_args()
     with connect('SHADOW_DATABASE_URL') as source, connect('SERVING_'+args.bank.upper()+'_DATABASE_URL') as bank:
-        print(json.dumps(repair(source,bank,args.expected_instance,args.old_limit,args.new_limit)))
+        print(json.dumps(repair(source,bank,args.expected_instance,args.old_limit,args.new_limit,args.bank)))
 
 
 if __name__ == '__main__':
