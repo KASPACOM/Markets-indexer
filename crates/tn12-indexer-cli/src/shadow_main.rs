@@ -298,7 +298,6 @@ async fn main() -> Result<()> {
                 .execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/017_paged_preparation.sql")).execute(&mut *tx).await?;
             sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/026_keyed_canonical_control.sql")).execute(&mut *tx).await?;
-            sqlx::raw_sql(include_str!("../../tn12-indexer-db/shadow-migrations/027_history_retention_policy.sql")).execute(&mut *tx).await?;
             tx.commit().await?;
             let mut validation=pool.begin().await?;
             sqlx::query("SET LOCAL lock_timeout='5s'").execute(&mut *validation).await?;
