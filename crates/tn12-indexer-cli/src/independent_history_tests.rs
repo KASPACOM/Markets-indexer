@@ -664,3 +664,57 @@ async fn history_failed_boundary_check_isolated_from_canonical_state(pool: PgPoo
     tx.rollback().await.unwrap();
     task.abort();
 }
+
+
+async fn install_retention_policy(pool: &PgPool) {
+    for migration in [
+        include_str!("../../tn12-indexer-db/shadow-migrations/016_history_evidence_backoff.sql"),
+        include_str!("../../tn12-indexer-db/shadow-migrations/018_history_parent_evidence.sql"),
+        include_str!("../../tn12-indexer-db/shadow-migrations/027_history_retention_policy.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(pool).await.unwrap();
+    }
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn seven_day_policy_keeps_old_scheduling_yield_retryable_until_checkpoint_advances(pool: PgPool) {
+    let (writer, job) = claim_preparation_fixture(&pool).await;
+    install_retention_policy(&pool).await;
+    // Fixture block timestamps are old but every required body is available.
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=0").execute(&pool).await.unwrap();
+    assert!(!prepare_one(&pool,&writer,"pace",Some(&job),None,None).await.unwrap());
+    let state: (String,String) = sqlx::query_as("SELECT state,error_kind FROM shadow_v2.history_jobs WHERE id=$1")
+        .bind(job.0).fetch_one(&pool).await.unwrap();
+    assert_eq!(state,("retry".into(),"evidence_pending".into()));
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=2000").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.history_jobs SET next_attempt_at=clock_timestamp()").execute(&pool).await.unwrap();
+    let resumed = sqlx::query_as("SELECT id,lease_epoch,obligation_sequence,decoder_revision FROM shadow_v2.history_claim('pace',1)")
+        .fetch_one(&pool).await.unwrap();
+    assert!(prepare_one(&pool,&writer,"pace",Some(&resumed),None,None).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT state FROM shadow_v2.history_jobs WHERE id=$1")
+        .bind(job.0).fetch_one(&pool).await.unwrap(),"prepared");
+}
+
+#[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+async fn seven_day_policy_requires_real_missing_parent_response_and_preserves_unverified_state(pool: PgPool) {
+    use tokio::io::{AsyncReadExt,AsyncWriteExt};
+    let (writer,job)=claim_preparation_fixture_with_reference(&pool,Some(("ff".repeat(32),"0".into()))).await;
+    install_retention_policy(&pool).await;
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rest=tn12_indexer_crawl::RestClient::new(format!("http://{}",listener.local_addr().unwrap())).unwrap();
+    let server=tokio::spawn(async move {
+        let (mut socket,_)=listener.accept().await.unwrap();
+        let mut request=[0;8192];socket.read(&mut request).await.unwrap();
+        socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+    });
+    assert!(!prepare_one(&pool,&writer,"pace",Some(&job),Some(&rest),Some("test-source")).await.unwrap());
+    server.await.unwrap();
+    let state:(String,String)=sqlx::query_as("SELECT state,error_kind FROM shadow_v2.history_jobs WHERE id=$1")
+        .bind(job.0).fetch_one(&pool).await.unwrap();
+    assert_eq!(state,("needs_review".into(),"outside_retention".into()));
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.history_receipts").fetch_one(&pool).await.unwrap(),0);
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM indexer_deferred_decodes WHERE sequence=$1")
+        .bind(job.2).fetch_one(&pool).await.unwrap(),"pending");
+    assert!(sqlx::query_scalar::<_,bool>("SELECT active_plan IS NULL AND owner_id IS NULL FROM shadow_v2.control")
+        .fetch_one(&pool).await.unwrap());
+}
