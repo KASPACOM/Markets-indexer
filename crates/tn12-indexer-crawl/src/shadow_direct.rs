@@ -131,7 +131,7 @@ impl ShadowSource {
         txid: &str,
         confirmations: u64,
     ) -> Result<(RestTransaction, Value)> {
-        let locator = rest.get_transaction_with_explicit_acceptance(txid).await?;
+        let locator = rest.get_transaction_locator(txid).await?;
         ensure!(
             locator.transaction_id == txid && locator.is_accepted,
             "direct transaction not accepted"
