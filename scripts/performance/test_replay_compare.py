@@ -3,7 +3,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
+import replay_compare
 from replay_compare import workload
 
 
@@ -60,6 +62,37 @@ class ReplayWorkloadTests(unittest.TestCase):
         self.write_manifest(manifest)
         with self.assertRaisesRegex(ValueError, "path"):
             workload(self.path)
+
+    def run_wrapper(self, progress):
+        self.archive([{"kind": "apply"}])
+        queries = self.path / "queries.json"
+        queries.write_text(json.dumps({name: "SELECT 1" for name in ("balances", "orders", "fees", "utxos")}))
+        driver = mock.MagicMock()
+        driver.connect.return_value.__enter__.return_value.execute.return_value.fetchone.side_effect = [("cluster", "ref"), ("cluster", "candidate")]
+        state = {"identity": ("testnet-10", "instance", 1), "checkpoint": ("hash", 1, None, None)}
+        argv = ["replay_compare.py", "--archive", str(self.path), "--queries", str(queries),
+                "--reference-binary", "/reference", "--candidate-binary", "/candidate",
+                "--decoder-revision", "decoder"]
+        with mock.patch.dict("sys.modules", {"psycopg": driver}), \
+             mock.patch.dict("os.environ", {"REFERENCE_DATABASE_URL": "ref", "CANDIDATE_DATABASE_URL": "candidate"}), \
+             mock.patch("sys.argv", argv), \
+             mock.patch.object(replay_compare, "snapshot", return_value=state), \
+             mock.patch.object(replay_compare, "replay_progress", side_effect=progress), \
+             mock.patch.object(replay_compare.subprocess, "run") as run:
+            try:
+                replay_compare.main()
+            finally:
+                self.replay_calls = run.call_count
+
+    def test_existing_receipts_fail_before_running_either_binary(self):
+        with self.assertRaisesRegex(ValueError, "already replayed"):
+            self.run_wrapper([(1, 1)])
+        self.assertEqual(self.replay_calls, 0)
+
+    def test_successful_process_without_new_receipts_cannot_qualify(self):
+        with self.assertRaisesRegex(ValueError, "complete new workload"):
+            self.run_wrapper([(0, 0), (0, 0), (0, 0)])
+        self.assertEqual(self.replay_calls, 1)
 
 
 if __name__ == "__main__":

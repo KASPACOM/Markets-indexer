@@ -21,6 +21,69 @@ fn chain(count: u8) -> Vec<RestTransaction> {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn bounded_batches_resume_at_the_exact_next_ordinal(pool: PgPool) {
+    let bodies = chain(130);
+    let (epoch, plan) = identity_plan(&pool, &bodies).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    assert_eq!(
+        writer
+            .apply_shadow_plain_batch(epoch, plan, 1)
+            .await
+            .unwrap(),
+        128
+    );
+    assert_eq!(
+        PgPersister::new(pool.clone())
+            .apply_shadow_plain_batch(epoch, plan, 129)
+            .await
+            .unwrap(),
+        1
+    );
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.acceptance_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(receipts, 130);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn deferred_root_does_not_stop_independent_plain_family(pool: PgPool) {
+    let mut bodies = vec![identity_body(200, Some(201))];
+    bodies.extend(chain(5));
+    let (epoch, plan) = identity_plan(&pool, &bodies).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    writer.apply_shadow_step(epoch, plan, 1).await.unwrap();
+    assert_eq!(
+        writer
+            .apply_shadow_plain_batch(epoch, plan, 2)
+            .await
+            .unwrap(),
+        4
+    );
+    let pending: (String, Value) =
+        sqlx::query_as("SELECT status,raw_transaction FROM indexer_deferred_decodes WHERE txid=$1")
+            .bind(vec![200u8; 32])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        pending,
+        (
+            "pending".to_owned(),
+            serde_json::to_value(&bodies[0]).unwrap()
+        )
+    );
+    let cursor: i64 = sqlx::query_scalar("SELECT cursor FROM shadow_v2.plans WHERE id=$1")
+        .bind(plan)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cursor, 6);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn plain_batch_matches_reference_without_domain_writes(pool: PgPool) {
     let bodies = chain(5);
     let reference = PgPersister::new(pool.clone());

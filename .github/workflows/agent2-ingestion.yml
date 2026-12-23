@@ -45,7 +45,11 @@ jobs:
           key: agent2-ingestion
       - run: echo "SHADOW_DECODER_REVISION=$(cat decoder-compatibility.txt)" >> "$GITHUB_ENV"
       - run: python3 scripts/ci/verify_import.py
+      - run: python3 -m pip install -r scripts/shadow-v2/requirements.txt
       - run: python3 -m unittest discover -s scripts/performance -p 'test_*.py' -v
+      - run: python3 scripts/performance/storage_sample.py
+        env:
+          SHADOW_DATABASE_URL: ${{ env.DATABASE_URL }}
       - run: cargo test --locked -p tn12-indexer-db shadow_plain_tests
       - run: cargo test --locked -p tn12-indexer-db --test shadow_v2
       - run: cargo test --locked -p tn12-indexer-cli --test shadow_replay
