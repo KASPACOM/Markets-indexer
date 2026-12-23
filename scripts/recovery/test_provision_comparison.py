@@ -38,8 +38,11 @@ class ProvisionTests(unittest.TestCase):
                 self.assertIn(f'127.0.0.1:{spec["databasePort"]}:5432', command)
                 self.assertEqual(command[-1], provision.POSTGRES)
                 self.assertNotIn('markets-postgres', command)
-            self.assertNotEqual(Path(receipt['installations']['legacy']['credentialFile']).read_text(),
-                                Path(receipt['installations']['markets']['credentialFile']).read_text())
+            passwords = []
+            for name in ('legacy', 'markets'):
+                lines = Path(receipt['installations'][name]['credentialFile']).read_text().splitlines()
+                passwords.append(dict(line.split('=', 1) for line in lines)['POSTGRES_PASSWORD'])
+            self.assertNotEqual(passwords[0], passwords[1])
 
 
 if __name__ == '__main__':
