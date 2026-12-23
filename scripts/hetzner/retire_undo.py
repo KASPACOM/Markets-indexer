@@ -98,8 +98,19 @@ def register(connection, directory, receipt_path):
     return sha
 
 
-def retire(connection, base, *, limit=128, apply=False, semantic=False):
+def retirement_horizon(connection, base):
+    # Compute once per invocation without taking the canonical write lock.
+    # MAX does not assume clock timestamps and completion IDs are monotonic.
+    with connection.transaction():
+        return connection.execute("""SELECT coalesce(max(x.undo_end),0)
+            FROM shadow_v2.completions x
+            WHERE x.sequence<=(SELECT completion_sequence FROM shadow_v2.recovery_bases WHERE manifest_sha256=%s)
+              AND x.completed_at<statement_timestamp()-interval '7 days'""",(base,)).fetchone()[0]
+
+
+def retire(connection, base, *, limit=128, apply=False, semantic=False, horizon=None):
     if not 1<=limit<=128: raise ValueError('row limit must be 1..128')
+    if horizon is None: horizon=retirement_horizon(connection,base)
     with connection.transaction():
         connection.execute("SET LOCAL lock_timeout='250ms'; SET LOCAL statement_timeout='2s'")
         control=connection.execute('SELECT active_plan,epoch,retained_bytes FROM shadow_v2.control WHERE singleton FOR UPDATE').fetchone()
@@ -110,7 +121,7 @@ def retire(connection, base, *, limit=128, apply=False, semantic=False):
         # old plans while holding the canonical fence, even if none are eligible.
         rows=connection.execute('''WITH page AS MATERIALIZED (
             SELECT id,plan_id,table_name,coalesce(octet_length(before_row::text),0)+coalesce(octet_length(after_row::text),0)+256 AS bytes
-            FROM shadow_v2.undo WHERE id>%s ORDER BY id LIMIT %s)
+            FROM shadow_v2.undo WHERE id>%s AND id<=%s ORDER BY id LIMIT %s)
             SELECT u.id,u.bytes,x.sequence,
               (u.table_name='blocks' OR %s) AND p.status='completed' AND p.id IS DISTINCT FROM %s
               AND p.created_at<clock_timestamp()-interval '7 days'
@@ -118,7 +129,7 @@ def retire(connection, base, *, limit=128, apply=False, semantic=False):
               AND x.sequence<=%s AS eligible
             FROM page u JOIN shadow_v2.plans p ON p.id=u.plan_id
             LEFT JOIN shadow_v2.completions x ON x.plan_id=p.id ORDER BY u.id''',
-            (meta[1],limit,semantic,control[0],proof[0])).fetchall()
+            (meta[1] if meta[1]<horizon else 0,horizon,limit,semantic,control[0],proof[0])).fetchall()
         eligible=[]; charged=0
         acknowledged=connection.execute('''SELECT count(*),min(p.sequence) FROM shadow_v2.bank_progress p
             JOIN shadow_v2.completions x ON x.sequence=p.sequence
@@ -129,7 +140,7 @@ def retire(connection, base, *, limit=128, apply=False, semantic=False):
                 if charged+size>MAX_BYTES: break
                 eligible.append((identifier,sequence));charged+=size
             last=identifier
-        result={'status':'dry_run','inspected':len(rows),'eligible':len(eligible),'eligible_bytes':charged,'retired':0}
+        result={'status':'dry_run','inspected':len(rows),'eligible':len(eligible),'eligible_bytes':charged,'retired':0,'scan_horizon':horizon}
         if not apply: return result
         connection.execute('UPDATE shadow_v2.undo_retention SET scan_id=%s WHERE singleton',(last if rows else 0,))
         if not eligible: return dict(result,status='applied',reclaimed_bytes=0)
@@ -183,10 +194,13 @@ def main():
             print(json.dumps({'base_key':register(c,args.base,args.receipt)}));return
         if not 1<=args.batches<=64: raise ValueError('batches must be 1..64')
         started=time.monotonic()
+        try: horizon=retirement_horizon(c,args.base_key)
+        except psycopg.errors.QueryCanceled:
+            print(json.dumps({'status':'yielded','retired':0,'stage':'mature_horizon'}));return
         for _ in range(args.batches):
             if time.monotonic()-started>=10: break
             check_local_artifacts(c,args.base_key)
-            try: result=retire(c,args.base_key,apply=args.apply,semantic=args.semantic)
+            try: result=retire(c,args.base_key,apply=args.apply,semantic=args.semantic,horizon=horizon)
             except (psycopg.errors.LockNotAvailable,psycopg.errors.QueryCanceled):
                 print(json.dumps({'status':'yielded','retired':0}));break
             print(json.dumps(result),flush=True)

@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS shadow_v2.recovery_bases (
     local_artifacts jsonb NOT NULL,
     verified_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+-- Build CONCURRENTLY before installing on a running database.
+CREATE INDEX IF NOT EXISTS undo_retirement_maturity ON shadow_v2.completions(completed_at)
+ INCLUDE(sequence,undo_end);
 CREATE TABLE IF NOT EXISTS shadow_v2.semantic_evidence_pins (
     plan_id bigint NOT NULL,
     cursor bigint NOT NULL,
