@@ -86,6 +86,7 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
+    relevance_filter_enabled()?;
     if matches!(cli.command, Command::Init) {
         return shadow::initialize(&cli.database_url, &cli.network, &cli.instance_id).await;
     }
@@ -545,6 +546,7 @@ async fn cycle(
     .fetch_one(pool)
     .await?;
     let prepared = if active.is_none() {
+        let fetch_started = std::time::Instant::now();
         let mut source = ShadowSource::connect(endpoint, network).await?;
         let prepared = source
             .prepare(
@@ -557,6 +559,9 @@ async fn cycle(
                 batch_blocks,
             )
             .await?;
+        tracing::info!(stage="source_fetch_and_prepare",
+            elapsed_us=fetch_started.elapsed().as_micros() as u64,
+            "shadow stage timing");
         sqlx::query("UPDATE shadow_v2.control SET source_checked_at=clock_timestamp()")
             .execute(pool)
             .await?;
@@ -647,10 +652,36 @@ async fn apply_plan(
         let writer_pool = shadow::writer_pool(url, epoch, plan).await?;
         let writer = PgPersister::for_wrpc(writer_pool.clone(), network.to_owned())?
             .with_bounded_writer_lock_wait();
-        for ordinal in cursor..count {
-            writer.apply_shadow_step(epoch, plan, ordinal).await?;
+        let filtered = relevance_filter_enabled()?;
+        let apply_started = std::time::Instant::now();
+        let mut ordinal = cursor;
+        let mut unrelated = 0i64;
+        while ordinal < count {
+            let classification_started = std::time::Instant::now();
+            let advanced = if filtered {
+                writer.apply_shadow_plain_batch(epoch, plan, ordinal).await?
+            } else {
+                0
+            };
+            tracing::debug!(stage="plain_admission_and_commit", plan, ordinal,
+                transactions=advanced, elapsed_us=classification_started.elapsed().as_micros() as u64,
+                "shadow stage timing");
+            if advanced > 0 {
+                ordinal += advanced;
+                unrelated += advanced;
+            } else {
+                writer.apply_shadow_step(epoch, plan, ordinal).await?;
+                ordinal += 1;
+            }
         }
+        tracing::info!(stage="application", plan, transactions=count-cursor, unrelated,
+            filtered, elapsed_us=apply_started.elapsed().as_micros() as u64,
+            "shadow stage timing");
+        let publication_started = std::time::Instant::now();
         project(&writer_pool).await?;
+        tracing::info!(stage="projection", plan,
+            elapsed_us=publication_started.elapsed().as_micros() as u64,
+            "shadow stage timing");
         // Stop public-table mutations before verification and publication.
         writer_pool.close().await;
         let mut tx = pool.begin().await?;
@@ -688,6 +719,17 @@ async fn apply_plan(
     shadow::release_repaired_plan(pool, epoch, plan).await?;
     tracing::info!(epoch, plan, steps = count, "shadow generation published");
     Ok(())
+}
+
+// Opt-in until Agent 1 qualifies the pinned image against the preserved fixture
+// bundle. Offline replay uses the same switch for a filter-disabled reference.
+fn relevance_filter_enabled() -> Result<bool> {
+    match std::env::var("SHADOW_RELEVANCE_FILTER") {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(value) if value == "0" || value == "false" => Ok(false),
+        Ok(value) if value == "1" || value == "true" => Ok(true),
+        _ => anyhow::bail!("SHADOW_RELEVANCE_FILTER must be true, false, 1 or 0"),
+    }
 }
 
 async fn project(pool: &PgPool) -> Result<()> {
