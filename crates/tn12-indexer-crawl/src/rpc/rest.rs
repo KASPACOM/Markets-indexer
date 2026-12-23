@@ -389,6 +389,14 @@ impl RestClient {
         self.get_fresh_acceptance_transaction(txid).await
     }
 
+    /// Untrusted accepting-block hint for the direct wRPC verifier only.
+    /// Strict REST servers reject our recovery nonce, and may serve cached hints.
+    /// Callers must obtain the body, current acceptance and ordering from the node
+    /// before applying anything; this method must not authorize REST-only recovery.
+    pub(crate) async fn get_transaction_locator(&self, txid: &str) -> Result<RestTransaction> {
+        self.get_acceptance_transaction(txid, &ParentResponseBudget::default(), false).await
+    }
+
     pub(crate) async fn get_transaction_with_budget(
         &self, txid: &str, budget: &ParentResponseBudget,
     ) -> Result<RestTransaction> {
