@@ -1,0 +1,150 @@
+[
+  {
+    "name": "empty",
+    "payload": "",
+    "protocols": null
+  },
+  {
+    "name": "plain transfer",
+    "payload": "{}",
+    "protocols": null
+  },
+  {
+    "name": "opaque",
+    "payload": "not-json",
+    "protocols": null
+  },
+  {
+    "name": "array",
+    "payload": "[]",
+    "protocols": null
+  },
+  {
+    "name": "single",
+    "payload": "{\"kaspacom\":{\"v\":1,\"protocols\":[\"kaspacom:kcc20\"]}}",
+    "protocols": [
+      "kaspacom:kcc20"
+    ]
+  },
+  {
+    "name": "mixed",
+    "payload": "{\"kaspacom\":{\"v\":1,\"protocols\":[\"kaspacom:fee-ticket\",\"kaspacom:kcc20\"]}}",
+    "protocols": [
+      "kaspacom:fee-ticket",
+      "kaspacom:kcc20"
+    ]
+  },
+  {
+    "name": "unknown with known",
+    "payload": "{\"kaspacom\":{\"v\":1,\"protocols\":[\"other:future\",\"kaspacom:kcc20\"]}}",
+    "protocols": [
+      "other:future",
+      "kaspacom:kcc20"
+    ]
+  },
+  {
+    "name": "unknown only",
+    "payload": "{\"kaspacom\":{\"v\":1,\"protocols\":[\"other:future\"]}}",
+    "protocols": [
+      "other:future"
+    ]
+  },
+  {
+    "name": "unsupported",
+    "payload": "{\"kaspacom\": {\"v\": 2, \"protocols\": [\"kaspacom:kcc20\"]}}",
+    "protocols": null
+  },
+  {
+    "name": "string version",
+    "payload": "{\"kaspacom\": {\"v\": \"1\", \"protocols\": [\"kaspacom:kcc20\"]}}",
+    "protocols": null
+  },
+  {
+    "name": "empty list",
+    "payload": "{\"kaspacom\": {\"v\": 1, \"protocols\": []}}",
+    "protocols": null
+  },
+  {
+    "name": "wrong list",
+    "payload": "{\"kaspacom\": {\"v\": 1, \"protocols\": \"kaspacom:kcc20\"}}",
+    "protocols": null
+  },
+  {
+    "name": "duplicate ids",
+    "payload": "{\"kaspacom\": {\"v\": 1, \"protocols\": [\"kaspacom:kcc20\", \"kaspacom:kcc20\"]}}",
+    "protocols": null
+  },
+  {
+    "name": "non string",
+    "payload": "{\"kaspacom\": {\"v\": 1, \"protocols\": [4]}}",
+    "protocols": null
+  },
+  {
+    "name": "too many",
+    "payload": "{\"kaspacom\": {\"v\": 1, \"protocols\": [\"x:p0\", \"x:p1\", \"x:p2\", \"x:p3\", \"x:p4\", \"x:p5\", \"x:p6\", \"x:p7\", \"x:p8\", \"x:p9\", \"x:p10\", \"x:p11\", \"x:p12\", \"x:p13\", \"x:p14\", \"x:p15\", \"x:p16\"]}}",
+    "protocols": null
+  },
+  {
+    "name": "too long",
+    "payload": "{\"kaspacom\": {\"v\": 1, \"protocols\": [\"x:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]}}",
+    "protocols": null
+  },
+  {
+    "name": "invalid characters",
+    "payload": "{\"kaspacom\": {\"v\": 1, \"protocols\": [\"kaspacom:KCC20\"]}}",
+    "protocols": null
+  },
+  {
+    "name": "duplicate marker",
+    "payload": "{\"kaspacom\":{\"v\":1,\"protocols\":[\"kaspacom:kcc20\"]},\"kaspacom\":{\"v\":1,\"protocols\":[\"kaspacom:fee-ticket\"]}}",
+    "protocols": null
+  },
+  {
+    "name": "duplicate version",
+    "payload": "{\"kaspacom\":{\"v\":2,\"v\":1,\"protocols\":[\"kaspacom:kcc20\"]}}",
+    "protocols": null
+  },
+  {
+    "name": "duplicate protocol list",
+    "payload": "{\"kaspacom\":{\"v\":1,\"protocols\":[],\"protocols\":[\"kaspacom:kcc20\"]}}",
+    "protocols": null
+  },
+  {
+    "name": "escaped key",
+    "payload": "{\"kaspa\\u0063om\":{\"v\":1,\"protocols\":[\"kaspacom:kcc20\"]}}",
+    "protocols": [
+      "kaspacom:kcc20"
+    ]
+  },
+  {
+    "name": "nested decoy",
+    "payload": "{\"other\":{\"kaspacom\":{\"v\":1,\"protocols\":[\"kaspacom:kcc20\"]}}}",
+    "protocols": null
+  },
+  {
+    "name": "metadata braces",
+    "payload": "{\"kaspacom\":{\"v\":1,\"protocols\":[\"kaspacom:kcc20\"],\"note\":\"} , \\\\\\\"kaspacom\\\\\\\": {\"}}",
+    "protocols": [
+      "kaspacom:kcc20"
+    ]
+  },
+  {
+    "name": "TN12 claim",
+    "payload": "{\"kaspacom\":{\"v\":1,\"protocols\":[\"kaspacom:kcc20\"]},\"tn12\":{\"v\":1,\"tmpl\":\"KCC20\",\"args\":[]}}",
+    "protocols": [
+      "kaspacom:kcc20"
+    ]
+  },
+  {
+    "name": "TN10 claim",
+    "payload": "{\"kaspacom\":{\"v\":1,\"protocols\":[\"kaspacom:kcc20\"]},\"tn10\":{\"v\":1,\"tmpl\":\"KCC20FeeTicket\",\"args\":[]}}",
+    "protocols": [
+      "kaspacom:kcc20"
+    ]
+  },
+  {
+    "name": "BOM",
+    "payload": "\ufeff{\"kaspacom\":{\"v\":1,\"protocols\":[\"kaspacom:kcc20\"]}}",
+    "protocols": null
+  }
+]
