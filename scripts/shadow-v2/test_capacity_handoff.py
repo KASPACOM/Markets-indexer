@@ -32,7 +32,7 @@ class Handoff(unittest.TestCase):
         self.b.execute('UPDATE serving_v2.bank SET instance_id=%s',(self.instance,))
         self.s.row_factory=dict_row
         self.event=self.s.execute('SELECT id,table_name,before_row,after_row FROM shadow_v2.undo WHERE table_name=%s',(TABLE,)).fetchone()
-    def run_repair(self):return repair(self.s,self.b,self.instance,OLD,NEW)
+    def run_repair(self):return repair(self.s,self.b,self.instance,OLD,NEW,'a')
     def test_exact_failure_repaired_without_moving_cursor_then_normal_replay(self):
         with self.assertRaisesRegex(psycopg.Error,'preimage mismatch'):self.bank.page([self.event])
         state=self.b.execute('SELECT * FROM serving_v2.bank').fetchone()
@@ -42,6 +42,10 @@ class Handoff(unittest.TestCase):
         self.bank.page([self.event])
         self.assertEqual(self.b.execute('SELECT * FROM indexer_deferred_decode_capacity').fetchone(),self.event['after_row'])
         self.assertEqual(self.b.execute('SELECT delta_cursor FROM serving_v2.bank').fetchone()['delta_cursor'],self.event['id'])
+    def test_requested_bank_must_match_connection(self):
+        with self.assertRaisesRegex(ValueError,'requested bank'):
+            repair(self.s,self.b,self.instance,OLD,NEW,'b')
+        self.assertEqual(self.b.execute('SELECT byte_limit FROM indexer_deferred_decode_capacity').fetchone()['byte_limit'],OLD)
     def test_accounting_difference_remains_rejected(self):
         self.b.execute('UPDATE indexer_deferred_decode_capacity SET pending_count=9')
         with self.assertRaisesRegex(ValueError,'accounting differs'):self.run_repair()
@@ -54,8 +58,8 @@ class Handoff(unittest.TestCase):
         self.b.execute('UPDATE serving_v2.bank SET building=false,verified=true')
         with self.assertRaisesRegex(ValueError,'unsealed'):self.run_repair()
     def test_identity_and_source_configuration_are_checked(self):
-        with self.assertRaisesRegex(ValueError,'wrong DEV source'):repair(self.s,self.b,'wrong',OLD,NEW)
-        with self.assertRaisesRegex(ValueError,'source capacity changed'):repair(self.s,self.b,self.instance,OLD,NEW-1)
+        with self.assertRaisesRegex(ValueError,'wrong DEV source'):repair(self.s,self.b,'wrong',OLD,NEW,'a')
+        with self.assertRaisesRegex(ValueError,'source capacity changed'):repair(self.s,self.b,self.instance,OLD,NEW-1,'a')
     def test_retained_event_required_and_guard_checks_stay_enabled(self):
         self.b.execute("UPDATE serving_v2.bank SET sequence=1")
         with self.assertRaisesRegex(ValueError,'no immediate retained'):self.run_repair()
