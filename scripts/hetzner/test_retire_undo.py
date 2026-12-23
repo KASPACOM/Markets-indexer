@@ -126,7 +126,7 @@ class RetireUndo(unittest.TestCase):
         self.prepare_frontier()
         with patch.dict(os.environ,SHADOW_DATABASE_URL=os.environ['UNDO_BASE_SOURCE']):
             with patch.object(sys,'argv',['retire_undo.py','run','--base-key',self.key,
-                                         '--semantic','--apply','--batches','2','--prioritize-frontier']):
+                                         '--semantic','--apply','--prioritize-frontier']):
                 out=io.StringIO()
                 with contextlib.redirect_stdout(out): retire_undo.main()
         rows=[json.loads(line) for line in out.getvalue().splitlines()]
@@ -167,10 +167,25 @@ class RetireUndo(unittest.TestCase):
         self.assertEqual(first['reclaimed_bytes'],0)
         resumed=retire_undo.frontier_cursor(self.c,key)
         self.assertEqual(resumed,tiny)
+        # Stop on the young next page without returning to the earlier no-saving prefix.
+        self.c.execute('UPDATE shadow_v2.plans SET created_at=clock_timestamp() WHERE id=%s',(plan,))
+        waiting=retire_undo.retire(self.c,key,limit=1,semantic=True,apply=True,after_id=resumed)
+        self.assertTrue(waiting['priority_waiting_age'])
+        self.assertEqual(waiting['next_scan_id'],tiny)
+        self.assertEqual(retire_undo.frontier_cursor(self.c,key),tiny)
+        self.c.execute("UPDATE shadow_v2.plans SET created_at=clock_timestamp()-interval '8 days' WHERE id=%s",(plan,))
         second=retire_undo.retire(self.c,key,limit=1,semantic=True,apply=True,after_id=resumed)
         self.assertEqual(second['retired'],1)
         self.assertGreater(second['reclaimed_bytes'],0)
         self.assertEqual(self.c.execute('SELECT scan_id FROM shadow_v2.undo_retention').fetchone()[0],1000000)
+
+    def test_frontier_rejects_explicit_single_batch_before_connecting(self):
+        with patch.object(sys,'argv',['retire_undo.py','run','--base-key','unused',
+                                     '--batches','1','--prioritize-frontier']), patch.object(retire_undo.psycopg,'connect') as connect:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                retire_undo.main()
+            self.assertEqual(error.exception.code,2)
+            connect.assert_not_called()
 
     def test_frontier_no_hint_stops_after_empty_global_page(self):
         self.c.execute('UPDATE shadow_v2.undo_retention SET scan_id=1000000')
