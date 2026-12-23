@@ -62,4 +62,3 @@ timer if cleanup causes pressure or gains less headroom than ingestion consumes.
 Stopping this timer does not stop ingestion. Keep the registered recovery base
 and receipt while they support the replay floor. This timer does not enable
 general source-body retention or shrink database files.
-
