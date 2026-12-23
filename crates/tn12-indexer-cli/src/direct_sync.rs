@@ -84,6 +84,7 @@ impl PreparedDirect {
                 };
                 let fetch = async {
                     let mut source = ShadowSource::connect(&endpoint, &network).await?;
+                    source.use_retained_direct_inputs(pool.clone());
                     source
                         .direct_transaction_with_archive(
                             &rest,
