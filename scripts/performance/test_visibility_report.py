@@ -48,6 +48,17 @@ class VisibilityReportTests(unittest.TestCase):
         self.assertEqual(result["resolved_only_p95_ms"], 10)
         self.assertIsNone(result["p95_ms"])
 
+    def test_queue_sample_must_cover_late_unresolved_acceptance(self):
+        result = report([
+            {"kind": "queue", "at_ms": 0, "pending": 1, "oldest_age_ms": 10},
+            {"kind": "accepted", "txid": "visible", "at_ms": 1},
+            {"kind": "visible", "txid": "visible", "at_ms": 2, "verified": True},
+            {"kind": "queue", "at_ms": 3_600_000, "pending": 0, "oldest_age_ms": 0},
+            {"kind": "accepted", "txid": "late", "at_ms": 3_600_001},
+        ])
+        self.assertFalse(result["queue_endpoint_gate"])
+        self.assertEqual(result["unresolved"], ["late"])
+
 
 if __name__ == "__main__":
     unittest.main()

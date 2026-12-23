@@ -21,6 +21,75 @@ fn chain(count: u8) -> Vec<RestTransaction> {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn denied_window_processes_each_ordinal_before_probing_again(pool: PgPool) {
+    let mut bodies = chain(130);
+    for (index, body) in bodies.iter_mut().enumerate().skip(1) {
+        body.inputs[0].previous_outpoint_hash = format!("{:064x}", 1000 + index);
+    }
+    let (epoch, plan) = identity_plan(&pool, &bodies).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    assert_eq!(
+        writer
+            .apply_shadow_ingestion_window(epoch, plan, 1)
+            .await
+            .unwrap(),
+        (128, 0),
+        "missing parents must not cause 128 overlapping admission probes"
+    );
+    let cursor: i64 = sqlx::query_scalar("SELECT cursor FROM shadow_v2.plans WHERE id=$1")
+        .bind(plan)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cursor, 129);
+    assert_eq!(
+        PgPersister::new(pool.clone())
+            .apply_shadow_ingestion_window(epoch, plan, 129)
+            .await
+            .unwrap(),
+        (1, 0)
+    );
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.acceptance_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(receipts, 130);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn denied_window_failure_resumes_after_last_scalar_commit(pool: PgPool) {
+    let mut bodies = chain(5);
+    bodies[4].inputs[0].previous_outpoint_hash = "99".repeat(32);
+    let (epoch, plan) = identity_plan(&pool, &bodies).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    sqlx::raw_sql("CREATE FUNCTION shadow_v2.fail_test_step() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.phase='step' AND NEW.cursor=3 THEN RAISE EXCEPTION 'injected commit failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_test_step BEFORE INSERT ON shadow_v2.journal FOR EACH ROW EXECUTE FUNCTION shadow_v2.fail_test_step();")
+        .execute(&pool).await.unwrap();
+    assert!(writer
+        .apply_shadow_ingestion_window(epoch, plan, 1)
+        .await
+        .is_err());
+    let progress: (i64, i64) = sqlx::query_as("SELECT (SELECT cursor FROM shadow_v2.plans WHERE id=$1),(SELECT count(*) FROM shadow_v2.acceptance_events)")
+        .bind(plan).fetch_one(&pool).await.unwrap();
+    assert_eq!(progress, (2, 2));
+    sqlx::query("DROP TRIGGER fail_test_step ON shadow_v2.journal")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        PgPersister::new(pool.clone())
+            .apply_shadow_ingestion_window(epoch, plan, 2)
+            .await
+            .unwrap(),
+        (3, 0)
+    );
+    let progress: (i64, i64) = sqlx::query_as("SELECT (SELECT cursor FROM shadow_v2.plans WHERE id=$1),(SELECT count(*) FROM shadow_v2.acceptance_events)")
+        .bind(plan).fetch_one(&pool).await.unwrap();
+    assert_eq!(progress, (5, 5));
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn bounded_batches_resume_at_the_exact_next_ordinal(pool: PgPool) {
     let bodies = chain(130);
     let (epoch, plan) = identity_plan(&pool, &bodies).await;
