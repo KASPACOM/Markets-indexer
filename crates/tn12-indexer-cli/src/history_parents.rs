@@ -3,8 +3,15 @@ use super::*;
 use tn12_indexer_core::{authenticated_parent_body, RestTransaction};
 use tn12_indexer_crawl::RestClient;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Collection {
+    Complete,
+    More,
+    Missing(String),
+}
+
 pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str,
-    job: &(i64,i64,i64,String)) -> Result<bool> {
+    job: &(i64,i64,i64,String)) -> Result<Collection> {
     let raw: Value=sqlx::query_scalar("SELECT raw_transaction FROM indexer_deferred_decodes WHERE sequence=$1 AND status='pending'")
         .bind(job.2).fetch_one(pool).await?;
     let body: RestTransaction=serde_json::from_value(raw)?;
@@ -13,10 +20,10 @@ pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str
     let mut fetched=0;
     let mut seen=std::collections::BTreeSet::new();
     for (index,input) in body.inputs.iter().enumerate().skip(offset as usize) {
-        if fetched==2 {return Ok(true);}
+        if fetched==2 {return Ok(Collection::More);}
         let next=if index+1==body.inputs.len(){0}else{(index+1) as i32};
         let owned:bool=sqlx::query_scalar("SELECT shadow_v2.history_parent_cursor($1,$2,$3,$4)").bind(job.0).bind(job.1).bind(owner).bind(next).fetch_one(pool).await?;
-        if !owned {return Ok(false);}
+        if !owned {return Ok(Collection::Complete);}
 
         if !body.needs_input_identity(input) && !input.requires_covenant_identity() {continue;}
         let id=&input.previous_outpoint_hash;
@@ -37,21 +44,23 @@ pub async fn collect(pool: &PgPool, rest: &RestClient, source: &str, owner: &str
         }.await;
         let raw=match result {
             Ok(raw)=>raw,
-            Err(error) if RestClient::is_missing_transaction(&error)=>continue,
+            // Explicit source absence is distinct from a page/scheduling yield.
+            // Preserve the next-input cursor so recent jobs can keep collecting.
+            Err(error) if RestClient::is_missing_transaction(&error)=>return Ok(Collection::Missing(id.clone())),
             Err(error)=> {
                 // Retry the failed input, not its successor, under the same lease.
                 let owned:bool=sqlx::query_scalar("SELECT shadow_v2.history_parent_cursor($1,$2,$3,$4)")
                     .bind(job.0).bind(job.1).bind(owner).bind(index as i32).fetch_one(pool).await?;
-                if !owned {return Ok(false);}
+                if !owned {return Ok(Collection::Complete);}
                 return Err(error.context("history source_unavailable: parent fetch failed"));
             }
         };
         let saved:bool=sqlx::query_scalar("SELECT shadow_v2.history_store_parent($1,$2,$3,$4,$5,$6)")
             .bind(job.0).bind(job.1).bind(owner).bind(hex::decode(id)?).bind(raw).bind(source)
             .fetch_one(pool).await?;
-        if !saved {return Ok(false);}
+        if !saved {return Ok(Collection::Complete);}
     }
-    Ok(false)
+    Ok(Collection::Complete)
 }
 
 fn should_collect_parent(known:bool,id:&str,seen:&mut std::collections::BTreeSet<String>)->bool {
