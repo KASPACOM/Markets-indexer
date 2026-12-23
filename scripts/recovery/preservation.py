@@ -16,6 +16,7 @@ ID_KEYS = {'canonicalCovenantId', 'canonicalTokenId', 'tokenId', 'tokenIdHex',
            'utilityTokenId', 'rootId', 'wrapperId', 'marketId', 'covenantId',
            'covenantIdHex', 'token_id'}
 ID_ARRAY_KEYS = {'supportedMarketIds', 'covenantIds', 'canonicalTokenIds'}
+BACKEND_FILE_LIMIT = 256 * 1024 * 1024
 OUTPUT_FIELDS = ('covenantId', 'amount', 'scriptPublicKey', 'address', 'status', 'state')
 
 
@@ -191,8 +192,8 @@ def main():
         sources.append({'source': name, 'rows': [json.loads(line) for line in raw.splitlines() if line]})
         evidence.append({'source': name, 'file': Path(file).name, 'bytes': len(raw),
                          'sha256': hashlib.sha256(raw).hexdigest()})
-    if Path(args.backend).stat().st_size > 128 * 1024 * 1024:
-        raise ValueError('backend exceeds 128 MiB inventory budget')
+    if Path(args.backend).stat().st_size > BACKEND_FILE_LIMIT:
+        raise ValueError('backend exceeds 256 MiB inventory budget')
     raw = Path(args.backend).read_bytes()
     result = inventory(sources, json.loads(raw))
     result['evidenceFiles'] = evidence + [{'source': 'backend', 'file': Path(args.backend).name,
