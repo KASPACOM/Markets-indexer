@@ -40,6 +40,7 @@ class RetireUndo(unittest.TestCase):
             self.c.execute('SELECT shadow_v2.fence(%s,%s)',(self.epoch,self.plan))
             self.c.execute('INSERT INTO blocks VALUES(%s,20,1000,true)',(test_worker_split.H1,))
             value='x'*100 if self._testMethodName=='test_multiple_batches_for_one_cursor_charge_pin_once' else 'semantic retained'
+            if self._testMethodName.startswith('test_frontier_'): value='x'*256
             self.c.execute('INSERT INTO fixture VALUES(1,%s)',(value,))
             if self._testMethodName=='test_worker_deadline_stops_between_committed_batches':
                 self.c.execute("INSERT INTO fixture SELECT n,repeat('x',100) FROM generate_series(2,300) n")
@@ -69,6 +70,155 @@ class RetireUndo(unittest.TestCase):
         self.key=retire_undo.register(self.c,self.base,self.receipt)
 
     def run_retirement(self): return retire_undo.retire(self.c,self.key,apply=True)
+
+    def prepare_frontier(self):
+        # Block-only cleanup establishes a floor, leaving semantic rows behind.
+        self.assertEqual(self.run_retirement()['retired'],1)
+        self.c.execute('UPDATE shadow_v2.undo_retention SET scan_id=1000000')
+        return retire_undo.frontier_cursor(self.c,self.key)
+
+    def test_frontier_reclaims_at_full_budget_without_moving_global_scan(self):
+        cursor=self.prepare_frontier()
+        epoch=self.c.execute("SELECT shadow_v2.acquire('active')").fetchone()[0]
+        plan=self.c.execute("SELECT shadow_v2.begin_canonical(%s,%s,%s,21,'[]')",
+                            (epoch,test_worker_split.H1,bytes([3])*32)).fetchone()[0]
+        before=self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone()[0]
+        self.c.execute('UPDATE shadow_v2.control SET max_retained_bytes=retained_bytes')
+        result=retire_undo.retire(self.c,self.key,semantic=True,apply=True,after_id=cursor)
+        self.assertEqual(result['retired'],1)
+        self.assertEqual(result['scan_source'],'frontier')
+        self.assertEqual(self.c.execute('SELECT scan_id FROM shadow_v2.undo_retention').fetchone()[0],1000000)
+        self.assertEqual(self.c.execute('SELECT active_plan,epoch,retained_bytes FROM shadow_v2.control').fetchone(),
+                         (plan,epoch,before-result['reclaimed_bytes']))
+        self.assertEqual(self.c.execute('SELECT value FROM fixture WHERE id=1').fetchone()[0],'x'*256)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.semantic_evidence_pins').fetchone()[0],1)
+
+    def test_frontier_dry_run_changes_nothing(self):
+        cursor=self.prepare_frontier()
+        before=self.c.execute('SELECT * FROM shadow_v2.undo_retention').fetchall()
+        budget=self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone()
+        result=retire_undo.retire(self.c,self.key,semantic=True,after_id=cursor)
+        self.assertEqual(result['eligible'],1)
+        self.assertEqual(result['retired'],0)
+        self.assertEqual(self.c.execute('SELECT * FROM shadow_v2.undo_retention').fetchall(),before)
+        self.assertEqual(self.c.execute('SELECT retained_bytes FROM shadow_v2.control').fetchone(),budget)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.semantic_evidence_pins').fetchone()[0],0)
+
+    def test_frontier_does_not_bypass_missing_bank(self):
+        cursor=self.prepare_frontier()
+        self.c.execute("DELETE FROM shadow_v2.bank_progress WHERE bank='b'")
+        result=retire_undo.retire(self.c,self.key,semantic=True,apply=True,after_id=cursor)
+        self.assertEqual(result['retired'],0)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.undo').fetchone()[0],1)
+        self.assertEqual(self.c.execute('SELECT scan_id FROM shadow_v2.undo_retention').fetchone()[0],1000000)
+
+    def test_frontier_empty_plan_starts_after_completion_end(self):
+        cursor=self.prepare_frontier()
+        retire_undo.retire(self.c,self.key,semantic=True,apply=True,after_id=cursor)
+        end=self.c.execute('SELECT undo_end FROM shadow_v2.completions WHERE sequence=%s',(self.seq,)).fetchone()[0]
+        self.c.execute("DELETE FROM shadow_v2.worker_watermarks WHERE worker LIKE 'undo_retention_frontier:%'")
+        self.assertEqual(retire_undo.frontier_cursor(self.c,self.key),end)
+
+    def test_frontier_without_retirement_floor_has_no_hint(self):
+        self.assertIsNone(retire_undo.frontier_cursor(self.c,self.key))
+
+    def test_frontier_cli_preserves_global_sweep_and_uses_priority_page(self):
+        self.prepare_frontier()
+        with patch.dict(os.environ,SHADOW_DATABASE_URL=os.environ['UNDO_BASE_SOURCE']):
+            with patch.object(sys,'argv',['retire_undo.py','run','--base-key',self.key,
+                                         '--semantic','--apply','--batches','2','--prioritize-frontier']):
+                out=io.StringIO()
+                with contextlib.redirect_stdout(out): retire_undo.main()
+        rows=[json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([r['scan_source'] for r in rows],['global','frontier'])
+        self.assertEqual(rows[1]['retired'],1)
+        # The empty global page wrapped normally; priority did not overwrite it.
+        self.assertEqual(self.c.execute('SELECT scan_id FROM shadow_v2.undo_retention').fetchone()[0],0)
+
+    def test_frontier_no_savings_progress_survives_next_invocation(self):
+        # One tiny row costs more than its relevance pin. A later large row must
+        # remain reachable on the next invocation even though the floor is unchanged.
+        cursor=self.prepare_frontier()
+        # Test-only extra rows, with normal guard accounting under a new active plan.
+        epoch=self.c.execute("SELECT shadow_v2.acquire('large')").fetchone()[0]
+        plan=self.c.execute("SELECT shadow_v2.begin_canonical(%s,%s,%s,21,%s)",
+                            (epoch,test_worker_split.H1,bytes([3])*32,Jsonb([{'kind':'apply','evidence':{}}]))).fetchone()[0]
+        with self.c.transaction():
+            self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            self.c.execute('INSERT INTO tiny_fixture VALUES(9)')
+            self.c.execute("INSERT INTO fixture VALUES(9,repeat('y',1024))")
+            self.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(epoch,plan))
+        self.fixture.finish(epoch,plan)
+        self.c.execute("UPDATE shadow_v2.plans SET created_at=clock_timestamp()-interval '8 days' WHERE id=%s",(plan,))
+        with self.c.transaction():
+            self.c.execute('SET LOCAL session_replication_role=replica')
+            self.c.execute("UPDATE shadow_v2.completions SET completed_at=clock_timestamp()-interval '8 days' WHERE plan_id=%s",(plan,))
+        # Build/restore/register the new verified base; do not forge qualification.
+        self.base=Path(self.temp.name)/'base2';self.receipt=Path(self.temp.name)/'receipt2.json'
+        self.fixture.admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(self.target)))
+        self.fixture.admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8'").format(sql.Identifier(self.target)))
+        self.c.execute('UPDATE shadow_v2.bank_progress SET sequence=x.sequence,revision=x.revision,checkpoint_hash=x.target_hash,reorg_epoch=x.reorg_epoch FROM shadow_v2.completions x WHERE x.plan_id=%s',(plan,))
+        m=split_snapshot.backup(argparse.Namespace(source_env='UNDO_BASE_SOURCE',output=str(self.base),decoder_revision='fixture'))
+        split_snapshot.restore(argparse.Namespace(target_env='UNDO_BASE_TARGET',input=str(self.base),decoder_revision='fixture',instance_id=m['state']['identity']['instance_id'],receipt=str(self.receipt)))
+        key=retire_undo.register(self.c,self.base,self.receipt)
+        tiny=self.c.execute("SELECT id FROM shadow_v2.undo WHERE plan_id=%s AND table_name='tiny_fixture'",(plan,)).fetchone()[0]
+        first=retire_undo.retire(self.c,key,limit=1,semantic=True,apply=True,after_id=tiny-1)
+        self.assertEqual(first['skip_reason'],'pin_charge_exceeds_savings')
+        self.assertEqual(first['reclaimed_bytes'],0)
+        resumed=retire_undo.frontier_cursor(self.c,key)
+        self.assertEqual(resumed,tiny)
+        second=retire_undo.retire(self.c,key,limit=1,semantic=True,apply=True,after_id=resumed)
+        self.assertEqual(second['retired'],1)
+        self.assertGreater(second['reclaimed_bytes'],0)
+        self.assertEqual(self.c.execute('SELECT scan_id FROM shadow_v2.undo_retention').fetchone()[0],1000000)
+
+    def test_frontier_no_hint_stops_after_empty_global_page(self):
+        self.c.execute('UPDATE shadow_v2.undo_retention SET scan_id=1000000')
+        with patch.dict(os.environ,SHADOW_DATABASE_URL=os.environ['UNDO_BASE_SOURCE']):
+            with patch.object(sys,'argv',['retire_undo.py','run','--base-key',self.key,
+                                         '--apply','--batches','64','--prioritize-frontier']):
+                out=io.StringIO()
+                with contextlib.redirect_stdout(out): retire_undo.main()
+        self.assertEqual(len(out.getvalue().splitlines()),1)
+
+    def test_frontier_hint_timeout_does_not_stop_global_retirement(self):
+        with patch.dict(os.environ,SHADOW_DATABASE_URL=os.environ['UNDO_BASE_SOURCE']):
+            with patch.object(sys,'argv',['retire_undo.py','run','--base-key',self.key,
+                                         '--apply','--batches','2','--prioritize-frontier']):
+                out=io.StringIO()
+                with patch.object(retire_undo,'frontier_cursor',side_effect=psycopg.errors.QueryCanceled('hint timeout')):
+                    with contextlib.redirect_stdout(out): retire_undo.main()
+        rows=[json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(rows[0]['status'],'priority_unavailable')
+        self.assertEqual(rows[1]['scan_source'],'global')
+        self.assertEqual(rows[1]['retired'],1)
+
+    def test_frontier_deadline_stops_between_alternating_committed_pages(self):
+        self.prepare_frontier()
+        argv=['retire_undo.py','run','--base-key',self.key,'--semantic','--apply',
+              '--batches','64','--prioritize-frontier']
+        with patch.object(sys,'argv',argv), patch.dict(os.environ,SHADOW_DATABASE_URL=os.environ['UNDO_BASE_SOURCE']):
+            out=io.StringIO()
+            with contextlib.redirect_stdout(out), patch('retire_undo.time.monotonic',side_effect=[0,0,0,11]):
+                retire_undo.main()
+        rows=[json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([r['scan_source'] for r in rows],['global','frontier'])
+        self.assertEqual(rows[1]['retired'],1)
+
+    def test_frontier_pauses_at_young_page_without_skipping_global_sweep(self):
+        cursor=self.prepare_frontier()
+        self.c.execute('UPDATE shadow_v2.plans SET created_at=clock_timestamp() WHERE id=%s',(self.plan,))
+        result=retire_undo.retire(self.c,self.key,semantic=True,apply=True,after_id=cursor)
+        self.assertEqual(result['retired'],0)
+        self.assertTrue(result['priority_waiting_age'])
+        self.assertEqual(result['next_scan_id'],0)
+        self.assertEqual(self.c.execute('SELECT scan_id FROM shadow_v2.undo_retention').fetchone()[0],1000000)
+        self.assertEqual(retire_undo.frontier_cursor(self.c,self.key),cursor)
+        # Once the same page ages, the priority lane revisits and retires it.
+        self.c.execute("UPDATE shadow_v2.plans SET created_at=clock_timestamp()-interval '8 days' WHERE id=%s",(self.plan,))
+        result=retire_undo.retire(self.c,self.key,semantic=True,apply=True,
+                                 after_id=retire_undo.frontier_cursor(self.c,self.key))
+        self.assertEqual(result['retired'],1)
 
     def test_completed_block_undo_reclaims_at_full_budget_with_active_plan(self):
         epoch=self.c.execute("SELECT shadow_v2.acquire('active')").fetchone()[0]
