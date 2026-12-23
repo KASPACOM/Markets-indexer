@@ -56,6 +56,7 @@ class RetireUndo(unittest.TestCase):
             self.c.execute("UPDATE shadow_v2.completions SET completed_at=clock_timestamp()-interval '8 days'")
         self.seq=self.c.execute('SELECT sequence FROM shadow_v2.completions WHERE plan_id=%s',(self.plan,)).fetchone()[0]
         self.c.execute('UPDATE shadow_v2.bank_progress SET sequence=x.sequence,revision=x.revision,checkpoint_hash=x.target_hash,reorg_epoch=x.reorg_epoch FROM shadow_v2.completions x WHERE x.plan_id=%s',(self.plan,))
+        self.c.execute(Path(__file__).with_name('undo_retention_index.sql').read_text())
         self.c.execute(Path(__file__).with_name('undo_retention.sql').read_text())
         self.target='undo_restore_'+uuid.uuid4().hex
         self.fixture.admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8'").format(sql.Identifier(self.target)))
@@ -99,6 +100,14 @@ class RetireUndo(unittest.TestCase):
         result=self.run_retirement()
         self.assertEqual(result['retired'],1)
         self.assertEqual(self.c.execute("SELECT count(*) FROM shadow_v2.undo WHERE table_name='fixture'").fetchone()[0],257)
+
+    def test_installer_rejects_missing_index_and_accepts_concurrent_build(self):
+        self.c.execute('DROP INDEX shadow_v2.undo_retirement_maturity')
+        with self.assertRaisesRegex(psycopg.Error,'outside a transaction first'):
+            self.c.execute(Path(__file__).with_name('undo_retention.sql').read_text())
+        self.c.execute(Path(__file__).with_name('undo_retention_index.sql').read_text())
+        self.c.execute(Path(__file__).with_name('undo_retention.sql').read_text())
+        self.assertEqual(self.run_retirement()['retired'],1)
 
     def test_missing_or_lagging_bank_prevents_retirement(self):
         self.c.execute("UPDATE shadow_v2.bank_progress SET sequence=0 WHERE bank='b'")
@@ -204,6 +213,7 @@ class RetireUndo(unittest.TestCase):
         self.addCleanup(cleanup_role)
         self.c.execute(sql.SQL('GRANT USAGE ON SCHEMA shadow_v2 TO {}').format(sql.Identifier(role)))
         self.c.execute(sql.SQL('GRANT SELECT ON shadow_v2.control TO {}').format(sql.Identifier(role)))
+        self.c.execute(Path(__file__).with_name('undo_retention_index.sql').read_text())
         self.c.execute(Path(__file__).with_name('undo_retention.sql').read_text())
         with self.c.transaction():
             self.c.execute(sql.SQL('SET LOCAL ROLE {}').format(sql.Identifier(role)))
@@ -221,6 +231,7 @@ class RetireUndo(unittest.TestCase):
         self.c.execute(sql.SQL('GRANT USAGE ON SCHEMA shadow_v2 TO {}').format(sql.Identifier(role)))
         self.c.execute(sql.SQL('GRANT SELECT ON shadow_v2.control TO {}').format(sql.Identifier(role)))
         self.c.execute(sql.SQL('GRANT SELECT,UPDATE ON shadow_v2.bank_progress TO {}').format(sql.Identifier(role)))
+        self.c.execute(Path(__file__).with_name('undo_retention_index.sql').read_text())
         self.c.execute(Path(__file__).with_name('undo_retention.sql').read_text())
         self.run_retirement()
         with self.c.transaction():
@@ -397,6 +408,7 @@ class SemanticBankReplay(unittest.TestCase):
         with fixture.c.transaction():
             fixture.c.execute('SET LOCAL session_replication_role=replica')
             fixture.c.execute("UPDATE shadow_v2.completions SET completed_at=clock_timestamp()-interval '8 days' WHERE sequence=1")
+        fixture.c.execute(Path(__file__).with_name('undo_retention_index.sql').read_text())
         fixture.c.execute(Path(__file__).with_name('undo_retention.sql').read_text())
         temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
         base=Path(temp.name)/'base';receipt=Path(temp.name)/'receipt.json'
