@@ -132,7 +132,10 @@ mod direct_tests {
                 let is_parent = parent_txid
                     .as_ref()
                     .is_some_and(|id| request.starts_with(&format!("GET /transactions/{id}?")));
-                let (status, content) = if is_parent {
+                // Public REST implementations can reject unknown parameters.
+                let (status, content) = if request.contains("source_observation=") {
+                    (400, "Unknown query parameter: source_observation".to_owned())
+                } else if is_parent {
                     (
                         parent_status,
                         serde_json::json!({"transaction_id":parent_txid,"is_accepted":false})
@@ -142,7 +145,9 @@ mod direct_tests {
                     (200, locator.clone())
                 };
                 let response=format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",content.len(),content);
-                let response = crate::source_observation::fresh_test_response(response);
+                // A cached locator is only a hint. Every test still requires
+                // independent current node acceptance and canonical membership.
+                let response = response.replacen("\r\n", "\r\nAge: 3600\r\nCF-Cache-Status: HIT\r\n", 1);
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
