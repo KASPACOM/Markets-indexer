@@ -879,3 +879,97 @@ async fn split_interrupted_token_reorg_preserves_holder_balances(pool: PgPool) {
     .unwrap();
     interrupted_replacement(pool, token.into_iter().take(4).collect(), false, true).await;
 }
+
+async fn retained_input_admission(pool: PgPool, split: bool) {
+    if split { setup_split(&pool).await; } else { setup(&pool).await; }
+    let writer = PgPersister::for_wrpc(pool.clone(), "testnet-10").unwrap();
+    let bodies = lineage();
+    let (epoch,plan) = writer.admit_shadow_direct("seed",&bodies[0],&anchor(&bodies[0])).await.unwrap();
+    finish(&pool,epoch,plan).await;
+    let mut child = bodies[1].clone();
+    let mut proofs = Vec::new();
+    for input in &mut child.inputs {
+        let proof: Option<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object('txid',encode(txid,'hex'),'vout',vout, \
+             'created_block',encode(created_block,'hex'),'covenant_id',encode(covenant_id,'hex'), \
+             'amount',amount_sompi,'script',encode(script_pubkey,'hex'),'address',address) \
+             FROM covenant_utxos WHERE txid=$1 AND vout=$2 AND status='active'",
+        ).bind(hex::decode(&input.previous_outpoint_hash).unwrap())
+            .bind(input.previous_outpoint_index.parse::<i32>().unwrap()).fetch_optional(&pool).await.unwrap();
+        if let Some(proof) = proof {
+            input.previous_outpoint_amount = proof["amount"].as_u64();
+            input.previous_outpoint_script = proof["script"].as_str().map(str::to_owned);
+            input.previous_outpoint_address = proof["address"].as_str().map(str::to_owned);
+            proofs.push(proof);
+        }
+    }
+    assert!(!proofs.is_empty());
+    let mut evidence = anchor(&child);
+    evidence["direct_stored_prevouts"] = json!(proofs);
+    let before = domain_state(&pool).await;
+    let mut bad = Vec::new();
+    for key in ["covenant_id","created_block","txid"] {
+        let mut changed = evidence.clone();
+        changed["direct_stored_prevouts"][0][key] = json!("fe".repeat(32));
+        bad.push(changed);
+    }
+    let mut changed = evidence.clone();
+    changed["direct_stored_prevouts"][0]["amount"] = json!(proofs[0]["amount"].as_u64().unwrap()+1);
+    bad.push(changed);
+    let mut changed = evidence.clone();
+    changed["direct_stored_prevouts"].as_array_mut().unwrap().push(proofs[0].clone());
+    bad.push(changed);
+    for bad_anchor in bad {
+        let error = writer.admit_shadow_direct("bad-hint",&child,&bad_anchor).await.unwrap_err();
+        assert!(format!("{error:#}").contains("retained"),"{error:#}");
+        assert_eq!(before,domain_state(&pool).await);
+        let active: Option<i64> = sqlx::query_scalar("SELECT active_plan FROM shadow_v2.control")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(active,None,"bad hints must not strand a plan");
+    }
+    // Simulate state changing after preparation. These are isolated fixtures;
+    // production mutation always uses the normal fence and journal.
+    for change in [
+        "UPDATE covenant_utxos SET status='spent',spent_block=created_block,spent_by_txid=txid",
+        "UPDATE blocks SET is_chain_block=false",
+        "UPDATE covenant_utxos SET amount_sompi=amount_sompi+1",
+    ] {
+        let mut fixture = pool.begin().await.unwrap();
+        sqlx::raw_sql("SET LOCAL session_replication_role=replica").execute(&mut *fixture).await.unwrap();
+        sqlx::raw_sql(change).execute(&mut *fixture).await.unwrap();
+        fixture.commit().await.unwrap();
+        let stale_state = domain_state(&pool).await;
+        let error = writer.admit_shadow_direct("stale-hint",&child,&evidence).await.unwrap_err();
+        assert!(format!("{error:#}").contains("changed since preparation"),"{error:#}");
+        assert_eq!(stale_state,domain_state(&pool).await);
+        let active: Option<i64> = sqlx::query_scalar("SELECT active_plan FROM shadow_v2.control")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(active,None);
+        let mut restore = pool.begin().await.unwrap();
+        sqlx::raw_sql("SET LOCAL session_replication_role=replica").execute(&mut *restore).await.unwrap();
+        sqlx::raw_sql("UPDATE covenant_utxos SET status='active',spent_block=NULL,spent_by_txid=NULL; UPDATE blocks SET is_chain_block=true")
+            .execute(&mut *restore).await.unwrap();
+        if change.contains("amount_sompi") {
+            sqlx::raw_sql("UPDATE covenant_utxos SET amount_sompi=amount_sompi-1").execute(&mut *restore).await.unwrap();
+        }
+        restore.commit().await.unwrap();
+    }
+    assert_eq!(before,domain_state(&pool).await);
+    let (epoch,plan) = writer.admit_shadow_direct("valid-hint",&child,&evidence).await.unwrap();
+    finish(&pool,epoch,plan).await;
+    let spent: i64 = sqlx::query_scalar("SELECT count(*) FROM covenant_utxos WHERE spent_by_txid=$1")
+        .bind(hex::decode(&child.transaction_id).unwrap()).fetch_one(&pool).await.unwrap();
+    assert!(spent>0,"valid retained inputs must support actual direct effects");
+    let checkpoint: i64 = sqlx::query_scalar("SELECT checkpoint_score FROM shadow_v2.control").fetch_one(&pool).await.unwrap();
+    assert_eq!(checkpoint,0,"retained inputs must not skip historical catch-up");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn direct_stored_prevouts_are_rechecked_before_any_effect(pool: PgPool) {
+    retained_input_admission(pool,false).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn split_direct_stored_prevouts_are_rechecked_before_any_effect(pool: PgPool) {
+    retained_input_admission(pool,true).await;
+}
