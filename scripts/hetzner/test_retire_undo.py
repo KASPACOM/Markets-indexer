@@ -84,6 +84,22 @@ class RetireUndo(unittest.TestCase):
         self.assertEqual(self.c.execute('SELECT count(*) FROM blocks').fetchone()[0],1)
         self.assertEqual(self.c.execute('SELECT count(*) FROM shadow_v2.undo_retirement_batches').fetchone()[0],1)
 
+    def test_scan_wraps_at_mature_horizon_without_scanning_recent_tail(self):
+        # The old scanner walks every newer retained row before returning to
+        # old reclaimable rows. Start beyond the mature completion's horizon.
+        old_end=self.c.execute('SELECT undo_end FROM shadow_v2.completions WHERE sequence=%s',(self.seq,)).fetchone()[0]
+        epoch=self.c.execute("SELECT shadow_v2.acquire('recent')").fetchone()[0]
+        plan=self.c.execute("SELECT shadow_v2.begin_canonical(%s,%s,%s,21,%s)",(epoch,test_worker_split.H1,test_worker_split.H1,Jsonb([{'kind':'apply','evidence':{}}]))).fetchone()[0]
+        with self.c.transaction():
+            self.c.execute('SELECT shadow_v2.fence(%s,%s)',(epoch,plan))
+            self.c.execute("INSERT INTO fixture SELECT n,'recent' FROM generate_series(2,257)n")
+            self.c.execute('SELECT shadow_v2.finish_step(%s,%s,0)',(epoch,plan))
+        self.fixture.finish(epoch,plan)
+        self.c.execute('UPDATE shadow_v2.undo_retention SET scan_id=%s',(old_end+1,))
+        result=self.run_retirement()
+        self.assertEqual(result['retired'],1)
+        self.assertEqual(self.c.execute("SELECT count(*) FROM shadow_v2.undo WHERE table_name='fixture'").fetchone()[0],257)
+
     def test_missing_or_lagging_bank_prevents_retirement(self):
         self.c.execute("UPDATE shadow_v2.bank_progress SET sequence=0 WHERE bank='b'")
         self.assertEqual(self.run_retirement()['retired'],0)
