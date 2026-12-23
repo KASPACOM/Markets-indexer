@@ -150,12 +150,15 @@ impl IndexerEngine {
             self.template_by_script_hash.get(&script_hash).copied();
         let mut entrypoint = None;
 
+        let protocol_hints = tn12_indexer_decoder::protocol_identifier::read_protocol_identifier(
+            tx.payload.as_deref().unwrap_or_default(),
+        ).unwrap_or_default();
         if let Some(reveal) = reveal_bytes.as_ref() {
             self.reveal_scripts
                 .insert(tn12_indexer_core::blake2b_256(reveal), reveal.clone());
 
             if resolved_template.is_none() {
-                if let Some(decoder) = self.decoders.find_for_reveal(reveal) {
+                if let Some(decoder) = self.decoders.find_for_reveal_with_protocols(reveal, &protocol_hints) {
                     let name: &'static str = decoder.name();
                     self.template_by_script_hash.insert(script_hash, name);
                     if let Ok(args) = decoder.decode_constructor(reveal) {
@@ -165,7 +168,7 @@ impl IndexerEngine {
                 }
             }
 
-            if let Some(decoder) = self.decoders.find_for_reveal(reveal) {
+            if let Some(decoder) = self.decoders.find_for_reveal_with_protocols(reveal, &protocol_hints) {
                 entrypoint = decoder.decode_action(&sig_script);
             }
         }
