@@ -13,6 +13,7 @@ import re
 import resource
 import subprocess
 import time
+from preservation import BACKEND_FILE_LIMIT, ID_ARRAY_KEYS, ID_KEYS, write_private
 
 DATABASES = ('markets_v2', 'markets_serving_a', 'markets_serving_b')
 HOST = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')
@@ -54,7 +55,7 @@ SELECT jsonb_build_object('kind','serving','data',to_jsonb(t)) FROM shadow_v2.se
 SELECT jsonb_build_object('kind','identity','data',to_jsonb(t)) FROM shadow_v2.identity t;
 """
 
-BACKEND = r'''
+BACKEND = 'const identityFields=' + json.dumps({key: 1 for key in sorted(ID_KEYS | ID_ARRAY_KEYS)}) + ';\n' + r'''
 const {MongoClient,BSON}=require('mongodb');
 (async()=>{
  const client=new MongoClient(process.env.MONGO_URI,{serverSelectionTimeoutMS:10000,socketTimeoutMS:30000});
@@ -64,7 +65,7 @@ const {MongoClient,BSON}=require('mongodb');
   const names=(await db.listCollections({},{nameOnly:true}).toArray()).map(x=>x.name).filter(n=>
    /^(fee_ticket_roots|wrapper_lifecycle_jobs|wrapper_market_overrides|kcom_campaign_drafts|kcom_vesting_positions|snapshot_migrations|snapshot_migration_governance_|kcc20_fee_wrapper_deploy_intents|wallet_operation_submissions|app_kcc20_token_actions|app_kcc20_fee_ticket_actions|dev_reset_archive_manifest)/.test(n)).sort();
   const collections={},counts={},deferredCollections={}; let bytes=0;
-  const boundedFields={_id:1,key:1,rootId:1,rootOwner:1,utilityTokenId:1,utilityTokenAmount:1,
+  const boundedFields={...identityFields,_id:1,key:1,rootId:1,rootOwner:1,utilityTokenId:1,utilityTokenAmount:1,
    discountBps:1,enabled:1,supportedMarketIds:1,canonicalCovenantId:1,canonicalTokenId:1,
    wrapperId:1,marketId:1,wrapperAddress:1,status:1,'feeSetup.status':1,
    'feeSetup.transactions.step':1,'feeSetup.transactions.txid':1,
@@ -79,7 +80,7 @@ const {MongoClient,BSON}=require('mongodb');
     deferredCollections[name]='Full historical collection retained in source; requires the full backend backup';continue;
    }
    const archived=name.includes('__pre_hetzner_');
-   const projection=archived?{_id:1,canonicalCovenantId:1,canonicalTokenId:1,wrapperId:1,marketId:1,
+   const projection=archived?{...identityFields,_id:1,canonicalCovenantId:1,canonicalTokenId:1,wrapperId:1,marketId:1,
     wrapperAddress:1,status:1,txidHex:1,wrapperDeployTxidHex:1,slug:1,network:1,state:1,
     sourceTicker:1,targetTicker:1,createdAt:1,updatedAt:1}:boundedFields;
    if(archived)deferredCollections[name]='Only identity references captured; full archived documents require backup';
@@ -187,7 +188,7 @@ def main():
         capture(ssh + [command], file, query)
         seal_jsonl(file)
     capture(['kubectl', '--context', 'dev', '-n', 'kaspa', 'exec', 'deploy/kcc20-backend', '--',
-             'node', '-e', BACKEND], root / 'backend.json', timeout=300, maximum=256*1024*1024)
+             'node', '-e', BACKEND], root / 'backend.json', timeout=300, maximum=BACKEND_FILE_LIMIT)
     capture(ssh + ['python3 -'], root / 'runtime.json', RUNTIME, timeout=30)
     files = []
     for path in sorted(root.iterdir()):
@@ -198,7 +199,6 @@ def main():
             for block in iter(lambda: stream.read(1024*1024), b''):
                 digest.update(block)
         files.append({'file': path.name, 'bytes': path.stat().st_size, 'sha256': digest.hexdigest()})
-    from preservation import write_private
     write_private(root / 'capture.json', {'format': 'tn10-preservation-capture/1', 'startedAtUnix': started,
                   'finishedAtUnix': time.time(), 'atomicAcrossSources': False,
                   'liveImportAllowed': False, 'files': files})
