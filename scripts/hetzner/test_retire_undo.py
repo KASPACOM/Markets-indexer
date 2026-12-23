@@ -211,7 +211,7 @@ class RetireUndo(unittest.TestCase):
         result=retire_undo.retire(self.c,self.key,semantic=True,apply=True,after_id=cursor)
         self.assertEqual(result['retired'],0)
         self.assertTrue(result['priority_waiting_age'])
-        self.assertEqual(result['next_scan_id'],0)
+        self.assertEqual(result['next_scan_id'],cursor)
         self.assertEqual(self.c.execute('SELECT scan_id FROM shadow_v2.undo_retention').fetchone()[0],1000000)
         self.assertEqual(retire_undo.frontier_cursor(self.c,self.key),cursor)
         # Once the same page ages, the priority lane revisits and retires it.
