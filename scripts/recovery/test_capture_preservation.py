@@ -42,9 +42,47 @@ class CaptureTests(unittest.TestCase):
     def test_unidentified_jsonl_cannot_be_sealed(self):
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / 'source.jsonl'
-            target.write_text('{"kind":"output"}\n')
-            with self.assertRaises(ValueError):
+            target.write_text('{"kind":"output"}\n{"kind":"counts"}\n')
+            with self.assertRaisesRegex(ValueError, 'missing observation header'):
                 capture.seal_jsonl(target)
+
+    def test_archived_fee_ticket_projection_retains_candidate_identities(self):
+        document = {'rootId': '44' * 32, 'utilityTokenId': '55' * 32,
+                    'supportedMarketIds': ['66' * 32], 'signedBody': 'omitted'}
+        harness = r'''
+const vm=require('node:vm');
+const input=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+const name='fee_ticket_roots__pre_hetzner_fixture';
+const db={databaseName:'fixture',listCollections:()=>({toArray:async()=>[{name}]}),
+ collection:()=>({estimatedDocumentCount:async()=>1,find:(_, {projection})=>{
+  const document=Object.fromEntries(Object.entries(input.document).filter(([key])=>projection[key]===1));
+  return {sort(){return this},batchSize(){return this},maxTimeMS(){return this},
+   async close(){},async *[Symbol.asyncIterator](){yield document}};
+ }})};
+class MongoClient{async connect(){} db(){return db} async close(){}}
+vm.runInNewContext(input.script,{
+ require:name=>{if(name!=='mongodb')throw Error('unexpected module');return {MongoClient,BSON:{EJSON:{serialize:x=>x}}}},
+ process:{env:{},stdout:process.stdout,exit:code=>{process.exitCode=code}},
+ Buffer,console:{error:()=>{}}
+});
+'''
+        result = subprocess.run(['node', '-e', harness], input=json.dumps(
+            {'script': capture.BACKEND, 'document': document}), text=True,
+            capture_output=True, check=True, timeout=10)
+        backend = json.loads(result.stdout)
+        archived = backend['collections']['fee_ticket_roots__pre_hetzner_fixture'][0]
+        self.assertNotIn('signedBody', archived)
+        for field in ('rootId', 'utilityTokenId', 'supportedMarketIds'):
+            self.assertEqual(archived[field], document[field])
+        from preservation import inventory
+        source = {'source': 'canonical', 'rows': [
+            {'kind': 'observation', 'data': {'database': 'canonical',
+             'observedAt': '2026-12-23T00:00:00Z', 'repeatableRead': True}},
+            {'kind': 'counts', 'data': {'activeOutputs': 0, 'tokenSummaries': 0, 'openOrders': 0}},
+            {'kind': 'complete', 'data': {'rows': 1}}]}
+        merged = inventory([source], backend)
+        self.assertEqual({a['covenantId'] for a in merged['assets']},
+                         {'44' * 32, '55' * 32, '66' * 32})
 
     def test_runtime_capture_records_removed_frozen_containers(self):
         def fake_run(args, **kwargs):

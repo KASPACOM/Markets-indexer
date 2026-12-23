@@ -1,8 +1,14 @@
 import copy
+import contextlib
 import importlib.util
+import io
+import json
 import pathlib
+import sys
 import tempfile
+import types
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location('preservation', pathlib.Path(__file__).with_name('preservation.py'))
 preservation = importlib.util.module_from_spec(SPEC)
@@ -109,6 +115,37 @@ class PreservationTests(unittest.TestCase):
         for rows in [[], [output()], [{'kind': 'observation', 'data': {}}]]:
             with self.assertRaises(ValueError):
                 preservation.inventory([{'source': 'canonical', 'rows': rows}], {'collections': {}})
+
+    def test_framed_source_requires_complete_repeatable_read_provenance(self):
+        for field in ('database', 'observedAt', 'repeatableRead'):
+            with self.subTest(field=field):
+                framed = source([])
+                del framed['rows'][0]['data'][field]
+                with self.assertRaisesRegex(ValueError, 'dated repeatable-read provenance'):
+                    preservation.inventory([framed], {'collections': {}})
+        framed = source([])
+        framed['rows'][0]['data']['repeatableRead'] = False
+        with self.assertRaisesRegex(ValueError, 'dated repeatable-read provenance'):
+            preservation.inventory([framed], {'collections': {}})
+
+    def test_backend_envelope_above_document_budget_can_be_merged(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            database, backend, target = root / 'source.jsonl', root / 'backend.json', root / 'manifest.json'
+            database.write_text(''.join(json.dumps(row) + '\n' for row in source([])['rows']))
+            backend.write_text(json.dumps({'collections': {}}))
+            real_stat = pathlib.Path.stat
+            def observed_size(path, **kwargs):
+                # The producer permits 128 MiB of documents plus envelope data.
+                # Simulate the size without allocating a large test fixture.
+                if path == backend:
+                    return types.SimpleNamespace(st_size=128 * 1024 * 1024 + 1)
+                return real_stat(path, **kwargs)
+            with patch.object(pathlib.Path, 'stat', observed_size), patch.object(sys, 'argv', [
+                'preservation.py', '--source', 'canonical=' + str(database),
+                '--backend', str(backend), '--output', str(target)]), contextlib.redirect_stdout(io.StringIO()):
+                preservation.main()
+            self.assertFalse(json.loads(target.read_text())['liveImportAllowed'])
 
     def test_valid_json_with_missing_database_rows_is_rejected(self):
         data = source([output()])
