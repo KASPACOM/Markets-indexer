@@ -136,7 +136,10 @@ def retire(connection, base, *, limit=128, apply=False, semantic=False, after_id
               (u.table_name='blocks' OR %s) AND p.status='completed' AND p.id IS DISTINCT FROM %s
               AND p.created_at<clock_timestamp()-interval '7 days'
               AND x.completed_at<clock_timestamp()-interval '7 days' AND u.id<=x.undo_end
-              AND x.sequence<=%s AS eligible
+              AND x.sequence<=%s AS eligible,
+              x.completed_at IS NOT NULL AND (
+                p.created_at>=clock_timestamp()-interval '7 days'
+                OR x.completed_at>=clock_timestamp()-interval '7 days') AS too_young
             FROM page u JOIN shadow_v2.plans p ON p.id=u.plan_id
             LEFT JOIN shadow_v2.completions x ON x.plan_id=p.id ORDER BY u.id''',
             (scan,limit,semantic,control[0],proof[0])).fetchall()
@@ -145,13 +148,15 @@ def retire(connection, base, *, limit=128, apply=False, semantic=False, after_id
             JOIN shadow_v2.completions x ON x.sequence=p.sequence
             WHERE p.bank IN ('a','b') AND p.revision=x.revision AND p.checkpoint_hash=x.target_hash AND p.reorg_epoch=x.reorg_epoch''').fetchone()
         last=scan
-        for identifier,size,sequence,ok in rows:
+        for identifier,size,sequence,ok,_too_young in rows:
             if ok and acknowledged[0]==2 and sequence<=acknowledged[1]:
                 if charged+size>MAX_BYTES: break
                 eligible.append((identifier,sequence));charged+=size
             last=identifier
+        waiting_age=after_id is not None and bool(rows) and not eligible and all(row[4] for row in rows)
+        next_cursor=0 if waiting_age or not rows else last
         result={'status':'dry_run','inspected':len(rows),'eligible':len(eligible),'eligible_bytes':charged,'retired':0,
-                'next_scan_id':last if rows else 0,'scan_source':'global' if after_id is None else 'frontier'}
+                'next_scan_id':next_cursor,'priority_waiting_age':waiting_age,'scan_source':'global' if after_id is None else 'frontier'}
         if not apply: return result
         if after_id is None:
             connection.execute('UPDATE shadow_v2.undo_retention SET scan_id=%s WHERE singleton',(last if rows else 0,))
@@ -161,7 +166,7 @@ def retire(connection, base, *, limit=128, apply=False, semantic=False, after_id
             connection.execute('''INSERT INTO shadow_v2.worker_watermarks(worker,cursor)
                 VALUES(%s,%s) ON CONFLICT(worker) DO UPDATE
                 SET cursor=EXCLUDED.cursor,updated_at=clock_timestamp()''',
-                ('undo_retention_frontier:'+base,last if rows else 0))
+                ('undo_retention_frontier:'+base,next_cursor))
         if not eligible: return dict(result,status='applied',reclaimed_bytes=0)
         if charged>control[2]: raise ValueError('retained-byte accounting mismatch')
         pins_bytes=0
@@ -238,7 +243,7 @@ def main():
             print(json.dumps(result),flush=True)
             if use_frontier:
                 frontier=result['next_scan_id']
-                if result['inspected']<128:
+                if result['inspected']<128 or result['priority_waiting_age']:
                     frontier_enabled=False
             elif result['inspected']<128 and not frontier_enabled:
                 break
