@@ -1,7 +1,7 @@
 name: Transaction sync regression
 on:
   pull_request:
-    branches: [develop, 'docs/tx-sync-audit-gaps', 'feat/shadow-live-tx-sync', 'docs/legacy-direct-sync', 'feat/legacy-direct-sync', 'docs/direct-prevout-archive-20261211', 'feat/direct-prevout-archive-20261211', 'docs/direct-locator-compatibility-20261223', 'fix/direct-locator-compatibility-20261223']
+    branches: [develop, 'docs/tx-sync-audit-gaps', 'feat/shadow-live-tx-sync', 'docs/legacy-direct-sync', 'feat/legacy-direct-sync', 'docs/direct-prevout-archive-20261211', 'feat/direct-prevout-archive-20261211', 'docs/direct-locator-compatibility-20261223', 'fix/direct-locator-compatibility-20261223', 'docs/direct-stored-prevouts-20261223', 'fix/direct-stored-prevouts-20261223']
     paths:
       - 'crates/**'
       - 'scripts/shadow-v2/*tx_sync*'

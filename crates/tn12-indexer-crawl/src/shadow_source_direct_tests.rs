@@ -118,7 +118,7 @@ mod direct_tests {
         let rest =
             crate::RestClient::new(format!("http://{}", http.local_addr().unwrap())).unwrap();
         let locator=serde_json::json!({"transaction_id":txid,"is_accepted":true,"accepting_block_hash":hash(2).to_string(),"accepting_block_blue_score":2,"payload":"ffff","inputs":[],"outputs":[]}).to_string();
-        let request_count = if parent_txid.is_some() && accepted && canonical {
+        let request_count = if parent_txid.is_some() && accepted && canonical && parent_status != 0 {
             2
         } else {
             1
@@ -132,6 +132,7 @@ mod direct_tests {
                 let is_parent = parent_txid
                     .as_ref()
                     .is_some_and(|id| request.starts_with(&format!("GET /transactions/{id}?")));
+                assert!(!is_parent || parent_status != 0, "retained input unexpectedly fetched its parent");
                 // Public REST implementations can reject unknown parameters.
                 let (status, content) = if request.contains("source_observation=") {
                     (400, "Unknown query parameter: source_observation".to_owned())
@@ -251,5 +252,45 @@ mod direct_tests {
         node.await.unwrap();
         http.await.unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn stored_direct_input_is_a_hint_and_never_replaces_child_node_proof(pool: sqlx::PgPool) {
+        sqlx::raw_sql("CREATE TABLE blocks(hash bytea PRIMARY KEY,is_chain_block boolean); \
+            CREATE TABLE covenant_utxos(txid bytea,vout int,created_block bytea,covenant_id bytea, \
+            amount_sompi bigint,script_pubkey bytea,address text,status text,spent_block bytea,spent_by_txid bytea,PRIMARY KEY(txid,vout));")
+            .execute(&pool).await.unwrap();
+        let parent = "91".repeat(32);
+        let script = format!("aa20{}87", "71".repeat(32));
+        sqlx::query("INSERT INTO blocks VALUES($1,true)").bind(vec![1u8;32]).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO covenant_utxos VALUES($1,4,$2,$3,123,$4,'stored-address','active',NULL,NULL)")
+            .bind(hex::decode(&parent).unwrap()).bind(vec![1u8;32]).bind(vec![2u8;32])
+            .bind(hex::decode(&script).unwrap()).execute(&pool).await.unwrap();
+        for (accepted, canonical, stored, chain) in [
+            (true,true,true,true),(false,true,true,true),(true,false,true,true),
+            (true,true,false,true),(true,true,true,false),
+        ] {
+            sqlx::query("UPDATE covenant_utxos SET status=$1").bind(if stored {"active"} else {"spent"}).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE blocks SET is_chain_block=$1").bind(chain).execute(&pool).await.unwrap();
+            let success = accepted && canonical && stored && chain;
+            let (url, rest, txid, node, http) = fixtures_with_parent(
+                accepted, canonical, Some(parent.clone()), if stored && chain {0} else {404}).await;
+            let mut source = ShadowSource::connect(&url,"testnet-10").await.unwrap();
+            source.use_retained_direct_inputs(pool.clone());
+            let result = source.direct_transaction(&rest,&txid,0).await;
+            if success {
+                let (body,anchor) = result.unwrap();
+                assert_eq!(body.inputs[0].previous_outpoint_script.as_deref(),Some(script.as_str()));
+                assert_eq!(body.inputs[0].previous_outpoint_amount,Some(123));
+                assert_eq!(anchor["direct_stored_prevouts"][0]["txid"],parent);
+                assert_eq!(anchor["direct_stored_prevouts"][0]["covenant_id"],"02".repeat(32));
+                assert_eq!(anchor["direct_parent_evidence"],serde_json::json!([]));
+            } else {
+                assert!(result.is_err(),"unverified child or unavailable retained input accepted");
+            }
+            drop(source);
+            node.await.unwrap();
+            http.await.unwrap();
+        }
     }
 }
