@@ -25,3 +25,5 @@ jobs:
           node --check scripts/recovery/collect-token.cjs
           python3 -m unittest discover -s scripts/recovery -p 'test_*.py' -v
           node --test scripts/recovery/test_collect.cjs
+      - name: Verify native PostgreSQL backup extraction on disposable fixture
+        run: bash scripts/recovery/test-extract-postgres.sh
