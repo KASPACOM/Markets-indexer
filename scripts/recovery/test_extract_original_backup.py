@@ -1,4 +1,5 @@
 import hashlib
+import gzip
 import importlib.util
 import io
 import os
@@ -80,6 +81,40 @@ class ExtractionTests(unittest.TestCase):
                 self.destination = self.root / str(len(list(self.root.iterdir())))
                 with self.assertRaisesRegex(ValueError, 'links and special'):
                     self.run_extract(archive([('unsafe', (kind,))]))
+
+    def test_extensions_are_rejected_before_declared_payload_is_read(self):
+        for kind in [tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME,
+                     tarfile.GNUTYPE_LONGLINK, tarfile.GNUTYPE_SPARSE]:
+            with self.subTest(kind=kind):
+                self.destination = self.root / str(len(list(self.root.iterdir())))
+                member = tarfile.TarInfo('metadata')
+                member.type = kind
+                member.size = 100 * 1024**3
+                # Deliberately omit the huge payload. Rejection must occur at
+                # its header, before tarfile attempts to read/materialize it.
+                data = gzip.compress(member.tobuf(format=tarfile.GNU_FORMAT) + b'\0' * 1024)
+                with self.assertRaisesRegex(ValueError, 'extensions'):
+                    self.run_extract(data)
+
+    def test_explicit_and_implicit_directories_observe_reserve(self):
+        for entries in [[('dir', (tarfile.DIRTYPE,))], [('dir/file', b'x')]]:
+            self.destination = self.root / str(len(list(self.root.iterdir())))
+            with patch.object(extractor, 'available_bytes', side_effect=[10 * extractor.CHUNK, 0]):
+                with self.assertRaisesRegex(ValueError, 'reserved free space'):
+                    self.run_extract(archive(entries))
+            self.assertFalse((self.destination / 'dir').exists())
+
+    def test_final_capacity_check_withholds_receipt(self):
+        finished = False
+        original_finish = extractor.CheckedStream.finish
+        def finish(stream, checksum):
+            nonlocal finished
+            original_finish(stream, checksum)
+            finished = True
+        with patch.object(extractor.CheckedStream, 'finish', finish), \
+             patch.object(extractor, 'available_bytes', side_effect=lambda path: 0 if finished else 10 * extractor.CHUNK):
+            with self.assertRaisesRegex(ValueError, 'reserved free space'):
+                self.run_extract(archive())
 
     def test_duplicate_paths_cannot_replace_extracted_files(self):
         with self.assertRaisesRegex(ValueError, 'duplicate'):
