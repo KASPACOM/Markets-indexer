@@ -63,6 +63,17 @@ enum Command {
         #[arg(long)]
         txid: String,
     },
+    /// Independently poll retained-evidence repair. Use Run --repair-candidates 0.
+    RepairRun {
+        #[arg(long, env = "SHADOW_WRPC_URL")]
+        wrpc_url: String,
+        #[arg(long, default_value_t = 60000)]
+        poll_ms: u64,
+        #[arg(long, default_value_t = 16)]
+        candidates: usize,
+        #[arg(long)]
+        once: bool,
+    },
     /// Follow the node's accepted chain using bounded pull requests.
     Run {
         #[arg(long, env = "SHADOW_WRPC_URL")]
@@ -236,6 +247,29 @@ async fn main() -> Result<()> {
         }
         Command::RepairFunding { wrpc_url, txid } => {
             repair_funding(&cli.database_url, &pool, &cli.network, &wrpc_url, &txid).await?;
+        }
+        Command::RepairRun { wrpc_url, poll_ms, candidates, once } => {
+            ensure!((1000..=300_000).contains(&poll_ms), "repair poll-ms must be 1000..300000");
+            ensure!((1..=32).contains(&candidates), "repair candidates must be 1..32");
+            let installed: bool = sqlx::query_scalar(
+                "SELECT to_regclass('shadow_v2.identity_repair_schedule') IS NOT NULL")
+                .fetch_one(&pool).await?;
+            ensure!(installed, "explicit identity repair scheduling migration is required");
+            let mut cursor = 0;
+            loop {
+                // Only preparation is timed out. An admitted canonical plan runs
+                // to its existing durable boundary, independently of live polling.
+                let result = scheduled_repair_batch(&cli.database_url, &pool, &cli.network,
+                                                     &wrpc_url, candidates, &mut cursor).await;
+                if once { result?; break; }
+                if let Err(error) = result {
+                    tracing::warn!(error=%format!("{error:#}"), "independent repair attempt deferred");
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {},
+                    _ = tokio::signal::ctrl_c() => break,
+                }
+            }
         }
         Command::Run {
             wrpc_url,
@@ -784,6 +818,22 @@ mod current_import_tests {
     use super::*;
 
     #[test]
+    fn independent_repair_has_its_own_command_and_bounded_poll_defaults() {
+        let cli = Cli::try_parse_from([
+            "tn10-shadow-indexer", "--database-url", "postgres://unused/test",
+            "--instance-id", "example", "repair-run", "--wrpc-url", "ws://localhost:17110",
+        ]).unwrap();
+        assert!(matches!(cli.command, Command::RepairRun {
+            poll_ms: 60_000, candidates: 16, once: false, ..
+        }));
+        let cli = Cli::try_parse_from([
+            "tn10-shadow-indexer", "--database-url", "postgres://unused/test",
+            "--instance-id", "example", "run", "--wrpc-url", "ws://localhost:17110",
+        ]).unwrap();
+        assert!(matches!(cli.command, Command::Run { repair_candidates: 0, .. }));
+    }
+
+    #[test]
     fn import_current_defaults_to_preview() {
         let cli = Cli::try_parse_from([
             "tn10-shadow-indexer",
@@ -910,43 +960,71 @@ async fn repair_pending_batch(
     let writer = PgPersister::for_wrpc(pool.clone(), network.to_owned())?;
     let candidate = tokio::time::timeout(Duration::from_secs(3), async {
         let rows = writer
-            .shadow_identity_repair_candidates(*cursor, limit)
+            .legacy_shadow_identity_repair_candidates(*cursor, limit)
             .await?;
         if rows.is_empty() {
             *cursor = 0;
-            return Ok::<Option<(i64, String)>, anyhow::Error>(None);
+            return Ok::<Option<String>, anyhow::Error>(None);
         }
         for (sequence, txid) in rows {
             *cursor = sequence;
-            match writer.inspect_shadow_identity_repair(&txid).await? {
-                Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::Ready(_)) => {
-                    return Ok(Some((sequence, txid)));
-                }
-                Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::Retry { reason }) => {
-                    writer.record_shadow_identity_repair_retry(sequence, reason).await?;
-                }
-                Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::PrunedEvidence { reason }) => {
-                    if writer.mark_shadow_identity_repair_pruned(sequence, reason).await? {
-                        tracing::warn!(sequence, txid, reason, "identity repair retained but parent evidence was pruned");
-                    }
-                }
-                None => {}
+            if writer
+                .preview_shadow_identity_repair(&txid)
+                .await?
+                .is_some()
+            {
+                return Ok(Some(txid));
             }
         }
         Ok(None)
     })
     .await
     .context("repair preview exceeded three-second budget")??;
-    if let Some((sequence, txid)) = candidate {
+    if let Some(txid) = candidate {
         // Never cancel an admitted plan merely because the preview budget expired.
         // SQL statement and projection pass limits bound execution; durable progress
         // is resumed after process death. Reconcile live intake before another repair.
-        if let Err(error) = repair_funding(url, pool, network, endpoint, &txid).await {
-            writer
-                .record_shadow_identity_repair_retry(sequence, &format!("{error:#}"))
-                .await?;
-            return Err(error);
+        repair_funding(url, pool, network, endpoint, &txid).await?;
+    }
+    Ok(())
+}
+
+async fn scheduled_repair_batch(
+    url: &str, pool: &PgPool, network: &str, endpoint: &str,
+    limit: usize, cursor: &mut i64,
+) -> Result<()> {
+    let writer = PgPersister::for_wrpc(pool.clone(), network.to_owned())?;
+    let candidate = tokio::time::timeout(Duration::from_secs(3), async {
+        let rows = writer.shadow_identity_repair_candidates(*cursor, limit).await?;
+        if rows.is_empty() { *cursor = 0; return Ok::<Option<String>, anyhow::Error>(None); }
+        for (sequence, txid) in rows {
+            *cursor = sequence;
+            match writer.inspect_shadow_identity_repair(&txid).await {
+                Ok(Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::Ready(_))) => {
+                    // Atomically persist a due claim before admission. A crash
+                    // leaves a bounded retry delay, never lost evidence.
+                    if writer.record_shadow_identity_repair_retry(sequence, "retained_repair_attempt").await? {
+                        return Ok(Some(txid));
+                    }
+                }
+                Ok(Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::Retry { reason })) => {
+                    writer.record_shadow_identity_repair_retry(sequence, reason).await?;
+                }
+                Ok(Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::PrunedEvidence { reason })) => {
+                    writer.mark_shadow_identity_repair_pruned(sequence, reason).await?;
+                }
+                Ok(None) => {},
+                Err(error) => {
+                    writer.record_shadow_identity_repair_retry(sequence, &format!("preview:{error:#}")).await?;
+                }
+            }
         }
+        Ok(None)
+    }).await.context("repair preview exceeded three-second budget")??;
+    if let Some(txid) = candidate {
+        // Admission rechecks evidence, chain anchor and exclusive ownership.
+        // Never impose the preview timeout on an admitted repair plan.
+        repair_funding(url, pool, network, endpoint, &txid).await?;
     }
     Ok(())
 }

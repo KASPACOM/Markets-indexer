@@ -8,7 +8,9 @@ bundle before live comparison. Keep that reference image unchanged.
 
 Build the candidate from the combined code/test head, recording its commit and
 image digest. Decoder identity remains the existing `decoder-compatibility.txt`
-pin. No schema migration is introduced by this increment.
+pin. Existing shadow databases need the additive
+`shadow-migrations/003_identity_repair_schedule.sql` upgrade; it changes only
+`shadow_v2` coordination state, never public canonical tables.
 
 Set `SHADOW_RELEVANCE_FILTER=true` only on the candidate. Unset it or set it to
 `false` on the reference. The default is disabled. Normal recognition remains
@@ -32,6 +34,38 @@ reference never enters this preparation path.
 The batch retains every original body, acceptance receipt, cursor and journal
 entry. It skips domain processing only for proven unrelated transfers. Evidence
 retirement remains disabled pending future-spend and archive closure proof.
+
+## Independent retained-evidence repair
+
+Run the candidate live writer with `--repair-candidates 0` and start a separate
+`repair-run --wrpc-url ... --poll-ms 60000 --candidates 16` process using the same
+candidate identity and decoder pin. Database URLs stay in protected environment
+files. Agent 1 owns migration, process installation, credentials and deployment.
+The original opt-in inline repair path remains available and does not require
+the new scheduling table. Do not run both repair modes together.
+
+The worker previews at most 32 mature candidates per pass and admits at most one
+repair. Preview has a three-second resource bound; an admitted canonical plan is
+not cancelled by that preview bound. Independent preparation cannot advance the
+canonical cursor or clear incomplete coverage. Application still uses the shared
+exclusive canonical plan and can delay ingestion while admitted work completes;
+latency under concurrent repair remains a qualification gate.
+
+Scheduling writes only `shadow_v2.identity_repair_schedule`. Its key binds the
+deferred sequence, transaction, block and exact retained evidence. Public rows,
+canonical deltas and completeness remain unchanged by scheduling. A due claim is
+persisted before admission. Failures or process death retain evidence and a retry
+delay of 60 seconds through one hour. Automatic attempts stop after 12 attempts
+for a decoder revision; a changed revision rearms that budget. Exhausted rows
+remain pending and require investigation or an explicit repair, never removal.
+
+`pruned_at_ms` and `shadow_repair:pruned_evidence:*` distinguish locally retired
+canonical parent evidence from an ordinary missing dependency. A usable retained
+canonical parent takes precedence over an older retired acceptance. Pruned rows
+are excluded from automatic retry. Restore authenticated evidence and use the
+existing explicit `repair-funding` procedure after draining its writer; do not
+clear semantic completeness or fabricate ancestry to make a row retryable.
+The scheduler does not fetch pruned history or compact evidence.
 
 ## Paired replay
 
@@ -82,15 +116,17 @@ replay; independent decoding/application/undo timings; 60-minute representative
 and 1.5x peak runs; cleanup/repair/API contention; and 24-hour live operation.
 No live throughput or p95 claim follows from these synthetic tests.
 
-Further implementation remains for the remaining state-dependent decoding seams,
-independently scheduled repair with persisted backoff/pruned-evidence status, and safe evidence
-compaction. Existing missing-identity deferral and coverage fences are preserved.
-This increment does not claim to implement that entire scheduling/retention work.
+Further implementation remains for state-dependent decoding seams, complete
+decode/application/undo measurements and safe evidence compaction. Existing
+missing-identity deferral and coverage fences are preserved. Independent repair
+scheduling does not establish nonblocking canonical application or live p95.
 
 ## Rollback
 
 Agent 1 stops the candidate writer, preserves its database and pending plan,
 then restarts the same candidate image with `SHADOW_RELEVANCE_FILTER=false`.
+Stop the separate repair worker before changing either mode or image; preserve
+its schedule and resume any admitted canonical plan before another repair.
 Existing scalar replay resumes the identical plan format. No data rewrite or
 database reset is needed. Returning to another image requires Agent 1 to verify
 its schema/decoder compatibility; never infer that from the filter switch.
