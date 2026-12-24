@@ -17,7 +17,10 @@ pub mod persist;
 pub mod repo;
 pub mod shadow;
 
-pub use persist::{is_transient_persist_error, PersistStats, Persister, PgPersister, RevertStats, SettledRecheckFence};
+pub use persist::{
+    is_transient_persist_error, PersistStats, Persister, PgPersister, RevertStats,
+    SettledRecheckFence, ShadowEvidenceCompactionOptions, ShadowEvidenceCompactionReport,
+};
 
 pub async fn connect(database_url: &str) -> Result<PgPool> {
     PgPoolOptions::new()

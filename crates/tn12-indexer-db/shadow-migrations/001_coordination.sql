@@ -97,6 +97,25 @@ CREATE TABLE shadow_v2.acceptance_events (
     block_hash bytea NOT NULL,
     PRIMARY KEY(plan_id,cursor)
 );
+-- Scheduling is operational metadata only. It is deliberately outside public
+-- state: V2 guards fence every public-table delta through an admitted plan.
+CREATE TABLE shadow_v2.identity_repair_schedule (
+    deferred_sequence bigint NOT NULL,
+    txid bytea NOT NULL CHECK (octet_length(txid) = 32),
+    block_hash bytea NOT NULL CHECK (octet_length(block_hash) = 32),
+    evidence jsonb NOT NULL CHECK (octet_length(evidence::text) <= 8388608),
+    evidence_digest bytea NOT NULL CHECK (octet_length(evidence_digest) = 32
+        AND evidence_digest = pg_catalog.sha256(convert_to(evidence::text, 'UTF8'))),
+    attempts bigint NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    next_retry_at_ms bigint NOT NULL DEFAULT 0,
+    last_error text,
+    last_attempt_revision text,
+    pruned_at_ms bigint,
+    PRIMARY KEY (deferred_sequence, txid, block_hash, evidence_digest)
+);
+CREATE INDEX shadow_identity_repair_schedule_due
+    ON shadow_v2.identity_repair_schedule(next_retry_at_ms, deferred_sequence)
+    WHERE pruned_at_ms IS NULL;
 CREATE TABLE shadow_v2.guarded_tables (table_name text PRIMARY KEY);
 
 CREATE FUNCTION shadow_v2.acquire(p_owner text, p_lease_seconds integer DEFAULT 30)
