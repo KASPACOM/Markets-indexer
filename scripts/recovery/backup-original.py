@@ -22,14 +22,24 @@ FROZEN_UNITS = (
     'markets-undo-retention.timer', 'markets-undo-retention.service',
 )
 
+PRODUCER_CONTAINERS = ('markets-api', 'markets-writer', 'markets-repair')
+
 
 def freeze_blockers(observations):
     blockers = []
     for unit in FROZEN_UNITS:
-        state = observations.get(unit, {})
+        state = observations.get('units', {}).get(unit, {})
         # A missing unit or unreadable status is not proof of a frozen writer.
         if state.get('LoadState') != 'loaded' or state.get('ActiveState') not in ('inactive', 'failed') or state.get('MainPID', '0') != '0':
             blockers.append(unit)
+    for name in PRODUCER_CONTAINERS:
+        state = observations.get('containers', {}).get(name, {})
+        if state.get('absent') is True:
+            continue
+        if (state.get('Status') not in ('exited', 'created', 'dead')
+                or any(state.get(key) is not False for key in ('Running', 'Paused', 'Restarting'))
+                or type(state.get('Pid')) is not int or state['Pid'] != 0):
+            blockers.append('container:' + name)
     return blockers
 
 
@@ -40,7 +50,19 @@ def inspect():
                                  '--property=LoadState,ActiveState,SubState,MainPID'],
                                 text=True, capture_output=True, check=True)
         states[unit] = dict(line.split('=', 1) for line in result.stdout.splitlines())
-    return states
+    # A failed systemd Docker client can leave its workload alive. Query Docker
+    # independently and retain only state fields, never container environments.
+    present = set(subprocess.check_output(
+        ['docker', 'ps', '-a', '--format', '{{.Names}}'], text=True, timeout=10).splitlines())
+    containers = {}
+    for name in PRODUCER_CONTAINERS:
+        if name not in present:
+            containers[name] = {'absent': True}
+            continue
+        state = json.loads(subprocess.check_output(
+            ['docker', 'inspect', '--format', '{{json .State}}', name], text=True, timeout=10))
+        containers[name] = {key: state.get(key) for key in ('Status', 'Running', 'Paused', 'Restarting', 'Pid')}
+    return {'units': states, 'containers': containers}
 
 
 def main():
@@ -50,7 +72,7 @@ def main():
     states = inspect()
     blockers = freeze_blockers(states)
     if blockers or not args.apply:
-        print(json.dumps({'ready': not blockers, 'blockingUnits': blockers,
+        print(json.dumps({'ready': not blockers, 'blockingProducers': blockers,
                           'writesOriginalDatabase': False, 'applied': False}, indent=2))
         return 2 if blockers else 0
     if not (ROOT / 'provision.json').is_file():
@@ -79,7 +101,8 @@ def main():
         raise RuntimeError('cluster backup failed; retained partial output and private stderr')
     # Detect a producer resuming while the backup was in progress. The cluster
     # archive can still be useful, but it does not certify the intended freeze.
-    if freeze_blockers(inspect()):
+    after = inspect()
+    if freeze_blockers(after):
         raise RuntimeError('producer resumed during backup; freeze qualification failed')
     archive = directory / 'base.tar.gz'
     partial.rename(archive)
@@ -91,7 +114,7 @@ def main():
                'finishedAt': datetime.datetime.now(datetime.timezone.utc).isoformat(),
                'file': archive.name, 'bytes': archive.stat().st_size, 'sha256': digest.hexdigest(),
                'sourceContainer': 'markets-postgres', 'postgresMajor': 16,
-               'includesServingDatabases': True, 'freezeBefore': states,
+               'includesServingDatabases': True, 'freezeBefore': states, 'freezeAfter': after,
                'offMachineCopyVerified': False, 'restoreVerified': False}
     with (directory / 'backup.json').open('x') as out:
         json.dump(receipt, out, indent=2); out.write('\n'); out.flush(); os.fsync(out.fileno())
