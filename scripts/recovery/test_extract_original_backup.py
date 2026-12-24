@@ -97,9 +97,10 @@ class ExtractionTests(unittest.TestCase):
                     self.run_extract(data)
 
     def test_explicit_and_implicit_directories_observe_reserve(self):
-        for entries in [[('dir', (tarfile.DIRTYPE,))], [('dir/file', b'x')]]:
+        for entries, free in [([('dir', (tarfile.DIRTYPE,))], [10 * extractor.CHUNK, 0]),
+                              ([('dir/file', b'x')], [10 * extractor.CHUNK, 10 * extractor.CHUNK, 0])]:
             self.destination = self.root / str(len(list(self.root.iterdir())))
-            with patch.object(extractor, 'available_bytes', side_effect=[10 * extractor.CHUNK, 0]):
+            with patch.object(extractor, 'available_bytes', side_effect=free):
                 with self.assertRaisesRegex(ValueError, 'reserved free space'):
                     self.run_extract(archive(entries))
             self.assertFalse((self.destination / 'dir').exists())
