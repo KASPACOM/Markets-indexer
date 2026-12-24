@@ -75,7 +75,7 @@ class CaptureTests(unittest.TestCase):
         harness = r'''
 const vm=require('node:vm');
 const input=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
-const name='fee_ticket_roots__pre_hetzner_fixture';
+const name=input.collectionName||'fee_ticket_roots__pre_hetzner_fixture';
 function project(value,paths){
  if(paths.some(path=>path.length===0))return value;
  if(Array.isArray(value))return value.map(item=>project(item,paths));
@@ -85,6 +85,8 @@ function project(value,paths){
 }
 const db={databaseName:'fixture',listCollections:()=>({toArray:async()=>[{name}]}),
  collection:()=>({estimatedDocumentCount:async()=>1,find:(_, {projection})=>{
+  const paths=Object.keys(projection).filter(key=>projection[key]===1);
+  if(paths.some(a=>paths.some(b=>a!==b&&b.startsWith(a+'.'))))throw Error('Mongo projection path collision');
   const document=project(input.document,Object.keys(projection).filter(key=>projection[key]===1).map(key=>key.split('.')));
   return {sort(){return this},batchSize(){return this},maxTimeMS(){return this},
    async close(){},async *[Symbol.asyncIterator](){yield document}};
@@ -121,6 +123,22 @@ vm.runInNewContext(input.script,{
                     text=True, capture_output=True, check=True, timeout=10)
                 with self.assertRaisesRegex(ValueError, 'network'):
                     inventory([source], json.loads(result.stdout))
+        for collection in ('fee_ticket_roots', 'fee_ticket_roots__pre_hetzner_fixture'):
+            for depth in range(4):
+                for key in ('network', 'networkId', 'network_id'):
+                    with self.subTest(collection=collection, depth=depth, key=key):
+                        candidate = json.loads(json.dumps(document))
+                        candidate['network'] = 'testnet-10'
+                        scope = candidate['feeSetup']
+                        if depth >= 1: scope = scope['transactions'][0]
+                        if depth >= 2: scope = scope['outputHints']
+                        if depth >= 3: scope = scope['contractOutputs'][0]
+                        scope[key] = 'mainnet'
+                        result = subprocess.run(['node', '-e', harness], input=json.dumps(
+                            {'script': capture.BACKEND, 'document': candidate, 'collectionName': collection}),
+                            text=True, capture_output=True, check=True, timeout=10)
+                        with self.assertRaisesRegex(ValueError, 'network'):
+                            inventory([source], json.loads(result.stdout))
 
     def test_runtime_capture_records_removed_frozen_containers(self):
         def fake_run(args, **kwargs):

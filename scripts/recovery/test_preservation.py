@@ -66,6 +66,29 @@ class PreservationTests(unittest.TestCase):
         self.assertEqual(result['assets'][0]['disposition'], 'needs-verification')
         self.assertFalse(result['assets'][0]['dependencyClosureVerified'])
 
+    def test_nested_network_conflicts_cannot_inherit_a_testnet_parent_label(self):
+        for key in preservation.NETWORK_KEYS:
+            row = {'network': 'testnet-10', 'payload': {'transactions': [
+                {key: 'mainnet', 'outputs': [{'covenantIdHex': '44' * 32}]}]}}
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'network'):
+                preservation.inventory([source([])], {'collections': {'fixture': [row]}})
+
+    def test_nested_network_provenance_does_not_promote_unknown_siblings(self):
+        row = {'rootId': '44' * 32, 'tokenIdentity': {
+            'networkId': 'testnet-10', 'canonicalCovenantId': '55' * 32}}
+        result = preservation.inventory([source([])], {'collections': {'fixture': [row]}})
+        references = {a['covenantId']: a['backendReferences'][0] for a in result['assets']}
+        self.assertIsNone(references['44' * 32]['observedNetwork'])
+        self.assertEqual(references['55' * 32]['observedNetwork'], 'testnet-10')
+        self.assertIsNone(result['network'])
+
+    def test_nested_identity_inherits_only_its_ancestor_network(self):
+        row = {'payload': {'network_id': 'testnet-10', 'outputs': [{'covenantIdHex': '66' * 32}]}}
+        result = preservation.inventory([source([])], {'collections': {'fixture': [row]}})
+        reference = result['assets'][0]['backendReferences'][0]
+        self.assertEqual(reference['pointer'], '/payload/outputs/0/covenantIdHex')
+        self.assertEqual(reference['observedNetwork'], 'testnet-10')
+
     def test_disagreeing_databases_retain_both_outpoint_observations(self):
         result = preservation.inventory([source([output()]), source([output('200')], 'serving-a')], {'collections': {}})
         asset = result['assets'][0]
