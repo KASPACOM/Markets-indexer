@@ -17,6 +17,7 @@ ID_KEYS = {'canonicalCovenantId', 'canonicalTokenId', 'tokenId', 'tokenIdHex',
            'covenantIdHex', 'token_id'}
 ID_ARRAY_KEYS = {'supportedMarketIds', 'covenantIds', 'canonicalTokenIds'}
 BACKEND_FILE_LIMIT = 256 * 1024 * 1024
+TARGET_NETWORK = 'testnet-10'
 OUTPUT_FIELDS = ('covenantId', 'amount', 'scriptPublicKey', 'address', 'status', 'state')
 
 
@@ -35,6 +36,19 @@ def integer(value, maximum):
     if not 0 <= result <= maximum:
         raise ValueError('integer out of bounds')
     return result
+
+
+def observed_network(record):
+    """Retain unknown provenance; reject explicit foreign or malformed networks."""
+    found = None
+    for key in ('network', 'networkId', 'network_id'):
+        value = record.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or value != TARGET_NETWORK:
+            raise ValueError('evidence network must be testnet-10; missing provenance stays unknown')
+        found = value
+    return found
 
 
 def backend_ids(value, path=''):
@@ -77,7 +91,8 @@ def inventory(sources, backend):
             raise ValueError('source needs dated repeatable-read provenance')
         if integer(rows[-1]['data'].get('rows'), 10_000_000) != len(rows) - 2:
             raise ValueError('source row count does not match trailer')
-        observations.append({'source': source['source'], **metadata})
+        source_network = observed_network(metadata)
+        identities = []
         seen = set()
         declared_counts = None
         actual_counts = {'activeOutputs': 0, 'tokenSummaries': 0, 'openOrders': 0}
@@ -122,10 +137,15 @@ def inventory(sources, backend):
                 if declared_counts is not None:
                     raise ValueError('duplicate source counts')
                 declared_counts = data
-            elif kind not in ('control', 'serving', 'identity', 'migrations'):
+            elif kind == 'identity':
+                source_network = observed_network(data) or source_network
+                identities.append({**reference, 'data': data})
+            elif kind not in ('control', 'serving', 'migrations'):
                 raise ValueError('unrecognized source record kind')
         if declared_counts is None or any(declared_counts.get(k) != v for k, v in actual_counts.items()):
             raise ValueError('source record counts do not match its database snapshot')
+        observations.append({'source': source['source'], **metadata,
+                             'observedNetwork': source_network, 'identityEvidence': identities})
 
     unbound = []
     conflicts = 0
@@ -146,15 +166,23 @@ def inventory(sources, backend):
 
     if not isinstance(backend.get('collections'), dict):
         raise ValueError('backend collection inventory required')
+    backend_network = observed_network(backend)
     for collection, rows in backend['collections'].items():
         if not isinstance(rows, list):
             raise ValueError('backend collection must contain document observations')
         for index, row in enumerate(rows):
+            row_network = observed_network(row)
+            if isinstance(row.get('tokenIdentity'), dict):
+                row_network = observed_network(row['tokenIdentity']) or row_network
             for cid, pointer in backend_ids(row):
                 asset(cid)['backendReferences'].append({'collection': collection, 'index': index,
-                                                       'pointer': pointer, 'kind': 'unverified-identity-hint'})
+                    'pointer': pointer, 'kind': 'unverified-identity-hint',
+                    'observedNetwork': row_network or backend_network})
 
-    return {'format': 'tn10-preservation-candidates/1', 'network': 'testnet-10',
+    known_network = (TARGET_NETWORK if backend_network == TARGET_NETWORK and
+                     all(o['observedNetwork'] == TARGET_NETWORK for o in observations) else None)
+    return {'format': 'tn10-preservation-candidates/1', 'network': known_network,
+            'targetNetwork': TARGET_NETWORK,
             'anchor': None, 'liveImportAllowed': False,
             'coverage': {'currentStateComplete': False, 'historyComplete': False,
                          'atomicAcrossSources': False, 'nodeVerified': False},
