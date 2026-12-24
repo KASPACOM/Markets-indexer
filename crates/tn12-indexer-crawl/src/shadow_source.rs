@@ -546,6 +546,8 @@ mod tests {
     use super::*;
     use workflow_rpc::messages::borsh::BorshServerMessageHeader;
 
+    include!("shadow_source_window_tests.rs");
+    include!("shadow_source_frame_tests.rs");
 
     fn hash(n: u8) -> RpcHash {
         hex::encode([n; 32]).parse().unwrap()
@@ -699,6 +701,18 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("address limit"));
+    }
+
+    #[test]
+    fn current_source_offline_admission_alone_accepts_more_than_256_addresses() {
+        let outputs=(0..623u64).map(|n| {
+            let mut output=current_fixture(8).0;output.vout=n as u32;
+            let mut payload=[0u8;32];payload[..8].copy_from_slice(&n.to_le_bytes());
+            output.address=RpcAddress::new(Prefix::Testnet,kaspa_addresses::Version::ScriptHash,&payload).to_string();output
+        }).collect::<Vec<_>>();
+        assert!(current_addresses(&outputs).is_err());
+        assert_eq!(current_addresses_bounded(&outputs,crate::bounded_notification::MAX_CURRENT_UTXOS).unwrap().len(),623);
+        assert!(current_addresses_bounded(&vec![current_fixture(8).0;4097],4096).is_err());
     }
 
     #[test]
