@@ -29,6 +29,57 @@ pub struct CurrentImport {
     pub outputs: Vec<CurrentOutput>,
 }
 
+pub const OFFLINE_SEED_FORMAT: &str = "tn10-offline-current-seed/1";
+pub const OFFLINE_SEED_OUTPUTS: usize = 4096;
+pub const OFFLINE_SEED_BYTES: usize = 128 * 1024 * 1024;
+pub const OFFLINE_EVIDENCE_BYTES: usize = 2 * OFFLINE_SEED_BYTES + 65536;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct OfflineCurrentSeed {
+    pub format: String,
+    pub network: String,
+    pub instance_id: String,
+    pub floor_hash: String,
+    pub outputs: Vec<CurrentOutput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct OfflineSeedEvidence {
+    pub format: String,
+    pub manifest_text: String,
+    pub file_digest: String,
+    pub anchor: Value,
+    pub checkpoint: Value,
+}
+
+pub fn parse_offline_seed(bytes: &[u8], network: &str, instance: &str) -> Result<OfflineCurrentSeed> {
+    anyhow::ensure!(bytes.len()<=OFFLINE_SEED_BYTES,"offline seed manifest exceeds 128 MiB");
+    let manifest: OfflineCurrentSeed=serde_json::from_slice(bytes)?;
+    anyhow::ensure!(network=="testnet-10" && manifest.network==network && manifest.instance_id==instance && manifest.format==OFFLINE_SEED_FORMAT,"offline seed format, network or instance mismatch");
+    anyhow::ensure!(manifest.floor_hash.len()==64 && hex::decode(&manifest.floor_hash)?.len()==32,"invalid offline seed floor hash");
+    decode_offline_seed_outputs(&manifest.outputs)?;
+    Ok(manifest)
+}
+
+pub fn parse_offline_evidence(value: &Value, network: &str, instance: &str) -> Result<(OfflineCurrentSeed, OfflineSeedEvidence)> {
+    anyhow::ensure!(serde_json::to_vec(value)?.len()<=OFFLINE_EVIDENCE_BYTES,"offline seed evidence exceeds byte budget");
+    let evidence: OfflineSeedEvidence=serde_json::from_value(value.clone())?;
+    anyhow::ensure!(evidence.format==OFFLINE_SEED_FORMAT,"invalid offline seed evidence format");
+    anyhow::ensure!(hex::decode(&evidence.file_digest)? == blake2b_256(evidence.manifest_text.as_bytes()),"stored offline seed digest mismatch");
+    let manifest=parse_offline_seed(evidence.manifest_text.as_bytes(),network,instance)?;
+    anyhow::ensure!(evidence.anchor["hash"]==manifest.floor_hash && evidence.checkpoint["hash"]==manifest.floor_hash && evidence.anchor["score"]==evidence.checkpoint["score"],"stored offline seed floor mismatch");
+    Ok((manifest,evidence))
+}
+
+pub async fn validate_offline_seed_target(conn: &mut sqlx::PgConnection, floor: &str) -> Result<()> {
+    let empty: bool=sqlx::query_scalar("SELECT COALESCE(source_validated AND seed_manifest->>'format'='tn10-fresh-dev/1' AND history_start_hash=$1 AND checkpoint_hash=$1 AND checkpoint_score=history_start_score AND NOT EXISTS(SELECT 1 FROM covenants) AND NOT EXISTS(SELECT 1 FROM covenant_utxos) AND NOT EXISTS(SELECT 1 FROM covenant_actions) AND NOT EXISTS(SELECT 1 FROM indexer_deferred_decodes) AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events) AND NOT EXISTS(SELECT 1 FROM blocks WHERE hash<>$1),false) FROM shadow_v2.control")
+        .bind(hex::decode(floor)?).fetch_one(conn).await?;
+    anyhow::ensure!(empty,"offline seed requires empty fresh DEV at unchanged floor");
+    Ok(())
+}
+
 pub struct DecodedCurrentOutput {
     pub template: String,
     pub state: Value,
@@ -45,6 +96,16 @@ pub fn decode_outputs(outputs: &[CurrentOutput]) -> Result<Vec<DecodedCurrentOut
         serde_json::to_vec(outputs)?.len() <= 4 * 1024 * 1024,
         "current import byte budget"
     );
+    decode_output_openings(outputs)
+}
+
+pub fn decode_offline_seed_outputs(outputs: &[CurrentOutput]) -> Result<Vec<DecodedCurrentOutput>> {
+    anyhow::ensure!(!outputs.is_empty() && outputs.len()<=OFFLINE_SEED_OUTPUTS,"offline seed requires 1..4096 outputs");
+    anyhow::ensure!(serde_json::to_vec(outputs)?.len()<=OFFLINE_SEED_BYTES,"offline seed output byte budget");
+    decode_output_openings(outputs)
+}
+
+fn decode_output_openings(outputs: &[CurrentOutput]) -> Result<Vec<DecodedCurrentOutput>> {
     let registry = default_registry();
     let mut keys = BTreeSet::new();
     outputs
@@ -211,8 +272,16 @@ impl PgPersister {
         conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         evidence: &Value,
     ) -> Result<()> {
-        let outputs: Vec<CurrentOutput> = serde_json::from_value(evidence["outputs"].clone())?;
-        let decoded = decode_outputs(&outputs)?;
+        let offline = evidence["format"] == OFFLINE_SEED_FORMAT;
+        let outputs: Vec<CurrentOutput> = if offline {
+            let (network,instance):(String,String)=sqlx::query_as("SELECT network,instance_id::text FROM shadow_v2.identity").fetch_one(&mut **conn).await?;
+            let (manifest,_)=parse_offline_evidence(evidence,&network,&instance)?;
+            validate_offline_seed_target(&mut **conn,&manifest.floor_hash).await?;
+            let owned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.plans p JOIN shadow_v2.control c ON c.active_plan=p.id WHERE p.offline_current_seed AND p.step_count=1 AND p.base_hash=p.target_hash AND p.base_hash=c.history_start_hash AND p.cursor=0)").fetch_one(&mut **conn).await?;
+            anyhow::ensure!(owned,"offline seed lacks dedicated single-step plan");
+            manifest.outputs
+        } else { serde_json::from_value(evidence["outputs"].clone())? };
+        let decoded = if offline {decode_offline_seed_outputs(&outputs)?} else {decode_outputs(&outputs)?};
         let anchor = &evidence["anchor"];
         let hash = hex::decode(
             anchor["hash"]
