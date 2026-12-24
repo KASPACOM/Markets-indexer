@@ -197,18 +197,23 @@ output facts before retiring an otherwise unrelated parent body. A later child
 therefore falls back from the authenticated unrelated fast path when that body
 is absent. Do not call that a safe evidence-retirement proof.
 
-A narrowly safe future implementation must first introduce a durable,
-fenced `shadow_v2` parent-output fact keyed by exact accepted transaction,
-acceptance block, plan/cursor, output index, and body digest; it must contain the
-validated output facts needed by `authenticated_plain_inputs`, not a payload or
-source hint. Populate it from the immutable body in the same retirement plan,
-make the fast path verify its acceptance/block/digest binding before use, and
-retain the original body on any ambiguous, covenant, deferred, repair, reorg, or
-archive-closure dependency. Only then may an explicit, resumable retirement
-journal retire an eligible body after paired reference/filter replay proves
-unchanged canonical deltas, public coverage, deferred evidence, recovery, and
-future-spend behavior. The retention floor, verified archive/seed boundary,
-guard-enabled restore test, and a tested restoration path are mandatory gates.
+The optional isolated migration
+`shadow-migrations/004_authenticated_plain_outputs.sql` is the first narrow
+prerequisite: it stores only a P2PK output already authenticated by a fenced
+accepted step. Each immutable fact is keyed by network, outpoint, creating
+plan/cursor, acceptance block and immutable-step digest; its trigger rechecks
+all of those bindings plus the exact output amount/script/address before insert.
+The fast path consults it only after retained canonical evidence is unavailable,
+and only while the creating acceptance block remains canonical. An absent
+migration leaves the reference path unchanged. Facts are neither payload hints
+nor a deletion permission.
+
+Deletion still needs an explicit, resumable retirement journal and paired
+reference/filter replay proving unchanged canonical deltas, public coverage,
+deferred evidence, recovery, future relevant-spend behavior and reorg/reacceptance
+handling. The retention floor, verified archive/seed boundary, guard-enabled
+restore test, conflict/missing-evidence tests, and a tested restoration path are
+mandatory gates. This change performs no evidence retirement.
 
 ## Rollback
 
