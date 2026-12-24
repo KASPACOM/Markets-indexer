@@ -32,6 +32,11 @@ impl PgPersister {
         }
         anyhow::ensure!(stored == cursor, "shadow step is out of order");
         self.acquire_persist_writer_lock(&mut conn).await?;
+        // `fence` holds this control row through the transaction. This is the
+        // precise public/dependency revision for the application below.
+        let current_revision: i64 = sqlx::query_scalar("SELECT revision FROM shadow_v2.control")
+            .fetch_one(&mut *conn)
+            .await?;
         let step = sqlx::query(
             "SELECT kind,evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=$2",
         )
@@ -43,6 +48,22 @@ impl PgPersister {
         if let Some(prepared) = &prepared {
             anyhow::ensure!(step.get::<String, _>("kind") == "apply" && prepared.evidence == evidence,
                 "prepared shadow evidence changed before application");
+        }
+        let prepared_observed = prepared.is_some();
+        let prepared_revision_current = prepared
+            .as_ref()
+            .is_some_and(|step| step.state_revision == current_revision);
+        if prepared_observed && !prepared_revision_current {
+            tracing::debug!(stage = "protocol_preparation_revalidation", plan, cursor,
+                prepared_revision = prepared.as_ref().map(|step| step.state_revision),
+                current_revision, reused = false,
+                "discarding stale speculative protocol preparation");
+            prepared = None;
+        } else if prepared_revision_current {
+            tracing::debug!(stage = "protocol_preparation_revalidation", plan, cursor,
+                prepared_revision = prepared.as_ref().map(|step| step.state_revision),
+                current_revision, reused = true,
+                "speculative protocol preparation revalidated");
         }
         match step.get::<String, _>("kind").as_str() {
             "apply" => {
@@ -64,7 +85,7 @@ impl PgPersister {
                         .await?;
                     let result = self
                         .persist_tx_effects_prepared(&mut conn, &body, None, false, None,
-                            prepared.as_mut().map(|p| &mut p.reveals))
+                            prepared.as_mut())
                         .await;
                     match result {
                         Err(error)
@@ -171,7 +192,7 @@ impl PgPersister {
             .await?;
         conn.commit().await?;
         tracing::debug!(stage = "fenced_application", plan, cursor,
-            prepared = prepared.is_some(),
+            prepared_observed, prepared_revision_current,
             elapsed_us = application_started.elapsed().as_micros() as u64,
             "shadow stage timing");
         Ok(true)

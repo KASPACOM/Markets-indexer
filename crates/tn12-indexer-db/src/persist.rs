@@ -2689,13 +2689,14 @@ impl PgPersister {
         required_outpoints: Option<&HashSet<(String, i32)>>,
         replay_deferred: bool,
         forced_reason: Option<&str>,
-        mut prepared: Option<&mut shadow_prepare::PreparedReveals>,
+        mut prepared: Option<&mut shadow_prepare::PreparedStep>,
     ) -> Result<(PersistStats, bool, Vec<(Vec<u8>, claim::ClaimedDeployment)>)> {
         let normalized_tx = source_body.with_normalized_missing_output_indexes();
         let tx = &normalized_tx;
         let mut stats = PersistStats::default();
         let (deferred_reason, deferred_families) = deferred_decode::prepare(
             &mut **conn, tx, &self.decoders, replay_deferred, forced_reason,
+            prepared.as_deref().map(|step| step.unsupported_reason.as_deref()),
         ).await?;
         let opaque=deferred_reason.is_some();
 
@@ -2887,7 +2888,7 @@ impl PgPersister {
                 if let Some(reveal) = reveal.as_ref() {
                     if let Some(classification) =
                         (!opaque).then(|| {
-                            prepared.as_mut().and_then(|p| p.take(input_index))
+                            prepared.as_mut().and_then(|p| p.reveals.take(input_index))
                                 .unwrap_or_else(|| classify_reveal_checked(&self.decoders, &sig_script, reveal))
                         }).transpose()?.flatten()
                     {

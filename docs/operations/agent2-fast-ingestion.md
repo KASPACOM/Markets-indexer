@@ -99,15 +99,26 @@ With `RUST_LOG=info`, stage logs report source fetch/preparation,
 `plan_ingestion_total`, and projection. `plan_ingestion_total` is the one
 mode-comparable wall-clock measure: it deliberately includes the filtered
 pre-fence path where one exists plus fenced database work. Debug logs report
-`plain_classification`, `protocol_preparation` (`fetch_us` and pure reveal
-`decode_us`), per-window `ingestion_window_total`, fenced full application,
+`plain_classification`, `protocol_preparation` (immutable evidence fetch plus
+pure reveal/unsupported scan `decode_us`),
+`protocol_preparation_revalidation`, per-window `ingestion_window_total`,
+fenced full application,
 and `canonical_revert_effects_total`.
+
+Preparation captures the active plan cursor and guarded public-state revision
+in the same read statement. Under the writer fence, exact step evidence and
+that revision are rechecked before pure results are reused; revision drift
+discards them and runs the reference scalar decode. This does **not** move
+state-dependent identity, pending-dependency, input/output, SQL, trigger, or
+undo work outside the writer transaction. It only isolates immutable decoder
+work and never treats speculation as a state snapshot.
 
 The last timer measures the actual revert operation. PostgreSQL executes undo
 triggers inside its SQL statements, so it is **not** a trigger-only undo
 measurement. Likewise, fenced full application includes state-dependent decode,
 SQL, trigger work, and commit; only pre-fence reveal parsing is currently an
-independent decode measure. Do not subtract or relabel these wall clocks to
+independent decode measure (together with the pure unsupported-reveal scan).
+Do not subtract or relabel these wall clocks to
 claim a standalone database-application or trigger-undo duration. A deeper
 decoder/application seam plus server-side statement instrumentation is required
 for that attribution.
@@ -222,33 +233,36 @@ mandatory gates. This change performs no evidence retirement.
 
 ### Bounded unrelated-evidence compactor (isolated only)
 
-`shadow-migrations/005_unrelated_evidence_compaction.sql` supplies a separately
-installed, disabled-by-default compactor; normal ingestion never invokes it.
-Its default Rust entry point is dry-run only and reports a maximum of sixteen
-eligible rows, logical source bytes, compact-receipt bytes, and a logical
-reclaim estimate. Physical database reclamation remains a later vacuum/storage
-observation, not a claim made by that estimate.
+`shadow-migrations/005_unrelated_evidence_compaction.sql` is now a separately
+installed **non-destructive eligibility sampler**; normal ingestion never
+invokes it. Its Rust entry point accepts only dry-run calls. `apply=true` fails
+before opening a write transaction and the SQL function independently fails any
+direct `p_apply=true` call. It never inserts a compact receipt, deletes a step
+or undo row, or changes public/canonical state.
 
-An apply requires an explicit transaction-local opt-in in addition to all of
-these checks: no active owner or plan; `source_validated`; a completed plan with
-its existing immutable `archive_digest`; current canonical acceptance; exact
-body digest and all exact authenticated P2PK output facts; no newer canonical
-acceptance; no non-block undo; and no matching pending deferred input, unpruned
-identity schedule, or recorded funding-repair parent. It writes an immutable
-compact recovery receipt before removing only the source step and that step's
-block undo. The receipt preserves network, accepted transaction, plan/cursor,
-block, evidence digest and authenticated outputs. It is not a transaction body
-or a replay substitute.
+The sampler locks control with the existing one-second lock and five-second
+statement limits, then reports at most sixteen candidates, logical source bytes,
+the size of a hypothetical fact-only record, and a logical reclaim estimate.
+Those are measurement values, not storage reclamation or archive guarantees.
+To bound work, it first takes at most 128 cheap completed-plan rows; canonical,
+repair, deferred, fact, and JSON predicates run only inside that sample. It is
+therefore not a complete sweep and has no cursor or action semantics.
 
-The append-only guard remains enabled. Retirement is authorized only by a
-private, backend-bound row consumed in the same security-definer transaction;
-a client-set session variable cannot bypass it. A remove or funding-repair plan
-which would reference a compacted receipt fails before admission. Consequently,
-reorg/reacceptance across that boundary requires restoring the separately
-verified external archive first. The database records an archive digest but not
-an archive location, durability proof, or restore implementation: that is the
-remaining representation gap. Keep live application disabled until Agent 1 has
-proved and rehearsed that external restore boundary and paired replay coverage.
+Candidate measurement still requires current canonical acceptance, exact body
+digest and all exact authenticated P2PK output facts, no newer canonical
+acceptance, no non-block undo, and no matching pending deferred input, unpruned
+identity schedule, or funding-repair parent. `plans.archive_digest` is excluded:
+it is an idempotent replay receipt used by `archive.py`, not proof that an
+external archive exists or is recoverable.
+
+The original append-only guard is restored on any database that re-runs this
+script after an earlier 005 evaluation, and the old compacted-evidence rejection
+trigger is removed. Ordinary removal continues through `revert_block_tx`; all
+header, step, undo, acceptance, and authenticated funding facts remain in place
+for normal reorg/reaccept/restart behavior. The remaining gap is deliberate:
+there is no archive-backed compact receipt, restore procedure, or deletion path.
+Do not enable destructive compaction until those exist and paired guarded
+remove/reaccept/restart/replay tests prove restoration before retirement.
 
 ## Rollback
 
