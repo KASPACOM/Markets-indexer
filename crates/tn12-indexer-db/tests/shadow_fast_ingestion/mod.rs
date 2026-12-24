@@ -1,3 +1,4 @@
+mod prepared;
 use super::*;
 
 fn chain(count: u8) -> Vec<RestTransaction> {
