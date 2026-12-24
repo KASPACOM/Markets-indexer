@@ -13,9 +13,10 @@ import re
 import resource
 import subprocess
 import time
-from preservation import BACKEND_FILE_LIMIT, ID_ARRAY_KEYS, ID_KEYS, NETWORK_KEYS, write_private
+from preservation import BACKEND_FILE_LIMIT, ID_ARRAY_KEYS, ID_KEYS, NETWORK_KEYS, SOURCE_FILE_LIMIT, write_private
 
 DATABASES = ('markets_v2', 'markets_serving_a', 'markets_serving_b')
+COMPLETION_RESERVE_BYTES = 128
 HOST = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')
 SQL = """
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
@@ -166,8 +167,11 @@ def seal_jsonl(path):
             count += 1
     if count < 2:
         raise ValueError('incomplete database capture')
+    trailer = json.dumps({'kind': 'complete', 'data': {'rows': count - 1}}) + '\n'
+    if path.stat().st_size + len(trailer.encode()) > SOURCE_FILE_LIMIT:
+        raise ValueError('completed source exceeds inventory byte budget')
     with path.open('a') as stream:
-        stream.write(json.dumps({'kind': 'complete', 'data': {'rows': count - 1}}) + '\n')
+        stream.write(trailer)
         stream.flush(); os.fsync(stream.fileno())
 
 
@@ -188,7 +192,7 @@ def main():
         query = SQL + (CANONICAL if db == 'markets_v2' else '') + '\nROLLBACK;\n'
         command = 'docker exec -i -u postgres markets-postgres psql -X -qAt -v ON_ERROR_STOP=1 -U markets_admin -d ' + db
         file = root / (db + '.jsonl')
-        capture(ssh + [command], file, query)
+        capture(ssh + [command], file, query, maximum=SOURCE_FILE_LIMIT - COMPLETION_RESERVE_BYTES)
         seal_jsonl(file)
     capture(['kubectl', '--context', 'dev', '-n', 'kaspa', 'exec', 'deploy/kcc20-backend', '--',
              'node', '-e', BACKEND], root / 'backend.json', timeout=300, maximum=BACKEND_FILE_LIMIT)

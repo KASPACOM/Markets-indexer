@@ -17,6 +17,7 @@ ID_KEYS = {'canonicalCovenantId', 'canonicalTokenId', 'tokenId', 'tokenIdHex',
            'covenantIdHex', 'token_id'}
 ID_ARRAY_KEYS = {'supportedMarketIds', 'covenantIds', 'canonicalTokenIds'}
 BACKEND_FILE_LIMIT = 256 * 1024 * 1024
+SOURCE_FILE_LIMIT = 512 * 1024 * 1024
 TARGET_NETWORK = 'testnet-10'
 NETWORK_KEYS = ('network', 'networkId', 'network_id')
 OUTPUT_FIELDS = ('covenantId', 'amount', 'scriptPublicKey', 'address', 'status', 'state')
@@ -215,7 +216,7 @@ def main():
     sources, evidence = [], []
     for item in args.source:
         name, file = item.split('=', 1)
-        if Path(file).stat().st_size > 512 * 1024 * 1024:
+        if Path(file).stat().st_size > SOURCE_FILE_LIMIT:
             raise ValueError('source exceeds 512 MiB inventory budget')
         raw = Path(file).read_bytes()
         sources.append({'source': name, 'rows': [json.loads(line) for line in raw.splitlines() if line]})
