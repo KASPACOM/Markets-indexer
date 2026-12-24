@@ -914,27 +914,38 @@ async fn repair_pending_batch(
             .await?;
         if rows.is_empty() {
             *cursor = 0;
-            return Ok::<Option<String>, anyhow::Error>(None);
+            return Ok::<Option<(i64, String)>, anyhow::Error>(None);
         }
         for (sequence, txid) in rows {
             *cursor = sequence;
-            if writer
-                .preview_shadow_identity_repair(&txid)
-                .await?
-                .is_some()
-            {
-                return Ok(Some(txid));
+            match writer.inspect_shadow_identity_repair(&txid).await? {
+                Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::Ready(_)) => {
+                    return Ok(Some((sequence, txid)));
+                }
+                Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::Retry { reason }) => {
+                    writer.record_shadow_identity_repair_retry(sequence, reason).await?;
+                }
+                Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::PrunedEvidence { reason }) => {
+                    writer.mark_shadow_identity_repair_pruned(sequence, reason).await?;
+                    tracing::warn!(sequence, txid, reason, "identity repair retained but parent evidence was pruned");
+                }
+                None => {}
             }
         }
         Ok(None)
     })
     .await
     .context("repair preview exceeded three-second budget")??;
-    if let Some(txid) = candidate {
+    if let Some((sequence, txid)) = candidate {
         // Never cancel an admitted plan merely because the preview budget expired.
         // SQL statement and projection pass limits bound execution; durable progress
         // is resumed after process death. Reconcile live intake before another repair.
-        repair_funding(url, pool, network, endpoint, &txid).await?;
+        if let Err(error) = repair_funding(url, pool, network, endpoint, &txid).await {
+            writer
+                .record_shadow_identity_repair_retry(sequence, &format!("{error:#}"))
+                .await?;
+            return Err(error);
+        }
     }
     Ok(())
 }

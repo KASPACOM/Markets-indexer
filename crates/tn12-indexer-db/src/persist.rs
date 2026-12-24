@@ -12,6 +12,7 @@ mod shadow_prepare;
 pub mod current_import;
 mod shadow_identity;
 mod shadow_funding;
+pub use shadow_funding::ShadowIdentityRepairReadiness;
 pub mod genesis;
 pub mod identity;
 
