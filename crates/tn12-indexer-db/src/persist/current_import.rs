@@ -86,15 +86,21 @@ pub fn decode_outputs(outputs: &[CurrentOutput]) -> Result<Vec<DecodedCurrentOut
                 .find_for_reveal(&reveal)
                 .context("unknown current contract template")?;
             let template = decoder.name().to_owned();
+            // Snapshot and KCOM seeds still need their own reviewed state and
+            // dependency handling; registry recognition alone does not admit them.
             anyhow::ensure!(
                 matches!(
                     template.as_str(),
                     "KCC20"
                         | "KCC20FeeTicket"
                         | "KCC20FeeEscrowV1"
+                        | "KCC20FeeRecipientV1"
                         | "KCC20OrderbookFeeHolderV1"
                         | "KCC20OrderbookFeeRootV1"
+                        | "KCC20OrderbookFeeAskV1"
+                        | "KCC20OrderbookFeeBidV1"
                         | "KCC20WrapperFeeV2"
+                        | "KCC20WrapperFeeArgentV2"
                 ),
                 "current import does not support this contract template"
             );
@@ -104,7 +110,16 @@ pub fn decode_outputs(outputs: &[CurrentOutput]) -> Result<Vec<DecodedCurrentOut
             } else {
                 constructor.clone()
             };
-            if template == "KCC20" {
+            // Both native and Argent profiles decode as KCC20. Only the native
+            // profile commits the extension format opened below.
+            let native_extensions = if template == "KCC20" {
+                tn12_indexer_decoder::token_profiles::profile_for_reveal(&reveal)
+                    .context("unknown current KCC20 profile")?
+                    .native_extensions
+            } else {
+                false
+            };
+            if native_extensions {
                 let extension = output
                     .extension
                     .as_ref()
@@ -131,7 +146,10 @@ pub fn decode_outputs(outputs: &[CurrentOutput]) -> Result<Vec<DecodedCurrentOut
             // Fee spends compare this state with the exact authenticated reveal.
             // Native covenant binding is retained in the import evidence, never
             // injected into templates that do not commit such a field.
-            if template == "KCC20WrapperFeeV2" {
+            if matches!(
+                template.as_str(),
+                "KCC20WrapperFeeV2" | "KCC20WrapperFeeArgentV2"
+            ) {
                 anyhow::ensure!(
                     state["authenticatedMarketId"] == output.covenant_id,
                     "current wrapper market binding mismatch"
@@ -212,11 +230,22 @@ impl PgPersister {
         let anchor_matches:bool=sqlx::query_scalar("SELECT blue_score=$2 AND timestamp_ms=$3 AND daa_score=$4 AND is_chain_block FROM blocks WHERE hash=$1")
             .bind(&hash).bind(score).bind(time).bind(i64::try_from(daa)?).fetch_one(&mut **conn).await?;
         anyhow::ensure!(anchor_matches, "bootstrap anchor conflicts with database");
-        // Pick a controller rather than a holder as a family's representative.
+        // A lineage contains multiple output templates. Prefer its controller,
+        // then root, then balance/account over orders and receipts, independent
+        // of manifest order. Each UTXO keeps its own exact decoded state.
         let rank = |d: &DecodedCurrentOutput| {
-            if d.template.contains("Wrapper") {
+            if matches!(
+                d.template.as_str(),
+                "KCC20WrapperFeeV2" | "KCC20WrapperFeeArgentV2"
+            ) {
+                4
+            } else if d.template == "KCC20OrderbookFeeRootV1"
+                || (d.template == "KCC20FeeTicket" && d.state["modeName"] == "root")
+            {
                 3
-            } else if d.state["modeName"] == "root" {
+            } else if matches!(d.template.as_str(), "KCC20" | "KCC20OrderbookFeeHolderV1")
+                || (d.template == "KCC20FeeEscrowV1" && d.state["roleName"] == "account")
+            {
                 2
             } else {
                 1
