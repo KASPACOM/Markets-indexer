@@ -46,6 +46,22 @@ class CaptureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing observation header'):
                 capture.seal_jsonl(target)
 
+    def test_completion_trailer_cannot_exceed_merger_budget(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'source.jsonl'
+            raw = '{"kind":"observation"}\n{"kind":"counts"}\n'
+            path.write_text(raw)
+            with patch.object(capture, 'SOURCE_FILE_LIMIT', len(raw.encode())):
+                with self.assertRaisesRegex(ValueError, 'byte budget'):
+                    capture.seal_jsonl(path)
+            self.assertEqual(path.read_text(), raw)
+            trailer = json.dumps({'kind': 'complete', 'data': {'rows': 1}}) + '\n'
+            limit = len((raw + trailer).encode())
+            with patch.object(capture, 'SOURCE_FILE_LIMIT', limit):
+                capture.seal_jsonl(path)
+            self.assertEqual(path.stat().st_size, limit)
+            self.assertEqual(path.read_text(), raw + trailer)
+
     def test_archived_fee_ticket_projection_retains_candidate_identities(self):
         document = {'rootId': '44' * 32, 'utilityTokenId': '55' * 32,
                     'supportedMarketIds': ['66' * 32], 'signedBody': 'omitted',
