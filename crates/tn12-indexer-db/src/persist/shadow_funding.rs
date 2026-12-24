@@ -154,13 +154,15 @@ impl PgPersister {
         &self,
         sequence: i64,
         reason: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let changed = sqlx::query(
             "UPDATE indexer_deferred_decodes SET attempts=attempts+1, \
              next_retry_at_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint + \
                  LEAST(3600000::bigint,60000::bigint*(1::bigint << LEAST(attempts,6)::int)), \
              last_error=$2,last_attempt_revision=$3 \
-             WHERE sequence=$1 AND status='pending' AND reason LIKE 'identity_dependency:%'",
+             WHERE sequence=$1 AND status='pending' AND reason LIKE 'identity_dependency:%' \
+             AND (next_retry_at_ms<=(extract(epoch FROM clock_timestamp())*1000)::bigint \
+                  OR last_attempt_revision IS DISTINCT FROM $3)",
         )
         .bind(sequence)
         .bind(format!("shadow_repair:retry:{}", reason.chars().take(1800).collect::<String>()))
@@ -168,19 +170,19 @@ impl PgPersister {
         .execute(&self.pool)
         .await?
         .rows_affected();
-        anyhow::ensure!(changed == 1, "identity repair obligation changed before retry scheduling");
-        Ok(())
+        Ok(changed == 1)
     }
 
     pub async fn mark_shadow_identity_repair_pruned(
         &self,
         sequence: i64,
         reason: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let changed = sqlx::query(
             "UPDATE indexer_deferred_decodes SET attempts=attempts+1, \
              next_retry_at_ms=9223372036854775807,last_error=$2,last_attempt_revision=$3 \
-             WHERE sequence=$1 AND status='pending' AND reason LIKE 'identity_dependency:%'",
+             WHERE sequence=$1 AND status='pending' AND reason LIKE 'identity_dependency:%' \
+             AND COALESCE(last_error,'') NOT LIKE 'shadow_repair:pruned_evidence:%'",
         )
         .bind(sequence)
         .bind(format!("shadow_repair:pruned_evidence:{}", reason.chars().take(1800).collect::<String>()))
@@ -188,8 +190,7 @@ impl PgPersister {
         .execute(&self.pool)
         .await?
         .rows_affected();
-        anyhow::ensure!(changed == 1, "identity repair obligation changed before pruned-evidence marking");
-        Ok(())
+        Ok(changed == 1)
     }
 
     /// Preview only. Caller must install the immutable proof in a new V2 plan.

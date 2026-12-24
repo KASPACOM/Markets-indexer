@@ -926,8 +926,9 @@ async fn repair_pending_batch(
                     writer.record_shadow_identity_repair_retry(sequence, reason).await?;
                 }
                 Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::PrunedEvidence { reason }) => {
-                    writer.mark_shadow_identity_repair_pruned(sequence, reason).await?;
-                    tracing::warn!(sequence, txid, reason, "identity repair retained but parent evidence was pruned");
+                    if writer.mark_shadow_identity_repair_pruned(sequence, reason).await? {
+                        tracing::warn!(sequence, txid, reason, "identity repair retained but parent evidence was pruned");
+                    }
                 }
                 None => {}
             }
