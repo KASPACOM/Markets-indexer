@@ -84,7 +84,8 @@ def inventory(sources, backend):
         if cid not in assets:
             assets[cid] = {'covenantId': cid, 'disposition': 'needs-verification',
                            'dependencyClosureVerified': False, 'outputs': [],
-                           'observedTemplates': [], 'evidence': [], 'backendReferences': []}
+                           'observedTemplates': [], 'evidence': [], 'backendReferences': [],
+                           'dependencyReferences': [], 'referencedBy': []}
         return assets[cid]
 
     for source in sources:
@@ -138,6 +139,25 @@ def inventory(sources, backend):
                     actual_counts['openOrders'] += 1
                 if kind == 'token':
                     actual_counts['tokenSummaries'] += 1
+                    # Summary references are observations even if the wrapper
+                    # has no indexed active outputs or backend lifecycle row.
+                    # Older captures use PostgreSQL's JSON bytea representation.
+                    wrappers = []
+                    for field in ('wrapperId', 'wrapper_id'):
+                        value = data.get(field)
+                        if value is None:
+                            continue
+                        if field == 'wrapper_id' and isinstance(value, str) and value.startswith('\\x'):
+                            value = value[2:]
+                        wrappers.append((field, identifier(value)))
+                    if len({value for _, value in wrappers}) > 1:
+                        raise ValueError('conflicting token-summary wrapper identifiers')
+                    for field, wrapper in wrappers:
+                        edge = {**reference, 'pointer': '/' + field,
+                                'relationship': 'token-summary-wrapper',
+                                'tokenId': cid, 'wrapperId': wrapper, 'verified': False}
+                        target['dependencyReferences'].append(edge)
+                        asset(wrapper)['referencedBy'].append(edge)
             elif kind == 'counts':
                 if declared_counts is not None:
                     raise ValueError('duplicate source counts')

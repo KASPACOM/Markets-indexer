@@ -40,9 +40,11 @@ SELECT jsonb_build_object('kind','covenant','data',jsonb_build_object(
  FROM covenants c WHERE c.covenant_id IN (
  SELECT covenant_id FROM covenant_utxos WHERE status='active' AND covenant_id IS NOT NULL
  UNION SELECT token_id FROM kcc20_token_summaries
+ UNION SELECT wrapper_id FROM kcc20_token_summaries WHERE wrapper_id IS NOT NULL
  UNION SELECT token_id FROM kcc20_owner_orders WHERE status='open') ORDER BY c.covenant_id;
 SELECT jsonb_build_object('kind','token','data',
- (to_jsonb(t)-'token_id')||jsonb_build_object('tokenId',encode(token_id,'hex')))
+ (to_jsonb(t)-'token_id'-'wrapper_id')||jsonb_build_object(
+ 'tokenId',encode(token_id,'hex'),'wrapperId',encode(wrapper_id,'hex')))
  FROM kcc20_token_summaries t ORDER BY token_id;
 SELECT jsonb_build_object('kind','order','data',
  (to_jsonb(t)-'token_id'-'txid')||jsonb_build_object('tokenId',encode(token_id,'hex'),
