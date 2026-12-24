@@ -687,25 +687,31 @@ async fn apply_plan(
         let writer = PgPersister::for_wrpc(writer_pool.clone(), network.to_owned())?
             .with_bounded_writer_lock_wait();
         let filtered = relevance_filter_enabled()?;
-        let apply_started = std::time::Instant::now();
+        // This is the only end-to-end, mode-comparable timer.  It deliberately
+        // includes pre-fence preparation in filtered scalar fallbacks and the
+        // fenced database work; detailed logs below describe the available
+        // sub-boundaries without pretending they are all independent.
+        let ingestion_started = std::time::Instant::now();
         let mut ordinal = cursor;
         let mut unrelated = 0i64;
         while ordinal < count {
-            let classification_started = std::time::Instant::now();
+            let window_started = std::time::Instant::now();
             let (advanced, plain) = if filtered {
                 writer.apply_shadow_ingestion_window(epoch, plan, ordinal).await?
             } else {
                 writer.apply_shadow_step(epoch, plan, ordinal).await?;
                 (1, 0)
             };
-            tracing::debug!(stage="ingestion_window", plan, ordinal,
-                transactions=advanced, plain, elapsed_us=classification_started.elapsed().as_micros() as u64,
+            tracing::debug!(stage="ingestion_window_total", plan, ordinal,
+                mode=if filtered { "filtered" } else { "reference_scalar" },
+                transactions=advanced, plain, elapsed_us=window_started.elapsed().as_micros() as u64,
                 "shadow stage timing");
             ordinal += advanced;
             unrelated += plain;
         }
-        tracing::info!(stage="application", plan, transactions=count-cursor, unrelated,
-            filtered, elapsed_us=apply_started.elapsed().as_micros() as u64,
+        tracing::info!(stage="plan_ingestion_total", plan, transactions=count-cursor, unrelated,
+            mode=if filtered { "filtered" } else { "reference_scalar" },
+            elapsed_us=ingestion_started.elapsed().as_micros() as u64,
             "shadow stage timing");
         let publication_started = std::time::Instant::now();
         project(&writer_pool).await?;

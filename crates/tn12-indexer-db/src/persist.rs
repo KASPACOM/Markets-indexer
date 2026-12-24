@@ -17,7 +17,7 @@ pub mod identity;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -1850,7 +1850,18 @@ impl PgPersister {
         conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         block_hash: &[u8],
     ) -> Result<RevertStats> {
-        self.revert_block_effects_tx(conn, block_hash, None, true).await
+        // PostgreSQL executes shadow undo capture/restore triggers within the
+        // statements below. This is therefore an operation timer, not an
+        // invented trigger-only measurement.
+        let started = Instant::now();
+        let stats = self.revert_block_effects_tx(conn, block_hash, None, true).await?;
+        tracing::debug!(
+            stage = "canonical_revert_effects_total",
+            block_hash = %hex::encode(block_hash),
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "persist stage timing"
+        );
+        Ok(stats)
     }
 
     async fn revert_block_effects_tx(
