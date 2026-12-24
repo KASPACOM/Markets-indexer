@@ -1,0 +1,38 @@
+name: Protocol identifier compatibility
+on:
+  push:
+    branches: [test/agent3-protocol-identifier]
+permissions:
+  contents: read
+jobs:
+  protocol-identifier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: python3 scripts/ci/verify_import.py
+      - run: cargo test --locked -p tn12-indexer-decoder
+      - run: cargo test --locked -p tn12-indexer-db --test protocol_identifier
+      - run: cargo test --locked -p tn12-indexer-db --test nacho_wide_deployment_payload
+      - run: cargo test --locked -p tn12-indexer-db --lib malformed_standard_kcc20_action_requires_deferred_interpretation
+      - run: cargo check --locked -p tn12-indexer-crawl
+      - name: Record revision and fixture identity
+        if: always()
+        run: |
+          git rev-parse HEAD > tested-sha.txt
+          sha256sum crates/tn12-indexer-decoder/fixtures/protocol-identifier-v1.json > fixture-sha256.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: protocol-identifier-${{ github.sha }}
+          path: |
+            tested-sha.txt
+            fixture-sha256.txt
