@@ -817,6 +817,42 @@ async fn project(pool: &PgPool) -> Result<()> {
 mod current_import_tests {
     use super::*;
 
+    #[sqlx::test(migrations = "../tn12-indexer-db/migrations")]
+    async fn cancelled_repair_preview_persists_backoff_without_changing_evidence(pool: PgPool) {
+        sqlx::raw_sql(shadow::MIGRATION).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=2000")
+            .execute(&pool).await.unwrap();
+        let sequence: i64 = sqlx::query_scalar(
+            "INSERT INTO indexer_deferred_decodes(txid,block_hash,blue_score,covenant_ids,raw_transaction,reason,status) \
+             VALUES($1,$2,1,'{}','{}','identity_dependency:fixture','pending') RETURNING sequence")
+            .bind(vec![1u8;32]).bind(vec![2u8;32]).fetch_one(&pool).await.unwrap();
+        let before: serde_json::Value = sqlx::query_scalar(
+            "SELECT to_jsonb(d) FROM indexer_deferred_decodes d WHERE sequence=$1")
+            .bind(sequence).fetch_one(&pool).await.unwrap();
+        // Selection does not read blocks; inspection does. Keep inspection
+        // blocked until the real preview deadline cancels its database future.
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE blocks IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker).await.unwrap();
+        let mut cursor = 0;
+        let error = scheduled_repair_batch("unused", &pool, "testnet-10", "unused", 1, &mut cursor)
+            .await.unwrap_err();
+        assert!(format!("{error:#}").contains("three-second budget"));
+        assert_eq!(cursor, sequence);
+        let scheduled: (i64, bool, String) = sqlx::query_as(
+            "SELECT attempts,next_retry_at_ms>(extract(epoch FROM clock_timestamp())*1000)::bigint,last_error \
+             FROM shadow_v2.identity_repair_schedule WHERE deferred_sequence=$1")
+            .bind(sequence).fetch_one(&pool).await.unwrap();
+        assert_eq!(scheduled, (1, true, "shadow_repair:retry:preview_timeout".into()));
+        let writer = PgPersister::for_wrpc(pool.clone(), "testnet-10".into()).unwrap();
+        assert!(writer.shadow_identity_repair_candidates(0, 1).await.unwrap().is_empty());
+        let after: serde_json::Value = sqlx::query_scalar(
+            "SELECT to_jsonb(d) FROM indexer_deferred_decodes d WHERE sequence=$1")
+            .bind(sequence).fetch_one(&pool).await.unwrap();
+        assert_eq!(before, after, "timeout scheduling must preserve pending evidence and coverage");
+        blocker.rollback().await.unwrap();
+    }
+
     #[test]
     fn independent_repair_has_its_own_command_and_bounded_poll_defaults() {
         let cli = Cli::try_parse_from([
