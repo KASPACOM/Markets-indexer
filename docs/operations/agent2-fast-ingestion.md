@@ -21,6 +21,14 @@ authenticated parent output facts under the existing writer lock. Earlier
 outputs in the batch are available to later transactions. Missing parent proof
 forces scalar processing. There is no negative membership cache.
 
+When filtering is enabled, scalar fallback also prepares one step's reveal
+classification on a blocking worker before acquiring either writer lock. It
+retains parser errors until existing dependency and opaque-routing checks actually
+need that input. The fenced transaction checks the exact durable evidence before
+using results; takeover and canonical ordering checks remain unchanged. Steps
+over 4 MiB or 4,096 inputs use the unchanged scalar path. The filter-disabled
+reference never enters this preparation path.
+
 The batch retains every original body, acceptance receipt, cursor and journal
 entry. It skips domain processing only for proven unrelated transfers. Evidence
 retirement remains disabled pending future-spend and archive closure proof.
@@ -55,8 +63,9 @@ still has serialization cost even when returned JSON is bounded.
 
 With `RUST_LOG=info`, stage logs report source fetch/preparation, application and
 projection. Debug logs additionally report plain classification and admission.
-Application includes decoding and trigger-based undo; these are not yet measured
-independently. Do not present combined timing as separate stage measurements.
+Protocol preparation reports fetch and pure classification time separately.
+Fenced application still includes state-dependent decoding and trigger-based undo;
+these are not yet measured independently. Do not present combined timing as separate stage measurements.
 
 Use `storage_sample.py` with the isolated target's `SHADOW_DATABASE_URL` for
 database/table/index bytes, cluster WAL and lock waiters. Measure filesystem
@@ -73,8 +82,8 @@ replay; independent decoding/application/undo timings; 60-minute representative
 and 1.5x peak runs; cleanup/repair/API contention; and 24-hour live operation.
 No live throughput or p95 claim follows from these synthetic tests.
 
-Further implementation remains for off-writer protocol decoding, independently
-scheduled repair with persisted backoff/pruned-evidence status, and safe evidence
+Further implementation remains for the remaining state-dependent decoding seams,
+independently scheduled repair with persisted backoff/pruned-evidence status, and safe evidence
 compaction. Existing missing-identity deferral and coverage fences are preserved.
 This increment does not claim to implement that entire scheduling/retention work.
 
