@@ -117,6 +117,27 @@ database/table/index bytes, cluster WAL and lock waiters. Measure filesystem
 headroom separately. WAL counters require an isolated cluster or attribution to
 other cluster activity, and reset detection.
 
+For PostgreSQL 15/16 isolated targets, `function_stats.py` samples the installed
+`shadow_v2_write` row trigger / `shadow_v2.guard_write` function and the
+`shadow_v2_guard` statement trigger / `shadow_v2.guard_statement` function.
+It is read-only: it never enables `track_functions`, resets counters, or asks
+writers to flush statistics. Capture more than one sample from one monotonic
+observer, then report only compatible cumulative deltas:
+
+```bash
+python3 scripts/performance/function_stats.py >> "$FUNCTION_STATS_JSONL"
+python3 scripts/performance/function_stats.py --report "$FUNCTION_STATS_JSONL"
+```
+
+The sampler records the server version, `track_functions`, server start,
+database statistics reset timestamp, statistics-snapshot timestamp, and that no
+flush was requested. `track_functions=pl` or `all` is required because both
+functions are PL/pgSQL; disabled tracking, an absent exact target row, changed
+trigger scope, restart/reset provenance, or decreasing counters makes the
+report unavailable. Function counters are cumulative across all database work;
+the nested guard/fence scopes overlap. Never sum or subtract them to claim
+SQL-only time, per-transaction undo time, or acceptance-to-query latency.
+
 `visibility_report.py` consumes node acceptance and verified public query
 observations from one monotonic clock domain. Its module documentation defines
 the JSONL input. Missing transactions stay in the denominator; a late result
@@ -151,6 +172,36 @@ paths. Safe compaction needs a retained-proof policy that demonstrates all of:
 None of those live prerequisites is proven by the captured source or synthetic
 tests. Evidence retirement therefore remains disabled; this work performs no
 deletion or database change.
+
+#### Authenticated unrelated-parent dependency
+
+The current fast path does **not** retain a standalone authenticated parent
+output fact when it retires a step body. `authenticated_plain_inputs` resolves a
+parent through `shadow_v2.acceptance_events` (accepted transaction and canonical
+block), then reads that exact `shadow_v2.steps.evidence` body and validates the
+requested output's index, amount, public-key script, optional address, and
+absence of covenant fields. It also admits earlier outputs from the same batch.
+`shadow_identity` separately relies on canonical `covenant_utxos`, deferred
+coverage, and raw retained evidence when an input needs covenant identity.
+
+The existing opt-in retention SQL blocks semantic undo and direct
+funding-repair references, but it does not materialize those authenticated plain
+output facts before retiring an otherwise unrelated parent body. A later child
+therefore falls back from the authenticated unrelated fast path when that body
+is absent. Do not call that a safe evidence-retirement proof.
+
+A narrowly safe future implementation must first introduce a durable,
+fenced `shadow_v2` parent-output fact keyed by exact accepted transaction,
+acceptance block, plan/cursor, output index, and body digest; it must contain the
+validated output facts needed by `authenticated_plain_inputs`, not a payload or
+source hint. Populate it from the immutable body in the same retirement plan,
+make the fast path verify its acceptance/block/digest binding before use, and
+retain the original body on any ambiguous, covenant, deferred, repair, reorg, or
+archive-closure dependency. Only then may an explicit, resumable retirement
+journal retire an eligible body after paired reference/filter replay proves
+unchanged canonical deltas, public coverage, deferred evidence, recovery, and
+future-spend behavior. The retention floor, verified archive/seed boundary,
+guard-enabled restore test, and a tested restoration path are mandatory gates.
 
 ## Rollback
 
