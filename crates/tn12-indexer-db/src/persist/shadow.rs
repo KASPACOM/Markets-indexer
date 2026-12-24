@@ -6,6 +6,19 @@ impl PgPersister {
     /// Read the durable step under ownership and atomically commit its effects,
     /// trigger-captured preimages and exact progress. A replayed cursor is a no-op.
     pub async fn apply_shadow_step(&self, epoch: i64, plan: i64, cursor: i64) -> Result<bool> {
+        self.apply_shadow_step_inner(epoch, plan, cursor, None).await
+    }
+
+    pub(super) async fn apply_shadow_prepared_step(&self, epoch: i64, plan: i64, cursor: i64) -> Result<bool> {
+        let prepared = self.prepare_shadow_step(plan, cursor).await?;
+        self.apply_shadow_step_inner(epoch, plan, cursor, prepared).await
+    }
+
+    async fn apply_shadow_step_inner(
+        &self, epoch: i64, plan: i64, cursor: i64,
+        mut prepared: Option<shadow_prepare::PreparedStep>,
+    ) -> Result<bool> {
+        let application_started = std::time::Instant::now();
         let mut conn = self.pool.begin().await?;
         Self::set_persist_query_limits(&mut conn).await?;
         let stored: i64 = sqlx::query_scalar("SELECT cursor FROM shadow_v2.fence($1,$2)")
@@ -27,6 +40,10 @@ impl PgPersister {
         .fetch_one(&mut *conn)
         .await?;
         let evidence: Value = step.get("evidence");
+        if let Some(prepared) = &prepared {
+            anyhow::ensure!(step.get::<String, _>("kind") == "apply" && prepared.evidence == evidence,
+                "prepared shadow evidence changed before application");
+        }
         match step.get::<String, _>("kind").as_str() {
             "apply" => {
                 let body: RestTransaction = serde_json::from_value(evidence)?;
@@ -46,7 +63,8 @@ impl PgPersister {
                         .execute(&mut *conn)
                         .await?;
                     let result = self
-                        .persist_tx_effects(&mut conn, &body, None, false, None)
+                        .persist_tx_effects_prepared(&mut conn, &body, None, false, None,
+                            prepared.as_mut().map(|p| &mut p.reveals))
                         .await;
                     match result {
                         Err(error)
@@ -152,6 +170,10 @@ impl PgPersister {
             .execute(&mut *conn)
             .await?;
         conn.commit().await?;
+        tracing::debug!(stage = "fenced_application", plan, cursor,
+            prepared = prepared.is_some(),
+            elapsed_us = application_started.elapsed().as_micros() as u64,
+            "shadow stage timing");
         Ok(true)
     }
 }

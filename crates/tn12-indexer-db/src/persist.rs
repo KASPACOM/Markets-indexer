@@ -6,6 +6,7 @@
 
 mod shadow;
 mod shadow_plain;
+mod shadow_prepare;
 pub mod current_import;
 mod shadow_identity;
 mod shadow_funding;
@@ -2655,11 +2656,24 @@ impl PgPersister {
 
     async fn persist_tx_effects(
         &self,
+        conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        source_body: &RestTransaction,
+        required_outpoints: Option<&HashSet<(String, i32)>>,
+        replay_deferred: bool,
+        forced_reason: Option<&str>,
+    ) -> Result<(PersistStats, bool, Vec<(Vec<u8>, claim::ClaimedDeployment)>)> {
+        self.persist_tx_effects_prepared(conn, source_body, required_outpoints,
+            replay_deferred, forced_reason, None).await
+    }
+
+    async fn persist_tx_effects_prepared(
+        &self,
         mut conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         source_body: &RestTransaction,
         required_outpoints: Option<&HashSet<(String, i32)>>,
         replay_deferred: bool,
         forced_reason: Option<&str>,
+        mut prepared: Option<&mut shadow_prepare::PreparedReveals>,
     ) -> Result<(PersistStats, bool, Vec<(Vec<u8>, claim::ClaimedDeployment)>)> {
         let normalized_tx = source_body.with_normalized_missing_output_indexes();
         let tx = &normalized_tx;
@@ -2856,7 +2870,10 @@ impl PgPersister {
                 let mut is_kcom_action = false;
                 if let Some(reveal) = reveal.as_ref() {
                     if let Some(classification) =
-                        (!opaque).then(|| classify_reveal_checked(&self.decoders, &sig_script, reveal)).transpose()?.flatten()
+                        (!opaque).then(|| {
+                            prepared.as_mut().and_then(|p| p.take(input_index))
+                                .unwrap_or_else(|| classify_reveal_checked(&self.decoders, &sig_script, reveal))
+                        }).transpose()?.flatten()
                     {
                         if is_kcc20_template(&classification.template_name) {
                             refresh_kcc20_markets = true;

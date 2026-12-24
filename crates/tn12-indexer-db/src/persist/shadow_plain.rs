@@ -82,7 +82,7 @@ impl PgPersister {
         }
         let count = examined.max(1);
         for ordinal in cursor..cursor + count {
-            self.apply_shadow_step(epoch, plan, ordinal).await?;
+            self.apply_shadow_prepared_step(epoch, plan, ordinal).await?;
         }
         Ok((count, 0))
     }
