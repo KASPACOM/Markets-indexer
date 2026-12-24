@@ -161,7 +161,21 @@ impl PgPersister {
             (1..=32).contains(&limit),
             "repair candidate limit must be 1..32"
         );
-        Ok(sqlx::query_as("SELECT d.sequence,encode(d.txid,'hex') FROM indexer_deferred_decodes d LEFT JOIN shadow_v2.identity_repair_schedule s ON s.deferred_sequence=d.sequence AND s.txid=d.txid AND s.block_hash=d.block_hash AND s.evidence_digest=pg_catalog.sha256(convert_to(d.raw_transaction::text,'UTF8')) AND s.evidence=d.raw_transaction WHERE d.status='pending' AND d.reason LIKE 'identity_dependency:%' AND s.pruned_at_ms IS NULL AND (s.next_retry_at_ms IS NULL OR s.next_retry_at_ms<=(extract(epoch FROM clock_timestamp())*1000)::bigint OR s.last_attempt_revision IS DISTINCT FROM $3) AND d.sequence>$1 AND d.blue_score<=(SELECT checkpoint_score-1000 FROM shadow_v2.control WHERE active_plan IS NULL) ORDER BY d.sequence LIMIT $2")
+        Ok(sqlx::query_as("SELECT d.sequence,encode(d.txid,'hex') FROM indexer_deferred_decodes d LEFT JOIN shadow_v2.identity_repair_schedule s ON s.deferred_sequence=d.sequence AND s.txid=d.txid AND s.block_hash=d.block_hash AND s.evidence_digest=pg_catalog.sha256(convert_to(d.raw_transaction::text,'UTF8')) AND s.evidence=d.raw_transaction WHERE d.status='pending' AND d.reason LIKE 'identity_dependency:%' AND s.pruned_at_ms IS NULL AND (s.next_retry_at_ms IS NULL OR s.last_attempt_revision IS DISTINCT FROM $3 OR (s.attempts<12 AND s.next_retry_at_ms<=(extract(epoch FROM clock_timestamp())*1000)::bigint)) AND d.sequence>$1 AND d.blue_score<=(SELECT checkpoint_score-1000 FROM shadow_v2.control WHERE active_plan IS NULL) ORDER BY d.sequence LIMIT $2")
+            .bind(after).bind(i64::try_from(limit)?).bind(format!("shadow-repair:{}", tn12_indexer_decoder::revision())).fetch_all(&self.pool).await?)
+    }
+
+    /// Existing inline repair selection, retained for the unchanged runtime path.
+    pub async fn legacy_shadow_identity_repair_candidates(
+        &self,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String)>> {
+        anyhow::ensure!(
+            (1..=32).contains(&limit),
+            "repair candidate limit must be 1..32"
+        );
+        Ok(sqlx::query_as("SELECT sequence,encode(txid,'hex') FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%' AND next_retry_at_ms<=(extract(epoch FROM clock_timestamp())*1000)::bigint AND last_attempt_revision IS DISTINCT FROM $3 AND sequence>$1 AND blue_score<=(SELECT checkpoint_score-1000 FROM shadow_v2.control WHERE active_plan IS NULL) ORDER BY sequence LIMIT $2")
             .bind(after).bind(i64::try_from(limit)?).bind(format!("shadow-repair:{}", tn12_indexer_decoder::revision())).fetch_all(&self.pool).await?)
     }
 
@@ -171,19 +185,20 @@ impl PgPersister {
         reason: &str,
     ) -> Result<bool> {
         let changed = sqlx::query_scalar::<_, bool>(
-            "INSERT INTO shadow_v2.identity_repair_schedule AS s(deferred_sequence,txid,block_hash,evidence,attempts,next_retry_at_ms,last_error,last_attempt_revision) \
-             SELECT d.sequence,d.txid,d.block_hash,d.raw_transaction,1, \
+            "INSERT INTO shadow_v2.identity_repair_schedule AS s(deferred_sequence,txid,block_hash,evidence,evidence_digest,attempts,next_retry_at_ms,last_error,last_attempt_revision) \
+             SELECT d.sequence,d.txid,d.block_hash,d.raw_transaction,pg_catalog.sha256(convert_to(d.raw_transaction::text,'UTF8')),1, \
                 (extract(epoch FROM clock_timestamp())*1000)::bigint + 60000, $2,$3 \
              FROM indexer_deferred_decodes d WHERE d.sequence=$1 AND d.status='pending' \
                 AND d.reason LIKE 'identity_dependency:%' \
              ON CONFLICT(deferred_sequence,txid,block_hash,evidence_digest) DO UPDATE SET \
-                attempts=s.attempts+1, \
+                attempts=CASE WHEN s.last_attempt_revision IS DISTINCT FROM EXCLUDED.last_attempt_revision THEN 1 ELSE s.attempts+1 END, \
                 next_retry_at_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint + \
-                    LEAST(3600000::bigint,60000::bigint*(1::bigint << LEAST(s.attempts,6)::int)), \
+                    CASE WHEN s.last_attempt_revision IS DISTINCT FROM EXCLUDED.last_attempt_revision THEN 60000::bigint \
+                    ELSE LEAST(3600000::bigint,60000::bigint*(1::bigint << LEAST(s.attempts,6)::int)) END, \
                 last_error=EXCLUDED.last_error,last_attempt_revision=EXCLUDED.last_attempt_revision \
              WHERE s.evidence=EXCLUDED.evidence AND s.pruned_at_ms IS NULL \
-                AND (s.next_retry_at_ms<=(extract(epoch FROM clock_timestamp())*1000)::bigint \
-                     OR s.last_attempt_revision IS DISTINCT FROM EXCLUDED.last_attempt_revision) \
+                AND (s.last_attempt_revision IS DISTINCT FROM EXCLUDED.last_attempt_revision \
+                     OR (s.attempts<12 AND s.next_retry_at_ms<=(extract(epoch FROM clock_timestamp())*1000)::bigint)) \
              RETURNING true",
         )
         .bind(sequence)
@@ -200,8 +215,8 @@ impl PgPersister {
         reason: &str,
     ) -> Result<bool> {
         let changed = sqlx::query_scalar::<_, bool>(
-            "INSERT INTO shadow_v2.identity_repair_schedule AS s(deferred_sequence,txid,block_hash,evidence,attempts,next_retry_at_ms,last_error,last_attempt_revision,pruned_at_ms) \
-             SELECT d.sequence,d.txid,d.block_hash,d.raw_transaction,1,9223372036854775807,$2,$3, \
+            "INSERT INTO shadow_v2.identity_repair_schedule AS s(deferred_sequence,txid,block_hash,evidence,evidence_digest,attempts,next_retry_at_ms,last_error,last_attempt_revision,pruned_at_ms) \
+             SELECT d.sequence,d.txid,d.block_hash,d.raw_transaction,pg_catalog.sha256(convert_to(d.raw_transaction::text,'UTF8')),1,9223372036854775807,$2,$3, \
                 (extract(epoch FROM clock_timestamp())*1000)::bigint \
              FROM indexer_deferred_decodes d WHERE d.sequence=$1 AND d.status='pending' \
                 AND d.reason LIKE 'identity_dependency:%' \

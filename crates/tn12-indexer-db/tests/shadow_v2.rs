@@ -883,6 +883,55 @@ async fn bounded_repair_scan_skips_missing_roots_and_waits_for_maturity(pool: Pg
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn identity_repair_retry_budget_is_finite_and_decoder_revision_rearms_it(pool: PgPool) {
+    let (child, _) = pending_plain_funding(&pool).await;
+    let writer = PgPersister::new(pool.clone());
+    let sequence: i64 = sqlx::query_scalar("SELECT sequence FROM indexer_deferred_decodes WHERE txid=$1")
+        .bind(hex::decode(&child.transaction_id).unwrap()).fetch_one(&pool).await.unwrap();
+    for _ in 0..12 {
+        assert!(writer.record_shadow_identity_repair_retry(sequence, "still_missing").await.unwrap());
+        sqlx::query("UPDATE shadow_v2.identity_repair_schedule SET next_retry_at_ms=0 WHERE deferred_sequence=$1")
+            .bind(sequence).execute(&pool).await.unwrap();
+    }
+    assert!(!writer.record_shadow_identity_repair_retry(sequence, "budget_exhausted").await.unwrap());
+    let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM shadow_v2.identity_repair_schedule WHERE deferred_sequence=$1")
+        .bind(sequence).fetch_one(&pool).await.unwrap();
+    assert_eq!(attempts, 12);
+    sqlx::query("UPDATE shadow_v2.identity_repair_schedule SET last_attempt_revision='older-decoder' WHERE deferred_sequence=$1")
+        .bind(sequence).execute(&pool).await.unwrap();
+    assert!(writer.record_shadow_identity_repair_retry(sequence, "new_decoder").await.unwrap());
+    let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM shadow_v2.identity_repair_schedule WHERE deferred_sequence=$1")
+        .bind(sequence).fetch_one(&pool).await.unwrap();
+    assert_eq!(attempts, 1);
+    let pending: bool = sqlx::query_scalar("SELECT status='pending' FROM indexer_deferred_decodes WHERE sequence=$1")
+        .bind(sequence).fetch_one(&pool).await.unwrap();
+    assert!(pending);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn original_inline_repair_selection_does_not_require_scheduler_schema(pool: PgPool) {
+    let _ = pending_plain_funding(&pool).await;
+    sqlx::query("DROP TABLE shadow_v2.identity_repair_schedule").execute(&pool).await.unwrap();
+    let writer = PgPersister::new(pool.clone());
+    writer.legacy_shadow_identity_repair_candidates(0, 1).await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn additive_repair_schedule_upgrade_preserves_canonical_state(pool: PgPool) {
+    let (child, _) = pending_plain_funding(&pool).await;
+    let before = deferred_coverage(&pool).await;
+    sqlx::query("DROP TABLE shadow_v2.identity_repair_schedule").execute(&pool).await.unwrap();
+    for _ in 0..2 {
+        sqlx::raw_sql(include_str!("../shadow-migrations/003_identity_repair_schedule.sql"))
+            .execute(&pool).await.unwrap();
+    }
+    let sequence: i64 = sqlx::query_scalar("SELECT sequence FROM indexer_deferred_decodes WHERE txid=$1")
+        .bind(hex::decode(&child.transaction_id).unwrap()).fetch_one(&pool).await.unwrap();
+    assert!(PgPersister::new(pool.clone()).record_shadow_identity_repair_retry(sequence, "upgrade").await.unwrap());
+    assert_eq!(deferred_coverage(&pool).await, before);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn identity_repair_retry_is_bounded_and_preserves_incomplete_coverage(pool: PgPool) {
     let (child, _) = pending_plain_funding(&pool).await;
     let writer = PgPersister::new(pool.clone());

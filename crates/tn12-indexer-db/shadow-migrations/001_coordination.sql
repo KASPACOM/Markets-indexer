@@ -104,9 +104,8 @@ CREATE TABLE shadow_v2.identity_repair_schedule (
     txid bytea NOT NULL CHECK (octet_length(txid) = 32),
     block_hash bytea NOT NULL CHECK (octet_length(block_hash) = 32),
     evidence jsonb NOT NULL CHECK (octet_length(evidence::text) <= 8388608),
-    evidence_digest bytea GENERATED ALWAYS AS
-        (pg_catalog.sha256(convert_to(evidence::text, 'UTF8'))) STORED
-        CHECK (octet_length(evidence_digest) = 32),
+    evidence_digest bytea NOT NULL CHECK (octet_length(evidence_digest) = 32
+        AND evidence_digest = pg_catalog.sha256(convert_to(evidence::text, 'UTF8'))),
     attempts bigint NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     next_retry_at_ms bigint NOT NULL DEFAULT 0,
     last_error text,
