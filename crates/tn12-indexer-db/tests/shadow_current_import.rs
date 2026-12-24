@@ -1362,4 +1362,18 @@ async fn current_native_mint_represents_mixed_family_in_both_manifest_orders(poo
     }
     let holders:i64=sqlx::query_scalar("SELECT count(*) FROM covenant_utxos WHERE state->>'amount'='10' AND state->>'isMintAuthority'='false'").fetch_one(&pool).await.unwrap();
     assert_eq!(holders,2);
+    // Exercise the shipped summary query through the same fenced pool contract
+    // used by publication; imported authority fields are nested metadata here.
+    let projection = sqlx::postgres::PgPoolOptions::new().max_connections(1)
+        .after_connect(move |conn, _| Box::pin(async move {
+            sqlx::query("SELECT set_config('shadow_v2.epoch',$1,false),set_config('shadow_v2.plan',$2,false)")
+                .bind(epoch.to_string()).bind(plan.to_string()).execute(conn).await?;
+            Ok(())
+        }))
+        .connect_with(pool.connect_options().as_ref().clone()).await.unwrap();
+    repo::refresh_kcc20_token_summaries(&projection).await.unwrap();
+    projection.close().await;
+    let supplies: Vec<String> = sqlx::query_scalar("SELECT remaining_supply::text FROM kcc20_token_summaries ORDER BY token_id")
+        .fetch_all(&pool).await.unwrap();
+    assert_eq!(supplies, vec!["90", "90"]);
 }
