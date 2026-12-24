@@ -34,6 +34,16 @@ async fn parent_evidence_pruned(
     conn: &mut sqlx::PgConnection,
     body: &RestTransaction,
 ) -> Result<bool> {
+    let parents: Vec<Vec<u8>> = body
+        .inputs
+        .iter()
+        .filter(|input| body.needs_input_identity(input))
+        .map(|input| hex::decode(&input.previous_outpoint_hash))
+        .collect::<std::result::Result<_, _>>()?;
+    // A current fact is a durable replacement for this one P2PK output, not
+    // for its transaction body. Retained evidence remains authoritative when
+    // present; an absent/mismatched fact leaves the existing pruned result.
+    let facts = shadow_plain::authenticated_plain_output_facts(conn, &parents).await?;
     for input in &body.inputs {
         if !body.needs_input_identity(input) {
             continue;
@@ -47,6 +57,11 @@ async fn parent_evidence_pruned(
         {
             continue;
         }
+        let parent = hex::decode(&input.previous_outpoint_hash)?;
+        let vout = input.previous_outpoint_index.parse::<i32>()?;
+        if facts.contains_key(&(parent.clone(), vout)) {
+            continue;
+        }
         let pruned: bool = sqlx::query_scalar(
             "SELECT to_regclass('shadow_v2.retention_floor') IS NOT NULL \
              AND EXISTS(SELECT 1 FROM shadow_v2.acceptance_events a \
@@ -57,7 +72,7 @@ async fn parent_evidence_pruned(
                  JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block \
                  WHERE a.txid=$1 AND a.kind='accepted' AND s.kind='apply')",
         )
-        .bind(hex::decode(&input.previous_outpoint_hash)?)
+        .bind(parent)
         .fetch_one(&mut *conn)
         .await?;
         if pruned {
@@ -83,13 +98,28 @@ pub(super) async fn hydrate(
         .iter()
         .map(|i| body.needs_input_identity(i))
         .collect();
+    let parents: Vec<Vec<u8>> = body
+        .inputs
+        .iter()
+        .zip(&needs)
+        .filter(|(_, needed)| **needed)
+        .map(|(input, _)| hex::decode(&input.previous_outpoint_hash))
+        .collect::<std::result::Result<_, _>>()?;
+    let facts = shadow_plain::authenticated_plain_output_facts(conn, &parents).await?;
     let mut proofs = Vec::new();
     for (input, needed) in body.inputs.iter_mut().zip(needs) {
         if !needed {
             continue;
         }
         let parent = retained_parent(&mut *conn, &input.previous_outpoint_hash).await?;
-        let Some(parent) = parent else { continue };
+        let Some(parent) = parent else {
+            let id = hex::decode(&input.previous_outpoint_hash)?;
+            let vout = input.previous_outpoint_index.parse::<i32>()?;
+            if let Some(fact) = facts.get(&(id, vout)) {
+                shadow_plain::hydrate_input_from_authenticated_plain_output(input, fact)?;
+            }
+            continue;
+        };
         let proof: RestTransaction = serde_json::from_value(parent.clone())?;
         anyhow::ensure!(
             proof.is_accepted
