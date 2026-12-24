@@ -53,20 +53,23 @@ def observed_network(record):
     return found
 
 
-def backend_ids(value, path=''):
+def backend_ids(value, path='', inherited_network=None):
     if isinstance(value, dict):
+        # Network scope follows the same object/array ancestry as the identity.
+        # A child cannot lend its provenance to siblings or conceal a conflict.
+        network = observed_network(value) or inherited_network
         for key, child in value.items():
             location = path + '/' + key
             if key in ID_KEYS and isinstance(child, str) and HEX.fullmatch(child):
-                yield child, location
+                yield child, location, network
             if key in ID_ARRAY_KEYS and isinstance(child, list):
                 for index, value in enumerate(child):
                     if isinstance(value, str) and HEX.fullmatch(value):
-                        yield value, location + '/' + str(index)
-            yield from backend_ids(child, location)
+                        yield value, location + '/' + str(index), network
+            yield from backend_ids(child, location, network)
     elif isinstance(value, list):
         for index, child in enumerate(value):
-            yield from backend_ids(child, path + '/' + str(index))
+            yield from backend_ids(child, path + '/' + str(index), inherited_network)
 
 
 def inventory(sources, backend):
@@ -173,13 +176,12 @@ def inventory(sources, backend):
         if not isinstance(rows, list):
             raise ValueError('backend collection must contain document observations')
         for index, row in enumerate(rows):
-            row_network = observed_network(row)
-            if isinstance(row.get('tokenIdentity'), dict):
-                row_network = observed_network(row['tokenIdentity']) or row_network
-            for cid, pointer in backend_ids(row):
+            if not isinstance(row, dict):
+                raise ValueError('backend document observation must be an object')
+            for cid, pointer, network in backend_ids(row, inherited_network=backend_network):
                 asset(cid)['backendReferences'].append({'collection': collection, 'index': index,
                     'pointer': pointer, 'kind': 'unverified-identity-hint',
-                    'observedNetwork': row_network or backend_network})
+                    'observedNetwork': network})
 
     known_network = (TARGET_NETWORK if backend_network == TARGET_NETWORK and
                      all(o['observedNetwork'] == TARGET_NETWORK for o in observations) else None)
