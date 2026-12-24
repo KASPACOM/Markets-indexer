@@ -1105,12 +1105,16 @@ fn offline_manifest_budget_is_explicit_and_ordinary_decode_stays_small() {
     );
     assert_eq!(
         parse_offline_seed(&vec![b' '; OFFLINE_SEED_BYTES + 1], "testnet-10", "fixture")
-            .err().expect("oversized manifest must fail before parsing").to_string(),
+            .err()
+            .expect("oversized manifest must fail before parsing")
+            .to_string(),
         "offline seed manifest exceeds 128 MiB"
     );
     assert_eq!(
         decode_offline_seed_outputs(&vec![argent_holder(); OFFLINE_SEED_OUTPUTS + 1])
-            .err().expect("output count must fail before duplicate validation").to_string(),
+            .err()
+            .expect("output count must fail before duplicate validation")
+            .to_string(),
         "offline seed requires 1..4096 outputs"
     );
 }
@@ -1126,21 +1130,45 @@ async fn offline_seed_accepts_unvalidated_fresh_floor_without_running_follower(p
         .execute(&pool).await.unwrap();
     let before = snapshot(&pool).await;
     validate_offline_seed_target(&mut *pool.acquire().await.unwrap(), &"a1".repeat(32))
-        .await.unwrap();
-    assert_eq!(snapshot(&pool).await, before, "preview must not admit or mutate the source");
-    sqlx::raw_sql(shadow::OFFLINE_CURRENT_SEED_MIGRATION).execute(&pool).await.unwrap();
-    sqlx::query("SELECT shadow_v2.install_guards()").execute(&pool).await.unwrap();
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot(&pool).await,
+        before,
+        "preview must not admit or mutate the source"
+    );
+    sqlx::raw_sql(shadow::OFFLINE_CURRENT_SEED_MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT shadow_v2.install_guards()")
+        .execute(&pool)
+        .await
+        .unwrap();
     let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('offline-fresh-floor')")
-        .fetch_one(&pool).await.unwrap();
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     let evidence = offline_evidence(vec![argent_holder()], 0);
     let rejected = sqlx::query("SELECT shadow_v2.begin_offline_current_seed($1,$2)")
-        .bind(epoch).bind(evidence.clone()).execute(&pool).await.unwrap_err();
-    assert!(rejected.to_string().contains("offline seed requires empty fresh DEV"));
+        .bind(epoch)
+        .bind(evidence.clone())
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(rejected
+        .to_string()
+        .contains("offline seed requires empty fresh DEV"));
     let mut tx = pool.begin().await.unwrap();
     record_offline_seed_source_validation(&mut tx, epoch, &"a1".repeat(32), 10, 10000)
-        .await.unwrap();
+        .await
+        .unwrap();
     let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_offline_current_seed($1,$2)")
-        .bind(epoch).bind(evidence).fetch_one(&mut *tx).await.unwrap();
+        .bind(epoch)
+        .bind(evidence)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let writer = PgPersister::new(pool.clone()).with_bounded_writer_lock_wait();
     assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
@@ -1154,15 +1182,32 @@ async fn offline_source_admission_rejects_changed_owner_score_or_time(pool: PgPo
     use tn12_indexer_db::persist::current_import::record_offline_seed_source_validation;
     initialize(&pool).await;
     sqlx::query("UPDATE shadow_v2.control SET source_validated=false,source_checked_at=NULL")
-        .execute(&pool).await.unwrap();
+        .execute(&pool)
+        .await
+        .unwrap();
     let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('offline-source-race')")
-        .fetch_one(&pool).await.unwrap();
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     let before = snapshot(&pool).await;
-    for (candidate_epoch, score, time) in [(epoch + 1, 10, 10000), (epoch, 11, 10000), (epoch, 10, 10001)] {
+    for (candidate_epoch, score, time) in [
+        (epoch + 1, 10, 10000),
+        (epoch, 11, 10000),
+        (epoch, 10, 10001),
+    ] {
         let error = record_offline_seed_source_validation(
-            &mut *pool.acquire().await.unwrap(), candidate_epoch, &"a1".repeat(32), score, time,
-        ).await.unwrap_err();
-        assert_eq!(error.to_string(), "offline seed ownership or floor changed during live verification");
+            &mut *pool.acquire().await.unwrap(),
+            candidate_epoch,
+            &"a1".repeat(32),
+            score,
+            time,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "offline seed ownership or floor changed during live verification"
+        );
         assert_eq!(snapshot(&pool).await, before);
     }
 }
@@ -1243,7 +1288,11 @@ async fn offline_seed_late_failure_rolls_back_effects_undo_and_cursor(pool: PgPo
         offline_begin(&pool, offline_evidence(vec![argent_holder()], 0)).await;
     sqlx::raw_sql("CREATE FUNCTION reject_offline_fixture() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture late seed write'; END $$; CREATE TRIGGER reject_offline_fixture BEFORE INSERT ON covenant_utxos FOR EACH ROW EXECUTE FUNCTION reject_offline_fixture();").execute(&pool).await.unwrap();
     let before = snapshot(&pool).await;
-    assert!(writer.apply_shadow_step(epoch, plan, 0).await.is_err());
+    let error = writer.apply_shadow_step(epoch, plan, 0).await.unwrap_err();
+    assert!(
+        error.to_string().contains("fixture late seed write"),
+        "expected the injected late write failure, got {error}"
+    );
     assert_eq!(snapshot(&pool).await, before);
 }
 
@@ -1334,34 +1383,63 @@ async fn current_native_mint_represents_mixed_family_in_both_manifest_orders(poo
     let mut extension = native_holder().0.extension.unwrap();
     extension["mintPolicy"] = json!(2);
     extension["remainingSupply"] = json!("90");
-    extension.as_object_mut().unwrap().remove("holderExtensionCommitment");
-    let mut args = extension.as_object().unwrap().iter()
-        .map(|(name,value)|json!({"name":name,"value":value})).collect::<Vec<_>>();
+    extension
+        .as_object_mut()
+        .unwrap()
+        .remove("holderExtensionCommitment");
+    let mut args = extension
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, value)| json!({"name":name,"value":value}))
+        .collect::<Vec<_>>();
     args.push(json!({"name":"premintSupply","value":"10"}));
-    let states = kcc20_standard::deploy_output_states_from_claimed_args(&json!({"args":args})).unwrap();
-    let mint = states.iter().find(|x|x.state["amount"]=="0").unwrap().state.clone();
-    let holder = states.iter().find(|x|x.state["amount"]=="10").unwrap().state.clone();
+    let states =
+        kcc20_standard::deploy_output_states_from_claimed_args(&json!({"args":args})).unwrap();
+    let mint = states
+        .iter()
+        .find(|x| x.state["amount"] == "0")
+        .unwrap()
+        .state
+        .clone();
+    let holder = states
+        .iter()
+        .find(|x| x.state["amount"] == "10")
+        .unwrap()
+        .state
+        .clone();
     extension["holderExtensionCommitment"] = holder["extensionCommitment"].clone();
     let mut outputs = Vec::new();
-    for (family,order) in [(0x81u8,[&holder,&mint]),(0x82u8,[&mint,&holder])] {
-        for (index,state) in order.into_iter().enumerate() {
-            let mut output=output_for_script(kcc20_standard::script_for_state_value(state).unwrap(),family,family+index as u8+10);
-            output.vout=index as u32;
-            output.extension=Some(extension.clone());
+    for (family, order) in [(0x81u8, [&holder, &mint]), (0x82u8, [&mint, &holder])] {
+        for (index, state) in order.into_iter().enumerate() {
+            let mut output = output_for_script(
+                kcc20_standard::script_for_state_value(state).unwrap(),
+                family,
+                family + index as u8 + 10,
+            );
+            output.vout = index as u32;
+            output.extension = Some(extension.clone());
             outputs.push(output);
         }
     }
-    let (writer,epoch,plan)=begin(&pool,outputs,anchor()).await;
-    assert!(writer.apply_shadow_step(epoch,plan,0).await.unwrap());
-    let constructors:Vec<Value>=sqlx::query_scalar("SELECT constructor_args FROM covenants ORDER BY covenant_id").fetch_all(&pool).await.unwrap();
-    assert_eq!(constructors.len(),2);
+    let (writer, epoch, plan) = begin(&pool, outputs, anchor()).await;
+    assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
+    let constructors: Vec<Value> =
+        sqlx::query_scalar("SELECT constructor_args FROM covenants ORDER BY covenant_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(constructors.len(), 2);
     for c in constructors {
-        assert_eq!(c["state"]["isMintAuthority"],true);
-        assert_eq!(c["state"]["mintAuthorityExtension"]["remainingSupply"],"90");
-        assert_eq!(c["currentStateBootstrap"]["historyComplete"],false);
+        assert_eq!(c["state"]["isMintAuthority"], true);
+        assert_eq!(
+            c["state"]["mintAuthorityExtension"]["remainingSupply"],
+            "90"
+        );
+        assert_eq!(c["currentStateBootstrap"]["historyComplete"], false);
     }
     let holders:i64=sqlx::query_scalar("SELECT count(*) FROM covenant_utxos WHERE state->>'amount'='10' AND state->>'isMintAuthority'='false'").fetch_one(&pool).await.unwrap();
-    assert_eq!(holders,2);
+    assert_eq!(holders, 2);
     // Exercise the shipped summary query through the same fenced pool contract
     // used by publication; imported authority fields are nested metadata here.
     let projection = sqlx::postgres::PgPoolOptions::new().max_connections(1)
@@ -1371,9 +1449,15 @@ async fn current_native_mint_represents_mixed_family_in_both_manifest_orders(poo
             Ok(())
         }))
         .connect_with(pool.connect_options().as_ref().clone()).await.unwrap();
-    repo::refresh_kcc20_token_summaries(&projection).await.unwrap();
+    repo::refresh_kcc20_token_summaries(&projection)
+        .await
+        .unwrap();
     projection.close().await;
-    let supplies: Vec<String> = sqlx::query_scalar("SELECT remaining_supply::text FROM kcc20_token_summaries ORDER BY token_id")
-        .fetch_all(&pool).await.unwrap();
+    let supplies: Vec<String> = sqlx::query_scalar(
+        "SELECT remaining_supply::text FROM kcc20_token_summaries ORDER BY token_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
     assert_eq!(supplies, vec!["90", "90"]);
 }
