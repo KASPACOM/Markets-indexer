@@ -13,7 +13,7 @@ import re
 import resource
 import subprocess
 import time
-from preservation import BACKEND_FILE_LIMIT, ID_ARRAY_KEYS, ID_KEYS, write_private
+from preservation import BACKEND_FILE_LIMIT, ID_ARRAY_KEYS, ID_KEYS, NETWORK_KEYS, write_private
 
 DATABASES = ('markets_v2', 'markets_serving_a', 'markets_serving_b')
 HOST = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')
@@ -55,7 +55,7 @@ SELECT jsonb_build_object('kind','serving','data',to_jsonb(t)) FROM shadow_v2.se
 SELECT jsonb_build_object('kind','identity','data',to_jsonb(t)) FROM shadow_v2.identity t;
 """
 
-BACKEND = 'const identityFields=' + json.dumps({key: 1 for key in sorted(ID_KEYS | ID_ARRAY_KEYS)}) + ';\n' + r'''
+BACKEND = 'const identityFields=' + json.dumps({key: 1 for key in sorted(ID_KEYS | ID_ARRAY_KEYS | set(NETWORK_KEYS))}) + ';\n' + r'''
 const {MongoClient,BSON}=require('mongodb');
 (async()=>{
  const client=new MongoClient(process.env.MONGO_URI,{serverSelectionTimeoutMS:10000,socketTimeoutMS:30000});
