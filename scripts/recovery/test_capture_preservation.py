@@ -95,6 +95,13 @@ vm.runInNewContext(input.script,{
         merged = inventory([source], backend)
         self.assertEqual({a['covenantId'] for a in merged['assets']},
                          {'44' * 32, '55' * 32, '66' * 32, '77' * 32, '88' * 32, '99' * 32})
+        for key in ('network', 'networkId', 'network_id'):
+            with self.subTest(networkField=key):
+                result = subprocess.run(['node', '-e', harness], input=json.dumps(
+                    {'script': capture.BACKEND, 'document': {**document, key: 'mainnet'}}),
+                    text=True, capture_output=True, check=True, timeout=10)
+                with self.assertRaisesRegex(ValueError, 'network'):
+                    inventory([source], json.loads(result.stdout))
 
     def test_runtime_capture_records_removed_frozen_containers(self):
         def fake_run(args, **kwargs):
