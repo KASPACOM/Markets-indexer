@@ -27,6 +27,13 @@ TARGETS = {
     },
 }
 SUPPORTED_MAJOR_VERSIONS = {15, 16}
+COUNTER_FIELDS = ("calls", "total_time_ms", "self_time_ms")
+RESET_PROVENANCE_KEYS = (
+    "server_version_num",
+    "database",
+    "postmaster_start_at",
+    "database_stats_reset_at",
+)
 
 
 def json_value(value):
@@ -43,6 +50,68 @@ def unavailable(reason, provenance, targets):
         "targets": targets,
         "measurement_limit": "No function-stat delta is available; no latency inference is valid.",
     }
+
+
+def incompatible_report(reason, measurement_limit):
+    return {
+        "available": False,
+        "reason": reason,
+        "measurement_limit": measurement_limit,
+    }
+
+
+def valid_counter(value):
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
+def target_map(sample):
+    """Validate one complete sample before it participates in any interval."""
+    provenance = sample.get("provenance")
+    if not isinstance(provenance, dict) or any(key not in provenance for key in RESET_PROVENANCE_KEYS):
+        return None, "invalid_sample_provenance"
+    if provenance.get("track_functions") not in {"pl", "all"}:
+        return None, "track_functions_disabled_or_changed"
+
+    targets = sample.get("targets")
+    if not isinstance(targets, list):
+        return None, "invalid_target_set"
+    found = {}
+    for target in targets:
+        if not isinstance(target, dict):
+            return None, "invalid_target_set"
+        key = (target.get("schema"), target.get("function"))
+        if key in found:
+            return None, "duplicate_target"
+        expected = TARGETS.get(key)
+        if expected is None:
+            return None, "target_scope_changed"
+        if target.get("role") != expected["role"] or target.get("expected_trigger") != expected["trigger"]:
+            return None, "target_scope_changed"
+        oid = target.get("oid")
+        if isinstance(oid, bool) or not isinstance(oid, int) or oid <= 0:
+            return None, "invalid_target_identity"
+        language = target.get("language")
+        if not isinstance(language, str) or not language:
+            return None, "invalid_target_identity"
+        tables = target.get("trigger_tables")
+        if (
+            not isinstance(tables, list)
+            or not tables
+            or any(not isinstance(table, str) or not table for table in tables)
+            or len(set(tables)) != len(tables)
+        ):
+            return None, "invalid_target_scope"
+        if any(not valid_counter(target.get(field)) for field in COUNTER_FIELDS):
+            return None, "invalid_target_counter"
+        found[key] = target
+    if set(found) != set(TARGETS):
+        return None, "target_scope_changed"
+    return found, None
 
 
 def target_catalog(conn):
@@ -98,6 +167,7 @@ def sample():
             "database": database,
             "postmaster_start_at": json_value(postmaster),
             "database_stats_reset_at": json_value(reset),
+            "track_functions": track_functions,
             "stats_fetch_consistency": consistency,
             "flush": {
                 "requested": False,
@@ -157,27 +227,47 @@ def report(samples):
         raise ValueError("sample at_ms must be an integer")
     if any(right["at_ms"] <= left["at_ms"] for left, right in zip(samples, samples[1:])):
         raise ValueError("samples must have strictly increasing monotonic at_ms")
-    first, last = samples[0], samples[-1]
-    provenance_keys = ("server_version_num", "database", "postmaster_start_at", "database_stats_reset_at")
-    if any(sample["provenance"].get(key) != first["provenance"].get(key)
-           for sample in samples for key in provenance_keys):
-        return {"available": False, "reason": "counter_reset_or_server_restart",
-                "measurement_limit": "A reset or restart provenance change invalidates cumulative deltas."}
-    first_targets = {(target["schema"], target["function"]): target for target in first["targets"]}
-    last_targets = {(target["schema"], target["function"]): target for target in last["targets"]}
-    if set(first_targets) != set(TARGETS) or set(last_targets) != set(TARGETS):
-        return {"available": False, "reason": "target_scope_changed",
-                "measurement_limit": "Exact guard-function scope must remain stable."}
+
+    validated = []
+    for sample in samples:
+        targets, reason = target_map(sample)
+        if reason:
+            return incompatible_report(reason, "Every sample must contain one valid exact guard-function target set.")
+        validated.append((sample, targets))
+
+    for (before_sample, before_targets), (after_sample, after_targets) in zip(validated, validated[1:]):
+        if any(
+            after_sample["provenance"][key] != before_sample["provenance"][key]
+            for key in RESET_PROVENANCE_KEYS
+        ):
+            return incompatible_report(
+                "counter_reset_or_server_restart",
+                "An adjacent reset or restart provenance change invalidates cumulative deltas.",
+            )
+        if after_sample["provenance"]["track_functions"] != before_sample["provenance"]["track_functions"]:
+            return incompatible_report(
+                "track_functions_disabled_or_changed",
+                "Function-stat tracking scope changed between adjacent samples.",
+            )
+        for key in TARGETS:
+            before, after = before_targets[key], after_targets[key]
+            if any(before[field] != after[field] for field in ("oid", "language", "trigger_tables")):
+                return incompatible_report(
+                    "target_scope_changed",
+                    "Function identity or guarded-table scope changed between adjacent samples.",
+                )
+            if any(after[field] < before[field] for field in COUNTER_FIELDS):
+                return incompatible_report(
+                    "counter_reset_or_missing_statistics",
+                    "An adjacent cumulative counter decreased or disappeared; no interval delta is comparable.",
+                )
+
+    first, first_targets = validated[0]
+    last, last_targets = validated[-1]
     deltas = []
     for key in sorted(TARGETS):
         before, after = first_targets[key], last_targets[key]
-        if before.get("oid") != after.get("oid") or before.get("trigger_tables") != after.get("trigger_tables"):
-            return {"available": False, "reason": "target_scope_changed",
-                    "measurement_limit": "Function identity or guarded-table scope changed."}
-        delta = {field: after[field] - before[field] for field in ("calls", "total_time_ms", "self_time_ms")}
-        if any(not math.isfinite(value) or value < 0 for value in delta.values()):
-            return {"available": False, "reason": "counter_reset_or_missing_statistics",
-                    "measurement_limit": "Decreasing or invalid cumulative counters are not comparable."}
+        delta = {field: after[field] - before[field] for field in COUNTER_FIELDS}
         deltas.append({"schema": key[0], "function": key[1], "role": TARGETS[key]["role"], **delta})
     return {
         "available": True,
@@ -186,6 +276,10 @@ def report(samples):
         "overlap": {
             "present": True,
             "rule": "Do not sum total_time_ms or subtract self_time_ms across functions; nested guard/fence calls overlap.",
+        },
+        "reset_detection": {
+            "observed": "No adjacent reset/restart provenance change or counter decrease was observed.",
+            "limit": "pg_stat_reset_single_function_counters can reset and reaccumulate between samples without changing database_stats_reset_at; that case is not detectable here.",
         },
         "measurement_limit": "Function statistics cover all tracked calls in the database interval, not a transaction, SQL statement, or acceptance-to-query latency.",
     }
