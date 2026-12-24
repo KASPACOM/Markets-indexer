@@ -132,11 +132,18 @@ python3 scripts/performance/function_stats.py --report "$FUNCTION_STATS_JSONL"
 The sampler records the server version, `track_functions`, server start,
 database statistics reset timestamp, statistics-snapshot timestamp, and that no
 flush was requested. `track_functions=pl` or `all` is required because both
-functions are PL/pgSQL; disabled tracking, an absent exact target row, changed
-trigger scope, restart/reset provenance, or decreasing counters makes the
-report unavailable. Function counters are cumulative across all database work;
-the nested guard/fence scopes overlap. Never sum or subtract them to claim
-SQL-only time, per-transaction undo time, or acceptance-to-query latency.
+functions are PL/pgSQL; disabled tracking, an absent or duplicate exact target
+row, invalid counter, changed trigger scope, restart/reset provenance, or a
+decreasing counter in *any adjacent sample pair* makes the report unavailable.
+This catches a reset or scope drift in the middle even if a final sample later
+appears to recover. It cannot prove every reset was seen: PostgreSQL can reset
+one function with `pg_stat_reset_single_function_counters(oid)` and enough new
+calls can exceed the previous value before the next sample, without changing
+the database-wide reset timestamp. The report says only that no reset was
+observed, never that none occurred. Function counters are cumulative across all
+database work; the nested guard/fence scopes overlap. Never sum or subtract
+them to claim SQL-only time, per-transaction undo time, or acceptance-to-query
+latency.
 
 `visibility_report.py` consumes node acceptance and verified public query
 observations from one monotonic clock domain. Its module documentation defines
