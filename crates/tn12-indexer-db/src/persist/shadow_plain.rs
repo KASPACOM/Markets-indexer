@@ -1,6 +1,7 @@
 //! Bounded no-covenant-effect batches. Canonical evidence and every cursor remain durable.
 use super::*;
 use sqlx::Row;
+use std::collections::HashMap;
 
 const MAX_STEPS: i64 = 128;
 const MAX_BODY_BYTES: i32 = 128 * 1024;
@@ -12,7 +13,36 @@ fn hash32(value: &str) -> bool {
 }
 
 fn public_key_script(value: &str) -> bool {
-    hex::decode(value).is_ok_and(|s| s.len() == 34 && s[0] == 0x20 && s[33] == 0xac)
+    hex::decode(value).is_ok_and(|script| public_key_script_bytes(&script))
+}
+
+fn public_key_script_bytes(script: &[u8]) -> bool {
+    script.len() == 34 && script[0] == 0x20 && script[33] == 0xac
+}
+
+struct AuthenticatedPlainOutput {
+    amount: u64,
+    script: Vec<u8>,
+    address: Option<String>,
+}
+
+fn input_matches_plain_output(
+    input: &tn12_indexer_core::RestTxInput,
+    amount: u64,
+    script: &[u8],
+    address: Option<&str>,
+) -> bool {
+    public_key_script_bytes(script)
+        && input.previous_outpoint_amount.is_none_or(|value| value == amount)
+        && input.previous_outpoint_script.as_deref().is_none_or(|value| {
+            hex::decode(value.strip_prefix("0000").unwrap_or(value))
+                .is_ok_and(|value| value == script)
+        })
+        && input
+            .previous_outpoint_address
+            .as_deref()
+            .zip(address)
+            .is_none_or(|(actual, expected)| actual == expected)
 }
 
 pub(super) fn candidate(body: &RestTransaction, decoders: &DecoderRegistry) -> bool {
@@ -208,6 +238,11 @@ impl PgPersister {
         let cursors: Vec<i64> = (cursor..cursor + count).collect();
         sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) SELECT $1,e.cursor,'accepted',e.txid,e.hash FROM unnest($2::bigint[],$3::bytea[],$4::bytea[]) e(cursor,txid,hash)")
             .bind(plan).bind(&cursors).bind(txids).bind(hashes).execute(&mut *tx).await?;
+        // The optional fact store is written only after the same fenced
+        // acceptance/authentication checks that admitted these plain bodies.
+        // It is a compaction prerequisite, never a permission to retire data.
+        self.persist_authenticated_plain_output_facts(&mut tx, plan, cursor, &bodies)
+            .await?;
         // The fence and writer lock remain held for this entire transaction.
         // There are no public effects between these ordinals. Keep every step
         // journal/revision while avoiding repeated updates of the same rows.
@@ -246,10 +281,70 @@ impl PgPersister {
     }
 }
 
+async fn authenticated_plain_output_facts(
+    conn: &mut sqlx::PgConnection,
+    parents: &[Vec<u8>],
+) -> Result<HashMap<(Vec<u8>, i32), AuthenticatedPlainOutput>> {
+    let installed: bool = sqlx::query_scalar(
+        "SELECT to_regclass('shadow_v2.authenticated_plain_outputs') IS NOT NULL",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !installed {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(Vec<u8>, i32, i64, Vec<u8>, Option<String>, Vec<u8>)> = sqlx::query_as(
+        "WITH current_facts AS ( \
+           SELECT DISTINCT ON (f.txid,f.vout) \
+                  f.txid,f.vout,f.amount_sompi,f.script_pubkey, \
+                  f.script_public_key_address,f.evidence_digest \
+             FROM shadow_v2.authenticated_plain_outputs f \
+             JOIN shadow_v2.identity i ON i.network=f.network \
+             JOIN shadow_v2.acceptance_events a \
+               ON a.plan_id=f.acceptance_plan_id AND a.cursor=f.acceptance_cursor \
+              AND a.kind='accepted' AND a.txid=f.txid \
+              AND a.block_hash=f.acceptance_block_hash \
+             JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block \
+            WHERE f.txid=ANY($1::bytea[]) \
+            ORDER BY f.txid,f.vout,f.acceptance_plan_id DESC,f.acceptance_cursor DESC \
+         ) SELECT txid,vout,amount_sompi,script_pubkey,script_public_key_address,evidence_digest \
+             FROM current_facts",
+    )
+    .bind(parents)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut facts = HashMap::new();
+    for (txid, vout, amount, script, address, evidence_digest) in rows {
+        anyhow::ensure!(
+            txid.len() == 32
+                && vout >= 0
+                && amount >= 0
+                && evidence_digest.len() == 32
+                && public_key_script_bytes(&script),
+            "invalid authenticated plain-output fact"
+        );
+        anyhow::ensure!(
+            facts
+                .insert(
+                    (txid, vout),
+                    AuthenticatedPlainOutput {
+                        amount: amount as u64,
+                        script,
+                        address,
+                    },
+                )
+                .is_none(),
+            "duplicate current authenticated plain-output fact"
+        );
+    }
+    Ok(facts)
+}
+
 /// A P2PK-looking signature is not proof of the previous locking script. Use
-/// canonical retained bodies and earlier outputs in this batch, never a negative
-/// cache hit or source-supplied prevout hints. Missing evidence takes the normal
-/// full-processing path; it is not silently discarded.
+/// canonical retained bodies, their immutable authenticated output facts, and
+/// earlier outputs in this batch—never a negative cache hit or source-supplied
+/// prevout hints. Missing proof takes the normal full-processing path; it is
+/// not silently discarded.
 async fn authenticated_plain_inputs(
     conn: &mut sqlx::PgConnection,
     bodies: &[RestTransaction],
@@ -282,11 +377,9 @@ async fn authenticated_plain_inputs(
     .bind(&parents)
     .fetch_all(&mut *conn)
     .await?;
-    let mut known = std::collections::HashMap::<Vec<u8>, RestTransaction>::new();
+    let mut known = HashMap::<Vec<u8>, RestTransaction>::new();
     for (id, block, evidence) in rows {
-        let Some(evidence) = evidence else {
-            return Ok(false);
-        };
+        let Some(evidence) = evidence else { continue };
         let parent: RestTransaction = serde_json::from_value(evidence)?;
         anyhow::ensure!(
             parent.is_accepted
@@ -301,43 +394,100 @@ async fn authenticated_plain_inputs(
         );
         known.insert(id, parent);
     }
+    // Absent retained evidence is eligible for this narrow fallback only when
+    // the optional store proves the exact current canonical acceptance. With no
+    // migration, this is an empty map and the reference behavior is unchanged.
+    let facts = authenticated_plain_output_facts(conn, &parents).await?;
     for body in bodies {
         for input in &body.inputs {
             let id = hex::decode(&input.previous_outpoint_hash)?;
-            let Some(parent) = known.get(&id) else {
-                return Ok(false);
+            let index = input.previous_outpoint_index.parse::<i32>()?;
+            let matches = if let Some(parent) = known.get(&id) {
+                let mut outputs = parent.outputs.iter().filter(|output| output.index == index as u64);
+                let Some(output) = outputs.next() else { return Ok(false) };
+                outputs.next().is_none()
+                    && output.covenant.is_none()
+                    && output.covenant_id.is_none()
+                    && hex::decode(&output.script_public_key).is_ok_and(|script| {
+                        input_matches_plain_output(
+                            input,
+                            output.amount,
+                            &script,
+                            output.script_public_key_address.as_deref(),
+                        )
+                    })
+            } else if let Some(fact) = facts.get(&(id, index)) {
+                input_matches_plain_output(input, fact.amount, &fact.script, fact.address.as_deref())
+            } else {
+                false
             };
-            let index = input.previous_outpoint_index.parse::<u64>()?;
-            let mut matching = parent.outputs.iter().filter(|o| o.index == index);
-            let Some(output) = matching.next() else {
-                return Ok(false);
-            };
-            if matching.next().is_some()
-                || output.covenant.is_some()
-                || output.covenant_id.is_some()
-                || !public_key_script(&output.script_public_key)
-            {
-                return Ok(false);
-            }
-            // Supplied metadata may constrain a proof, but cannot create one.
-            if input
-                .previous_outpoint_amount
-                .is_some_and(|a| a != output.amount)
-                || input.previous_outpoint_script.as_deref().is_some_and(|s| {
-                    !s.strip_prefix("0000")
-                        .unwrap_or(s)
-                        .eq_ignore_ascii_case(&output.script_public_key)
-                })
-                || input
-                    .previous_outpoint_address
-                    .as_ref()
-                    .zip(output.script_public_key_address.as_ref())
-                    .is_some_and(|(a, b)| a != b)
-            {
+            if !matches {
                 return Ok(false);
             }
         }
         known.insert(hex::decode(&body.transaction_id)?, body.clone());
     }
     Ok(true)
+}
+
+impl PgPersister {
+    async fn persist_authenticated_plain_output_facts(
+        &self,
+        conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        plan: i64,
+        cursor: i64,
+        bodies: &[RestTransaction],
+    ) -> Result<()> {
+        let installed: bool = sqlx::query_scalar(
+            "SELECT to_regclass('shadow_v2.authenticated_plain_outputs') IS NOT NULL",
+        )
+        .fetch_one(&mut **conn)
+        .await?;
+        if !installed {
+            return Ok(());
+        }
+        for (offset, body) in bodies.iter().enumerate() {
+            let step_cursor = cursor
+                .checked_add(i64::try_from(offset)?)
+                .context("shadow plain fact cursor overflow")?;
+            let txid = hex::decode(&body.transaction_id)?;
+            let block = hex::decode(body.accepting_block_hash.as_deref().context("plain fact lacks acceptance")?)?;
+            let evidence = serde_json::to_value(body)?;
+            for output in &body.outputs {
+                let affected = sqlx::query(
+                    "INSERT INTO shadow_v2.authenticated_plain_outputs( \
+                        network,txid,vout,acceptance_plan_id,acceptance_cursor, \
+                        acceptance_block_hash,evidence_digest,amount_sompi,script_pubkey, \
+                        script_public_key_address \
+                     ) \
+                     SELECT i.network,$1,$2,$3,$4,a.block_hash, \
+                            pg_catalog.sha256(convert_to(s.evidence::text,'UTF8')),$5,decode($6,'hex'),$7 \
+                       FROM shadow_v2.identity i \
+                       JOIN shadow_v2.acceptance_events a \
+                         ON a.plan_id=$3 AND a.cursor=$4 AND a.kind='accepted' \
+                        AND a.txid=$1 AND a.block_hash=$8 \
+                       JOIN shadow_v2.steps s \
+                         ON s.plan_id=a.plan_id AND s.ordinal=a.cursor AND s.kind='apply' \
+                      WHERE s.evidence=$9",
+                )
+                .bind(&txid)
+                .bind(i32::try_from(output.index)?)
+                .bind(plan)
+                .bind(step_cursor)
+                .bind(i64::try_from(output.amount)?)
+                .bind(&output.script_public_key)
+                .bind(&output.script_public_key_address)
+                .bind(&block)
+                .bind(&evidence)
+                .execute(&mut **conn)
+                .await?
+                .rows_affected();
+                anyhow::ensure!(
+                    affected == 1,
+                    "authenticated plain-output fact lacks exact fenced acceptance evidence"
+                );
+            }
+        }
+        Ok(())
+    }
 }
