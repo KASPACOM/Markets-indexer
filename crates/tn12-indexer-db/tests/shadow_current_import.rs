@@ -920,3 +920,56 @@ async fn current_argent_balance_has_no_native_or_genesis_claims(pool: PgPool) {
         true
     );
 }
+
+#[test]
+fn exact_snapshot_opening_keeps_flat_actor_state() {
+    for raw in [include_str!("../../tn12-indexer-decoder/fixtures/kcc20-snapshot-controller/KCC20SnapshotController.placeholder.json"),include_str!("../../tn12-indexer-decoder/fixtures/kcc20-snapshot-bootstrap/KCC20SnapshotBootstrap.placeholder.json")] {
+        let artifact:Value=serde_json::from_str(raw).unwrap();let script:Vec<u8>=serde_json::from_value(artifact["bytecode"].clone()).unwrap();
+        let registry=tn12_indexer_decoder::default_registry();let expected=registry.find_for_reveal(&script).unwrap().decode_constructor(&script).unwrap();
+        let output=output_for_script(script,0x51,0x61);let decoded=tn12_indexer_db::persist::current_import::decode_outputs(&[output]).unwrap();
+        assert_eq!(decoded[0].state,expected["state"]);assert!(decoded[0].state.get("state").is_none());
+    }
+}
+
+fn campaign_actor(name: &str, txid: u8) -> CurrentOutput {
+    let abi: Value = serde_json::from_str(include_str!(
+        "../../../wallet-lab/vendor/kcom-claim-capabilities/campaign-entitlements/program-abi.json"
+    ))
+    .unwrap();
+    let script: Vec<u8> =
+        serde_json::from_value(abi["contracts"][name]["compiled"]["bytecode"].clone()).unwrap();
+    output_for_script(script, 0x52, txid)
+}
+
+
+#[sqlx::test(migrations = "./migrations")]
+async fn current_import_keeps_shared_kcom_lineage_actor_states(pool: PgPool) {
+    initialize(&pool).await;
+    let outputs = vec![
+        campaign_actor("KCOMClaimShard", 0x61),
+        campaign_actor("KCOMClaimShard", 0x62),
+        campaign_actor("KCOMClaimShard", 0x63),
+        campaign_actor("KCOMClaimShard", 0x64),
+        campaign_actor("KCOMSettlement", 0x65),
+        campaign_actor("KCOMVault", 0x66),
+    ];
+    let decoded = tn12_indexer_db::persist::current_import::decode_outputs(&outputs).unwrap();
+    assert_eq!(decoded.iter().filter(|d| d.template == "KCOMClaimShard").count(), 4);
+    let (writer, epoch, plan) = begin(&pool, outputs.clone(), anchor()).await;
+    assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
+    let (template, constructor): (String, Value) = sqlx::query_as(
+        "SELECT template_name,constructor_args FROM covenants")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(template, "KCOMVault");
+    assert_eq!(constructor["currentStateBootstrap"]["dependencyClosureVerified"], false);
+    for (output, expected) in outputs.iter().zip(decoded) {
+        let state: Value = sqlx::query_scalar(
+            "SELECT state FROM covenant_utxos WHERE txid=$1 AND vout=$2")
+            .bind(hex::decode(&output.txid).unwrap()).bind(output.vout as i32)
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(state, expected.state);
+    }
+    let actions: i64 = sqlx::query_scalar("SELECT count(*) FROM covenant_actions")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(actions, 0);
+}
