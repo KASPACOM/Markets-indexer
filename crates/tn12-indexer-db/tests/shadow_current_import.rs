@@ -1269,3 +1269,39 @@ async fn offline_sql_admission_requires_exact_format_identity_floor_and_one_step
     }
     assert!(sqlx::query("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes,offline_current_seed) VALUES($1,$1,10,ARRAY['ingestor','projection'],2,0,true)").bind(vec![0xa1u8;32]).execute(&pool).await.is_err());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn current_native_mint_represents_mixed_family_in_both_manifest_orders(pool: PgPool) {
+    initialize(&pool).await;
+    let mut extension = native_holder().0.extension.unwrap();
+    extension["mintPolicy"] = json!(2);
+    extension["remainingSupply"] = json!("90");
+    extension.as_object_mut().unwrap().remove("holderExtensionCommitment");
+    let mut args = extension.as_object().unwrap().iter()
+        .map(|(name,value)|json!({"name":name,"value":value})).collect::<Vec<_>>();
+    args.push(json!({"name":"premintSupply","value":"10"}));
+    let states = kcc20_standard::deploy_output_states_from_claimed_args(&json!({"args":args})).unwrap();
+    let mint = states.iter().find(|x|x.state["amount"]=="0").unwrap().state.clone();
+    let holder = states.iter().find(|x|x.state["amount"]=="10").unwrap().state.clone();
+    extension["holderExtensionCommitment"] = holder["extensionCommitment"].clone();
+    let mut outputs = Vec::new();
+    for (family,order) in [(0x81u8,[&holder,&mint]),(0x82u8,[&mint,&holder])] {
+        for (index,state) in order.into_iter().enumerate() {
+            let mut output=output_for_script(kcc20_standard::script_for_state_value(state).unwrap(),family,family+index as u8+10);
+            output.vout=index as u32;
+            output.extension=Some(extension.clone());
+            outputs.push(output);
+        }
+    }
+    let (writer,epoch,plan)=begin(&pool,outputs,anchor()).await;
+    assert!(writer.apply_shadow_step(epoch,plan,0).await.unwrap());
+    let constructors:Vec<Value>=sqlx::query_scalar("SELECT constructor_args FROM covenants ORDER BY covenant_id").fetch_all(&pool).await.unwrap();
+    assert_eq!(constructors.len(),2);
+    for c in constructors {
+        assert_eq!(c["state"]["isMintAuthority"],true);
+        assert_eq!(c["state"]["mintAuthorityExtension"]["remainingSupply"],"90");
+        assert_eq!(c["currentStateBootstrap"]["historyComplete"],false);
+    }
+    let holders:i64=sqlx::query_scalar("SELECT count(*) FROM covenant_utxos WHERE state->>'amount'='10' AND state->>'isMintAuthority'='false'").fetch_one(&pool).await.unwrap();
+    assert_eq!(holders,2);
+}
