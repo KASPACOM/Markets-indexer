@@ -2,7 +2,7 @@ name: Agent 2 isolated ingestion qualification
 on:
   workflow_dispatch:
   push:
-    branches: [test/agent2-fast-ingestion-20261223]
+    branches: [test/agent2-fast-ingestion-20261223, test/agent2-seed-integration-20261224]
 permissions:
   contents: read
 concurrency:

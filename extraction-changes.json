@@ -18,6 +18,7 @@
   "crates/tn12-indexer-db/src/persist.rs": "dbe1aecdd1ee018d9677e0b5dc96678e307d4280b771c051449325080301b0af",
   "crates/tn12-indexer-db/src/persist/shadow.rs": "4074702c1d477904ea464b144e56109508a7f34c94013bc03316c0ccf645fa9b",
   "crates/tn12-indexer-db/shadow-migrations/001_coordination.sql": "66c5e9e316ce9587b9e2229017ea0dd155cae59766499f6dac2386eea5a50f05",
+  "crates/tn12-indexer-db/src/lib.rs": "ae1071794ad344aacb014ba9d61eaffb77cedc28c3d583fee6722fed1654bf12",
   "crates/tn12-indexer-crawl/src/bounded_notification.rs": "cec6cd3881cdfab3d1d42985e7b4ffe53a9737d44483ffad72c1ece8fcba5d3d",
   "crates/tn12-indexer-db/src/repo.rs": "ebb16c990681c6190e980a3881657f280fc35cabbe6d0072122459e63415b114",
   "crates/tn12-indexer-decoder/src/kcc20_standard.rs": "1b3397dec71ff4ad636eab479b2df9e525655389becb61dcce0ae64178ef6866",

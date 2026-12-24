@@ -2,7 +2,7 @@ name: Agent 1 historical current import qualification
 on:
   workflow_dispatch:
   push:
-    branches: [test/agent1-current-import-20261224]
+    branches: [test/agent1-current-import-20261224, test/agent2-seed-integration-20261224]
 permissions:
   contents: read
 concurrency:
