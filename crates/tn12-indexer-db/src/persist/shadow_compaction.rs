@@ -1,10 +1,8 @@
-//! Opt-in, bounded retirement of fully-proven unrelated plain transport steps.
+//! Bounded, non-destructive sampling of unrelated plain transport evidence.
 //!
-//! The compact receipt is intentionally not a historical transaction body. It
-//! preserves the canonical acceptance/digest and authenticated P2PK outputs for
-//! future funding, while the migration blocks any reorg that would need the
-//! retired body. Restoring an external archive is required before crossing that
-//! boundary.
+//! A digest and authenticated P2PK facts cannot restore a historical body or
+//! block undo. Apply is therefore hard-disabled until a verified external
+//! archive restore path exists.
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub struct ShadowEvidenceCompactionOptions {
     /// At most sixteen rows per transaction. Default is deliberately small.
     pub limit: u8,
-    /// Retiring is opt-in. The default reports only eligibility and byte counts.
+    /// Reserved for a future archive-backed implementation. This is rejected.
     pub apply: bool,
 }
 
@@ -50,6 +48,10 @@ impl PgPersister {
             (1..=16).contains(&options.limit),
             "compaction limit must be 1..16"
         );
+        anyhow::ensure!(
+            !options.apply,
+            "unrelated evidence compaction apply is hard-disabled: no verified restore path"
+        );
         let installed: bool = sqlx::query_scalar(
             "SELECT to_regclass('shadow_v2.unrelated_evidence_compactions') IS NOT NULL",
         )
@@ -67,13 +69,6 @@ impl PgPersister {
         )
         .execute(&mut *tx)
         .await?;
-        if options.apply {
-            // This transaction-local marker is deliberately absent by default.
-            // The SQL function refuses an apply without it as a second guard.
-            sqlx::query("SELECT set_config('shadow_v2.enable_unrelated_evidence_compaction','1',true)")
-                .execute(&mut *tx)
-                .await?;
-        }
         let report: Value = sqlx::query_scalar(
             "SELECT shadow_v2.compact_unrelated_evidence($1,$2)",
         )
