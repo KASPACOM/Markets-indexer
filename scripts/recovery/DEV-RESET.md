@@ -67,7 +67,15 @@ It never stops a service itself.
 
 The physical backup includes the PostgreSQL cluster and serving databases. It
 retains a partial archive on failure, checks service state again after capture,
-and records the completed archive's checksum. Its receipt explicitly leaves
+checks activation timestamps and Docker lifecycle history across the capture,
+and records the completed archive's checksum. Removed producer containers also
+invalidate the freeze. Docker daemon restarts, clock discontinuities, unreadable
+events and a full 256-event history fail qualification. The event audit requires
+an actual event before a future subscription cutoff because HTTP headers alone
+do not acknowledge Docker's subscription registration. This conservative gate
+can reject a busy host even if only unrelated containers changed. It retains
+partial output and never issues a freeze receipt when evidence is incomplete.
+Its receipt explicitly leaves
 `offMachineCopyVerified` and `restoreVerified` false. A successful capture still
 requires encrypted off-machine storage and an isolated restore rehearsal. This
 script does not back up MongoDB, configuration or image archives.
