@@ -74,9 +74,26 @@ pub fn parse_offline_evidence(value: &Value, network: &str, instance: &str) -> R
 }
 
 pub async fn validate_offline_seed_target(conn: &mut sqlx::PgConnection, floor: &str) -> Result<()> {
-    let empty: bool=sqlx::query_scalar("SELECT COALESCE(source_validated AND seed_manifest->>'format'='tn10-fresh-dev/1' AND history_start_hash=$1 AND checkpoint_hash=$1 AND checkpoint_score=history_start_score AND NOT EXISTS(SELECT 1 FROM covenants) AND NOT EXISTS(SELECT 1 FROM covenant_utxos) AND NOT EXISTS(SELECT 1 FROM covenant_actions) AND NOT EXISTS(SELECT 1 FROM indexer_deferred_decodes) AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events) AND NOT EXISTS(SELECT 1 FROM blocks WHERE hash<>$1),false) FROM shadow_v2.control")
+    let empty: bool=sqlx::query_scalar("SELECT COALESCE(seed_manifest->>'format'='tn10-fresh-dev/1' AND history_start_hash=$1 AND checkpoint_hash=$1 AND checkpoint_score=history_start_score AND NOT EXISTS(SELECT 1 FROM covenants) AND NOT EXISTS(SELECT 1 FROM covenant_utxos) AND NOT EXISTS(SELECT 1 FROM covenant_actions) AND NOT EXISTS(SELECT 1 FROM indexer_deferred_decodes) AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events) AND NOT EXISTS(SELECT 1 FROM blocks WHERE hash<>$1),false) FROM shadow_v2.control")
         .bind(hex::decode(floor)?).fetch_one(conn).await?;
     anyhow::ensure!(empty,"offline seed requires empty fresh DEV at unchanged floor");
+    Ok(())
+}
+
+/// Record the caller's completed live verification while holding seed ownership.
+/// Preview validates the empty floor without requiring a previous follower run.
+pub async fn record_offline_seed_source_validation(
+    conn: &mut sqlx::PgConnection,
+    epoch: i64,
+    floor: &str,
+    score: i64,
+    time: i64,
+) -> Result<()> {
+    validate_offline_seed_target(conn, floor).await?;
+    let updated = sqlx::query("UPDATE shadow_v2.control SET source_validated=true,source_checked_at=clock_timestamp(),ready=false WHERE epoch=$1 AND owner_id IS NOT NULL AND active_plan IS NULL AND history_start_hash=$2 AND checkpoint_hash=$2 AND history_start_score=$3 AND checkpoint_score=$3 AND history_start_ms=$4")
+        .bind(epoch).bind(hex::decode(floor)?).bind(score).bind(time)
+        .execute(&mut *conn).await?;
+    anyhow::ensure!(updated.rows_affected()==1,"offline seed ownership or floor changed during live verification");
     Ok(())
 }
 

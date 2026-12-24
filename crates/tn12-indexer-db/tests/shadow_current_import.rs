@@ -1103,10 +1103,68 @@ fn offline_manifest_budget_is_explicit_and_ordinary_decode_stays_small() {
         parse_offline_evidence(&evidence, "mainnet", "00000000-0000-0000-0000-000000000001")
             .is_err()
     );
-    assert!(
-        parse_offline_seed(&vec![b' '; OFFLINE_SEED_BYTES + 1], "testnet-10", "fixture").is_err()
+    assert_eq!(
+        parse_offline_seed(&vec![b' '; OFFLINE_SEED_BYTES + 1], "testnet-10", "fixture")
+            .err().expect("oversized manifest must fail before parsing").to_string(),
+        "offline seed manifest exceeds 128 MiB"
     );
-    assert!(decode_offline_seed_outputs(&vec![argent_holder(); OFFLINE_SEED_OUTPUTS + 1]).is_err());
+    assert_eq!(
+        decode_offline_seed_outputs(&vec![argent_holder(); OFFLINE_SEED_OUTPUTS + 1])
+            .err().expect("output count must fail before duplicate validation").to_string(),
+        "offline seed requires 1..4096 outputs"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn offline_seed_accepts_unvalidated_fresh_floor_without_running_follower(pool: PgPool) {
+    use tn12_indexer_db::persist::current_import::{
+        record_offline_seed_source_validation, validate_offline_seed_target,
+    };
+    initialize(&pool).await;
+    // Match fresh-dev initialization: no domain block and no live admission yet.
+    sqlx::raw_sql("DELETE FROM blocks; UPDATE shadow_v2.control SET source_validated=false,source_checked_at=NULL; ALTER TABLE shadow_v2.steps DROP CONSTRAINT steps_kind_check; ALTER TABLE shadow_v2.steps ADD CONSTRAINT steps_kind_check CHECK(kind IN ('apply','remove','anchor','funding_repair'));")
+        .execute(&pool).await.unwrap();
+    let before = snapshot(&pool).await;
+    validate_offline_seed_target(&mut *pool.acquire().await.unwrap(), &"a1".repeat(32))
+        .await.unwrap();
+    assert_eq!(snapshot(&pool).await, before, "preview must not admit or mutate the source");
+    sqlx::raw_sql(shadow::OFFLINE_CURRENT_SEED_MIGRATION).execute(&pool).await.unwrap();
+    sqlx::query("SELECT shadow_v2.install_guards()").execute(&pool).await.unwrap();
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('offline-fresh-floor')")
+        .fetch_one(&pool).await.unwrap();
+    let evidence = offline_evidence(vec![argent_holder()], 0);
+    let rejected = sqlx::query("SELECT shadow_v2.begin_offline_current_seed($1,$2)")
+        .bind(epoch).bind(evidence.clone()).execute(&pool).await.unwrap_err();
+    assert!(rejected.to_string().contains("offline seed requires empty fresh DEV"));
+    let mut tx = pool.begin().await.unwrap();
+    record_offline_seed_source_validation(&mut tx, epoch, &"a1".repeat(32), 10, 10000)
+        .await.unwrap();
+    let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_offline_current_seed($1,$2)")
+        .bind(epoch).bind(evidence).fetch_one(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let writer = PgPersister::new(pool.clone()).with_bounded_writer_lock_wait();
+    assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
+    let state: (bool, bool, i64) = sqlx::query_as("SELECT source_validated,checkpoint_hash=history_start_hash AND checkpoint_score=history_start_score,(SELECT count(*) FROM covenant_utxos) FROM shadow_v2.control")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(state, (true, true, 1));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn offline_source_admission_rejects_changed_owner_score_or_time(pool: PgPool) {
+    use tn12_indexer_db::persist::current_import::record_offline_seed_source_validation;
+    initialize(&pool).await;
+    sqlx::query("UPDATE shadow_v2.control SET source_validated=false,source_checked_at=NULL")
+        .execute(&pool).await.unwrap();
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('offline-source-race')")
+        .fetch_one(&pool).await.unwrap();
+    let before = snapshot(&pool).await;
+    for (candidate_epoch, score, time) in [(epoch + 1, 10, 10000), (epoch, 11, 10000), (epoch, 10, 10001)] {
+        let error = record_offline_seed_source_validation(
+            &mut *pool.acquire().await.unwrap(), candidate_epoch, &"a1".repeat(32), score, time,
+        ).await.unwrap_err();
+        assert_eq!(error.to_string(), "offline seed ownership or floor changed during live verification");
+        assert_eq!(snapshot(&pool).await, before);
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]
