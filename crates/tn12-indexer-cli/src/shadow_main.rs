@@ -835,7 +835,7 @@ mod current_import_tests {
         sqlx::query("LOCK TABLE blocks IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *blocker).await.unwrap();
         let mut cursor = 0;
-        let writer = PgPersister::for_wrpc(pool.clone(), "testnet-10".into()).unwrap();
+        let writer = PgPersister::for_wrpc(pool.clone(), "testnet-10").unwrap();
         let error = scheduled_repair_preview(&writer, 1, &mut cursor, Duration::from_millis(500))
             .await.unwrap_err();
         assert!(format!("{error:#}").contains("time budget"));
@@ -845,7 +845,6 @@ mod current_import_tests {
              FROM shadow_v2.identity_repair_schedule WHERE deferred_sequence=$1")
             .bind(sequence).fetch_one(&pool).await.unwrap();
         assert_eq!(scheduled, (1, true, "shadow_repair:retry:preview_timeout".into()));
-        let writer = PgPersister::for_wrpc(pool.clone(), "testnet-10".into()).unwrap();
         assert!(writer.shadow_identity_repair_candidates(0, 1).await.unwrap().is_empty());
         let after: serde_json::Value = sqlx::query_scalar(
             "SELECT to_jsonb(d) FROM indexer_deferred_decodes d WHERE sequence=$1")
