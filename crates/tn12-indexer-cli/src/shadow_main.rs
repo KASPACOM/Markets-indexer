@@ -830,14 +830,15 @@ mod current_import_tests {
             "SELECT to_jsonb(d) FROM indexer_deferred_decodes d WHERE sequence=$1")
             .bind(sequence).fetch_one(&pool).await.unwrap();
         // Selection does not read blocks; inspection does. Keep inspection
-        // blocked until the real preview deadline cancels its database future.
+        // blocked until the preview deadline cancels its database future.
         let mut blocker = pool.begin().await.unwrap();
         sqlx::query("LOCK TABLE blocks IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *blocker).await.unwrap();
         let mut cursor = 0;
-        let error = scheduled_repair_batch("unused", &pool, "testnet-10", "unused", 1, &mut cursor)
+        let writer = PgPersister::for_wrpc(pool.clone(), "testnet-10".into()).unwrap();
+        let error = scheduled_repair_preview(&writer, 1, &mut cursor, Duration::from_millis(500))
             .await.unwrap_err();
-        assert!(format!("{error:#}").contains("three-second budget"));
+        assert!(format!("{error:#}").contains("time budget"));
         assert_eq!(cursor, sequence);
         let scheduled: (i64, bool, String) = sqlx::query_as(
             "SELECT attempts,next_retry_at_ms>(extract(epoch FROM clock_timestamp())*1000)::bigint,last_error \
@@ -1030,8 +1031,20 @@ async fn scheduled_repair_batch(
     limit: usize, cursor: &mut i64,
 ) -> Result<()> {
     let writer = PgPersister::for_wrpc(pool.clone(), network.to_owned())?;
+    let candidate = scheduled_repair_preview(&writer, limit, cursor, Duration::from_secs(3)).await?;
+    if let Some(txid) = candidate {
+        // Admission rechecks evidence, chain anchor and exclusive ownership.
+        // Never impose the preview timeout on an admitted repair plan.
+        repair_funding(url, pool, network, endpoint, &txid).await?;
+    }
+    Ok(())
+}
+
+async fn scheduled_repair_preview(
+    writer: &PgPersister, limit: usize, cursor: &mut i64, budget: Duration,
+) -> Result<Option<String>> {
     let mut in_flight = None;
-    let preview = tokio::time::timeout(Duration::from_secs(3), async {
+    let preview = tokio::time::timeout(budget, async {
         let rows = writer.shadow_identity_repair_candidates(*cursor, limit).await?;
         if rows.is_empty() { *cursor = 0; return Ok::<Option<String>, anyhow::Error>(None); }
         for (sequence, txid) in rows {
@@ -1069,15 +1082,10 @@ async fn scheduled_repair_batch(
             if let Some(sequence) = in_flight {
                 writer.record_shadow_identity_repair_retry(sequence, "preview_timeout").await?;
             }
-            return Err(error).context("repair preview exceeded three-second budget");
+            return Err(error).context("repair preview exceeded time budget");
         }
     };
-    if let Some(txid) = candidate {
-        // Admission rechecks evidence, chain anchor and exclusive ownership.
-        // Never impose the preview timeout on an admitted repair plan.
-        repair_funding(url, pool, network, endpoint, &txid).await?;
-    }
-    Ok(())
+    Ok(candidate)
 }
 
 async fn repair_funding(
