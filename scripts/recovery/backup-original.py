@@ -94,7 +94,7 @@ def interval_events(since_ns):
         connection.close()
 
 
-def audit_interval(before, after, epoch, since_ns, monotonic_ns):
+def audit_interval(before, after, epoch, since_ns, monotonic_ns, capture_end_ns, capture_end_monotonic_ns):
     """Reject brief activations, removed containers and incomplete event history.
 
     Docker keeps only its last 256 events. Query ALL events, without a producer
@@ -107,9 +107,8 @@ def audit_interval(before, after, epoch, since_ns, monotonic_ns):
             final = after.get('units', {}).get(unit, {}).get(field)
             if initial is None or final != initial:
                 raise RuntimeError('producer activation during backup: ' + unit)
-    until_ns = time.time_ns()
-    elapsed_ns = time.monotonic_ns() - monotonic_ns
-    if until_ns < since_ns or abs((until_ns - since_ns) - elapsed_ns) > 1_000_000_000:
+    elapsed_ns = capture_end_monotonic_ns - monotonic_ns
+    if capture_end_ns < since_ns or elapsed_ns < 0 or abs((capture_end_ns - since_ns) - elapsed_ns) > 1_000_000_000:
         raise RuntimeError('clock discontinuity prevents freeze qualification')
     if docker_epoch() != epoch:
         raise RuntimeError('Docker restarted during backup; event history is incomplete')
@@ -129,7 +128,8 @@ def audit_interval(before, after, epoch, since_ns, monotonic_ns):
     if abs((time.time_ns() - since_ns) - (time.monotonic_ns() - monotonic_ns)) > 1_000_000_000:
         raise RuntimeError('clock discontinuity prevents freeze qualification')
     # Retain counts and epochs only. Event labels can contain private values.
-    return {'sinceNs': since_ns, 'untilNs': until_ns, 'dockerEpoch': epoch,
+    return {'sinceNs': since_ns, 'untilNs': capture_end_ns,
+            'eventObservationUntilNs': until_ns, 'dockerEpoch': epoch,
             'eventCount': len(events), 'historyLimit': 256, 'activationFields': list(ACTIVATION_FIELDS)}
 
 
@@ -178,7 +178,6 @@ def main():
     args = parser.parse_args()
     if args.stream_stdout and not args.apply:
         parser.error('--stream-stdout requires --apply')
-    since_ns, monotonic_ns = time.time_ns(), time.monotonic_ns()
     epoch = docker_epoch() if args.apply else None
     states = inspect()
     blockers = freeze_blockers(states)
@@ -205,15 +204,18 @@ def main():
     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with (directory / 'backup.stderr').open('xb') as errors:
         if args.stream_stdout:
+            since_ns, monotonic_ns = time.time_ns(), time.monotonic_ns()
             result = subprocess.run(command, stdout=sys.stdout.buffer, stderr=errors, timeout=10800)
             sys.stdout.buffer.flush()
         else:
             with partial.open('xb') as archive:
                 def limit_output():
                     resource.setrlimit(resource.RLIMIT_FSIZE, (available, available))
+                since_ns, monotonic_ns = time.time_ns(), time.monotonic_ns()
                 result = subprocess.run(command, stdout=archive, stderr=errors, timeout=10800,
                                         preexec_fn=limit_output)
                 archive.flush(); os.fsync(archive.fileno())
+    capture_end_ns, capture_end_monotonic_ns = time.time_ns(), time.monotonic_ns()
     if result.returncode:
         raise RuntimeError('cluster backup failed; retained private stderr and any local partial archive')
     # Detect a producer resuming while the backup was in progress. The cluster
@@ -221,7 +223,8 @@ def main():
     after = inspect()
     if freeze_blockers(after):
         raise RuntimeError('producer resumed during backup; freeze qualification failed')
-    interval = audit_interval(states, after, epoch, since_ns, monotonic_ns)
+    interval = audit_interval(states, after, epoch, since_ns, monotonic_ns,
+                              capture_end_ns, capture_end_monotonic_ns)
     artifact = {'transport': 'stdout', 'archiveChecksumPendingAtReceiver': True}
     if not args.stream_stdout:
         archive = directory / 'base.tar.gz'
