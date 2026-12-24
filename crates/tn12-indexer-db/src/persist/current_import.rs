@@ -86,8 +86,8 @@ pub fn decode_outputs(outputs: &[CurrentOutput]) -> Result<Vec<DecodedCurrentOut
                 .find_for_reveal(&reveal)
                 .context("unknown current contract template")?;
             let template = decoder.name().to_owned();
-            // Snapshot and KCOM seeds still need their own reviewed state and
-            // dependency handling; registry recognition alone does not admit them.
+            // Admission requires an exact recognized opening. Family dependency
+            // closure remains an explicit operational qualification, never inferred.
             anyhow::ensure!(
                 matches!(
                     template.as_str(),
@@ -101,12 +101,24 @@ pub fn decode_outputs(outputs: &[CurrentOutput]) -> Result<Vec<DecodedCurrentOut
                         | "KCC20OrderbookFeeBidV1"
                         | "KCC20WrapperFeeV2"
                         | "KCC20WrapperFeeArgentV2"
+                        | "KCC20SnapshotController"
+                        | "KCC20SnapshotBootstrap"
+                        | "KCOMInitialize"
+                        | "KCOMFactory"
+                        | "KCOMVault"
+                        | "KCOMSettlement"
+                        | "KCOMClaimShard"
+                        | "KCOMClaimCommitment"
+                        | "KCOMEntitlement"
                 ),
                 "current import does not support this contract template"
             );
             let mut constructor = decoder.decode_constructor(&reveal)?;
             let mut state = if template == "KCC20" {
                 serde_json::to_value(kcc20_standard::decode_reveal_state(&reveal)?)?
+            } else if matches!(template.as_str(), "KCC20SnapshotController" | "KCC20SnapshotBootstrap") {
+                Value::Object(constructor["state"].as_object()
+                    .context("snapshot current output lacks decoded state")?.clone())
             } else {
                 constructor.clone()
             };
@@ -234,16 +246,21 @@ impl PgPersister {
         // then root, then balance/account over orders and receipts, independent
         // of manifest order. Each UTXO keeps its own exact decoded state.
         let rank = |d: &DecodedCurrentOutput| {
-            if matches!(
+            if d.template == "KCOMVault" {
+                5
+            } else if matches!(
                 d.template.as_str(),
                 "KCC20WrapperFeeV2" | "KCC20WrapperFeeArgentV2"
+                    | "KCOMFactory" | "KCC20SnapshotController"
             ) {
                 4
-            } else if d.template == "KCC20OrderbookFeeRootV1"
+            } else if matches!(d.template.as_str(), "KCC20OrderbookFeeRootV1"
+                | "KCOMInitialize" | "KCOMSettlement" | "KCC20SnapshotBootstrap")
                 || (d.template == "KCC20FeeTicket" && d.state["modeName"] == "root")
             {
                 3
-            } else if matches!(d.template.as_str(), "KCC20" | "KCC20OrderbookFeeHolderV1")
+            } else if matches!(d.template.as_str(), "KCC20" | "KCC20OrderbookFeeHolderV1"
+                | "KCOMClaimShard" | "KCOMClaimCommitment" | "KCOMEntitlement")
                 || (d.template == "KCC20FeeEscrowV1" && d.state["roleName"] == "account")
             {
                 2
@@ -262,7 +279,7 @@ impl PgPersister {
             let output = &outputs[*i];
             let d = &decoded[*i];
             let mut constructor = d.constructor.clone();
-            constructor["currentStateBootstrap"] = serde_json::json!({"historyComplete":false,"currentStateComplete":false,"genesisKnown":false,"seedFloor":hex::encode(&hash)});
+            constructor["currentStateBootstrap"] = serde_json::json!({"historyComplete":false,"currentStateComplete":false,"genesisKnown":false,"dependencyClosureVerified":false,"seedFloor":hex::encode(&hash)});
             // Legacy NOT NULL genesis columns hold an internal seed reference.
             // claim_source distinguishes it; read APIs suppress the genesis ID.
             sqlx::query("INSERT INTO covenants(covenant_id,address,script_version,script_hash,template_name,genesis_txid,genesis_vout,genesis_block,created_at_ms,constructor_args,classification_kind,classification_status,claim_source) VALUES($1,$2,0,$3,$4,$5,$6,$7,$8,$9,'covenant','matched','verified-current-utxo')")
