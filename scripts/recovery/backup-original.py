@@ -2,7 +2,8 @@
 """Back up the frozen original PostgreSQL cluster on Hetzner, including all DBs.
 
 This command never stops services. The handoff/freeze must already be complete.
-It preserves partial output on failure and does not claim a restore was tested.
+It preserves local partial archives or stream diagnostics on failure and does
+not claim a restore was tested.
 """
 import argparse
 import datetime
@@ -15,6 +16,7 @@ import resource
 import shutil
 import socket
 import subprocess
+import sys
 import time
 
 ROOT = Path('/srv/agent1-dev-reset-20261223')
@@ -171,14 +173,19 @@ def inspect():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--stream-stdout', action='store_true',
+                        help='send archive bytes to a checked off-machine receiver; requires --apply')
     args = parser.parse_args()
+    if args.stream_stdout and not args.apply:
+        parser.error('--stream-stdout requires --apply')
     since_ns, monotonic_ns = time.time_ns(), time.monotonic_ns()
     epoch = docker_epoch() if args.apply else None
     states = inspect()
     blockers = freeze_blockers(states)
     if blockers or not args.apply:
         print(json.dumps({'ready': not blockers, 'blockingProducers': blockers,
-                          'writesOriginalDatabase': False, 'applied': False}, indent=2))
+                          'writesOriginalDatabase': False, 'applied': False}, indent=2),
+              file=sys.stderr if args.stream_stdout else sys.stdout)
         return 2 if blockers else 0
     if not (ROOT / 'provision.json').is_file():
         raise ValueError('missing isolated-installation provision record')
@@ -186,7 +193,7 @@ def main():
     estimate = subprocess.check_output(DOCKER + ['exec', '-u', 'postgres', 'markets-postgres',
         'psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-U', 'markets_admin', '-d', 'postgres',
         '-c', "SELECT (SELECT sum(pg_database_size(oid)) FROM pg_database)+(SELECT coalesce(sum(size),0) FROM pg_ls_waldir());"], text=True)
-    if available < int(estimate.strip()) * 1.1:
+    if available <= 0 or (not args.stream_stdout and available < int(estimate.strip()) * 1.1):
         raise ValueError('insufficient worst-case backup space plus 200 GiB headroom')
     os.umask(0o077)
     directory = ROOT / 'original-cluster-backup'
@@ -196,36 +203,45 @@ def main():
                '-U', 'markets_admin', '--pgdata=-', '--format=tar', '--wal-method=fetch',
                '--checkpoint=spread', '--compress=gzip', '--manifest-checksums=SHA256']
     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    with partial.open('xb') as archive, (directory / 'backup.stderr').open('xb') as errors:
-        def limit_output():
-            resource.setrlimit(resource.RLIMIT_FSIZE, (available, available))
-        result = subprocess.run(command, stdout=archive, stderr=errors, timeout=10800,
-                                preexec_fn=limit_output)
-        archive.flush(); os.fsync(archive.fileno())
+    with (directory / 'backup.stderr').open('xb') as errors:
+        if args.stream_stdout:
+            result = subprocess.run(command, stdout=sys.stdout.buffer, stderr=errors, timeout=10800)
+            sys.stdout.buffer.flush()
+        else:
+            with partial.open('xb') as archive:
+                def limit_output():
+                    resource.setrlimit(resource.RLIMIT_FSIZE, (available, available))
+                result = subprocess.run(command, stdout=archive, stderr=errors, timeout=10800,
+                                        preexec_fn=limit_output)
+                archive.flush(); os.fsync(archive.fileno())
     if result.returncode:
-        raise RuntimeError('cluster backup failed; retained partial output and private stderr')
+        raise RuntimeError('cluster backup failed; retained private stderr and any local partial archive')
     # Detect a producer resuming while the backup was in progress. The cluster
     # archive can still be useful, but it does not certify the intended freeze.
     after = inspect()
     if freeze_blockers(after):
         raise RuntimeError('producer resumed during backup; freeze qualification failed')
     interval = audit_interval(states, after, epoch, since_ns, monotonic_ns)
-    archive = directory / 'base.tar.gz'
-    partial.rename(archive)
-    digest = hashlib.sha256()
-    with archive.open('rb') as stream:
-        for block in iter(lambda: stream.read(1024*1024), b''):
-            digest.update(block)
-    receipt = {'format': 'tn10-original-cluster-backup/1', 'startedAt': started,
+    artifact = {'transport': 'stdout', 'archiveChecksumPendingAtReceiver': True}
+    if not args.stream_stdout:
+        archive = directory / 'base.tar.gz'
+        partial.rename(archive)
+        digest = hashlib.sha256()
+        with archive.open('rb') as stream:
+            for block in iter(lambda: stream.read(1024*1024), b''):
+                digest.update(block)
+        artifact = {'file': archive.name, 'bytes': archive.stat().st_size, 'sha256': digest.hexdigest()}
+    receipt = {'format': 'tn10-original-cluster-backup/2' if args.stream_stdout else 'tn10-original-cluster-backup/1', 'startedAt': started,
                'finishedAt': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-               'file': archive.name, 'bytes': archive.stat().st_size, 'sha256': digest.hexdigest(),
+               **artifact,
                'sourceContainer': 'markets-postgres', 'postgresMajor': 16,
                'includesServingDatabases': True, 'freezeBefore': states, 'freezeAfter': after,
                'freezeInterval': interval,
                'offMachineCopyVerified': False, 'restoreVerified': False}
     with (directory / 'backup.json').open('x') as out:
         json.dump(receipt, out, indent=2); out.write('\n'); out.flush(); os.fsync(out.fileno())
-    print(json.dumps({'backup': str(directory), 'restoreVerified': False}))
+    print(json.dumps({'backup': str(directory), 'restoreVerified': False}),
+          file=sys.stderr if args.stream_stdout else sys.stdout)
     return 0
 
 

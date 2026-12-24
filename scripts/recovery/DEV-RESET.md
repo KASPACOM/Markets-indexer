@@ -80,6 +80,41 @@ Its receipt explicitly leaves
 requires encrypted off-machine storage and an isolated restore rehearsal. This
 script does not back up MongoDB, configuration or image archives.
 
+### Stream to the existing private archive
+
+When a second local archive would exceed capacity, use the reviewed
+`backup-original.py --apply --stream-stdout` through `stream-original-backup.py`.
+First install the exact reviewed source on Hetzner and verify its checksum.
+The receiver runs on the authenticated agent host and needs a current AWS CLI
+with `complete-multipart-upload --if-none-match` support. Preview does not start
+the source or contact AWS:
+
+```sh
+python3 scripts/recovery/stream-original-backup.py \
+  --source-script /srv/agent1-dev-reset-20261223/tools/backup-original.py \
+  --key dev-reset/combined-20261224/original-cluster-UNIQUE.tar.gz \
+  --journal /root/work/combined-dev-indexer-execution-20261224/original-transfer-UNIQUE
+```
+
+Replace UNIQUE with a new operation identifier. Add `--apply` only after the
+handoff/freeze and restore-capacity gates pass. This does not bypass the remote
+freeze checks or its 200 GiB reserve. A 128 MiB memory-backed part buffer avoids
+staging the archive on either disk; the Python block and buffer together use
+approximately 256 MiB, plus CLI/process memory. Uploads are capped at 1 TiB.
+The receiver enforces a 15-minute source-idle deadline and a four-hour overall
+read deadline; SSH keepalives detect disconnected peers. Timeouts fail the
+transfer and withhold completion rather than certifying a partial archive.
+
+S3 completion requires the remote backup and freeze audit to exit successfully,
+and refuses overwriting an existing key. Failures abort only the newly created
+multipart upload. A completed or uncertain object is preserved for investigation.
+The private transfer journal records the whole-stream SHA256 and object version;
+its later metadata check verifies size and encryption only. Full download/hash,
+`pg_verifybackup` and isolated PostgreSQL restoration remain required. Streaming
+does not supply the space needed for an extracted restore. If an SSH connection
+is interrupted, inspect the source backup process before retrying; do not kill
+unrelated PostgreSQL sessions or delete its diagnostic directory.
+
 ## Validation
 
 ```sh
