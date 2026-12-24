@@ -673,20 +673,22 @@ async fn authenticated_plain_fact_repairs_relevant_child_after_parent_retirement
 #[sqlx::test(migrations = "./migrations")]
 async fn reaccepted_authenticated_plain_fact_repairs_relevant_child_after_retirement(pool: PgPool) {
     let (mut child, original) = pending_fact_backed_funding(&pool, None).await;
-    let mut root: RestTransaction = sqlx::query_scalar(
+    let root_evidence: Value = sqlx::query_scalar(
         "SELECT evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=0",
     )
     .bind(original)
     .fetch_one(&pool)
     .await
     .unwrap();
-    let mut parent: RestTransaction = sqlx::query_scalar(
+    let parent_evidence: Value = sqlx::query_scalar(
         "SELECT evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=1",
     )
     .bind(original)
     .fetch_one(&pool)
     .await
     .unwrap();
+    let mut root: RestTransaction = serde_json::from_value(root_evidence).unwrap();
+    let mut parent: RestTransaction = serde_json::from_value(parent_evidence).unwrap();
     for body in [&mut root, &mut parent, &mut child] {
         body.accepting_block_hash = Some("09".repeat(32));
         body.accepting_block_blue_score = Some(9);
