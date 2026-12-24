@@ -38,6 +38,7 @@ pub struct DurableJoin {
     next_order: u64,
     used: usize,
     limit: usize,
+    evicted: bool,
 }
 
 impl DurableJoin {
@@ -53,11 +54,18 @@ impl DurableJoin {
             next_order: 0,
             used: 0,
             limit,
+            evicted: false,
         })
     }
 
     pub fn charged_bytes(&self) -> usize {
         self.used
+    }
+
+    /// Preparation must shrink its window if FIFO pressure removed evidence.
+    /// Missing source bodies and invalid parent links are separate failures.
+    pub fn has_evicted(&self) -> bool {
+        self.evicted
     }
 
     pub fn coordinates(&self, hash: &str) -> Option<&BlockCoordinates> {
@@ -153,6 +161,7 @@ impl DurableJoin {
             "one body exceeds join cache budget; retain receipt for repair"
         );
         while self.used > self.limit - cost {
+            self.evicted = true;
             match self
                 .order
                 .pop_first()
