@@ -20,10 +20,10 @@ fn public_key_script_bytes(script: &[u8]) -> bool {
     script.len() == 34 && script[0] == 0x20 && script[33] == 0xac
 }
 
-struct AuthenticatedPlainOutput {
-    amount: u64,
-    script: Vec<u8>,
-    address: Option<String>,
+pub(super) struct AuthenticatedPlainOutput {
+    pub(super) amount: u64,
+    pub(super) script: Vec<u8>,
+    pub(super) address: Option<String>,
 }
 
 fn input_matches_plain_output(
@@ -43,6 +43,40 @@ fn input_matches_plain_output(
             .as_deref()
             .zip(address)
             .is_none_or(|(actual, expected)| actual == expected)
+}
+
+/// Fill only the source metadata proven by an immutable plain-output fact.
+/// This deliberately does not create a historical transaction body or a
+/// funding-repair proof; callers still need the normal identity checks.
+pub(super) fn hydrate_input_from_authenticated_plain_output(
+    input: &mut tn12_indexer_core::RestTxInput,
+    output: &AuthenticatedPlainOutput,
+) -> Result<()> {
+    if let Some(script) = input.previous_outpoint_script.as_deref() {
+        anyhow::ensure!(
+            hex::decode(script.strip_prefix("0000").unwrap_or(script))? == output.script,
+            "funding input script conflicts with authenticated plain output"
+        );
+    }
+    anyhow::ensure!(
+        input
+            .previous_outpoint_amount
+            .is_none_or(|amount| amount == output.amount),
+        "funding input amount conflicts with authenticated plain output"
+    );
+    if let (Some(actual), Some(expected)) = (
+        &input.previous_outpoint_address,
+        &output.address,
+    ) {
+        anyhow::ensure!(
+            actual == expected,
+            "funding input address conflicts with authenticated plain output"
+        );
+    }
+    input.previous_outpoint_script = Some(hex::encode(&output.script));
+    input.previous_outpoint_amount = Some(output.amount);
+    input.previous_outpoint_address = output.address.clone();
+    Ok(())
 }
 
 pub(super) fn candidate(body: &RestTransaction, decoders: &DecoderRegistry) -> bool {
@@ -281,7 +315,7 @@ impl PgPersister {
     }
 }
 
-async fn authenticated_plain_output_facts(
+pub(super) async fn authenticated_plain_output_facts(
     conn: &mut sqlx::PgConnection,
     parents: &[Vec<u8>],
 ) -> Result<HashMap<(Vec<u8>, i32), AuthenticatedPlainOutput>> {
