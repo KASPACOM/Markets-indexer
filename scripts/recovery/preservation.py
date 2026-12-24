@@ -18,6 +18,7 @@ ID_KEYS = {'canonicalCovenantId', 'canonicalTokenId', 'tokenId', 'tokenIdHex',
 ID_ARRAY_KEYS = {'supportedMarketIds', 'covenantIds', 'canonicalTokenIds'}
 BACKEND_FILE_LIMIT = 256 * 1024 * 1024
 TARGET_NETWORK = 'testnet-10'
+NETWORK_KEYS = ('network', 'networkId', 'network_id')
 OUTPUT_FIELDS = ('covenantId', 'amount', 'scriptPublicKey', 'address', 'status', 'state')
 
 
@@ -41,7 +42,7 @@ def integer(value, maximum):
 def observed_network(record):
     """Retain unknown provenance; reject explicit foreign or malformed networks."""
     found = None
-    for key in ('network', 'networkId', 'network_id'):
+    for key in NETWORK_KEYS:
         value = record.get(key)
         if value is None:
             continue
