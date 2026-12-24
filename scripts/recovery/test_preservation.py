@@ -31,6 +31,32 @@ def source(rows, name='canonical'):
 
 
 class PreservationTests(unittest.TestCase):
+    def test_explicit_foreign_network_is_rejected_in_otherwise_valid_sources(self):
+        for network in ('mainnet', 'testnet-12', True):
+            with self.subTest(network=network):
+                framed = source([{'kind': 'identity', 'data': {'network': network}}])
+                with self.assertRaisesRegex(ValueError, 'network'):
+                    preservation.inventory([framed], {'collections': {}})
+
+    def test_network_identity_is_retained_and_unknown_sources_stay_unknown(self):
+        identity = {'network': 'testnet-10', 'instance_id': 'source-instance'}
+        result = preservation.inventory([source([{'kind': 'identity', 'data': identity}]),
+            source([], 'serving')], {'collections': {}})
+        self.assertEqual(result['targetNetwork'], 'testnet-10')
+        self.assertIsNone(result['network'])
+        self.assertEqual(result['observations'][0]['observedNetwork'], 'testnet-10')
+        self.assertEqual(result['observations'][0]['identityEvidence'][0]['data'], identity)
+        self.assertIsNone(result['observations'][1]['observedNetwork'])
+
+    def test_conflicting_header_and_backend_networks_are_rejected(self):
+        framed = source([{'kind': 'identity', 'data': {'network': 'testnet-10'}}])
+        framed['rows'][0]['data']['network'] = 'mainnet'
+        with self.assertRaisesRegex(ValueError, 'network'):
+            preservation.inventory([framed], {'collections': {}})
+        for row in ({'network': 'testnet-12'}, {'tokenIdentity': {'networkId': 'mainnet'}}):
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, 'network'):
+                preservation.inventory([source([])], {'collections': {'archived': [row]}})
+
     def test_inventory_never_upgrades_indexed_state_to_live_verification(self):
         result = preservation.inventory([source([output()])], {'collections': {}})
         self.assertFalse(result['coverage']['currentStateComplete'])

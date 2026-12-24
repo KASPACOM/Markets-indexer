@@ -48,14 +48,25 @@ class CaptureTests(unittest.TestCase):
 
     def test_archived_fee_ticket_projection_retains_candidate_identities(self):
         document = {'rootId': '44' * 32, 'utilityTokenId': '55' * 32,
-                    'supportedMarketIds': ['66' * 32], 'signedBody': 'omitted'}
+                    'supportedMarketIds': ['66' * 32], 'signedBody': 'omitted',
+                    'tokenIdentity': {'canonicalCovenantId': '77' * 32, 'signedBody': 'omitted'},
+                    'feeSetup': {'transactions': [{'signedTransactionJson': 'omitted',
+                        'outputHints': {'contractOutputs': [{'covenantIdHex': '88' * 32,
+                            'signedBody': 'omitted'}, {'covenantIdHex': '99' * 32}]}}]}}
         harness = r'''
 const vm=require('node:vm');
 const input=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
 const name='fee_ticket_roots__pre_hetzner_fixture';
+function project(value,paths){
+ if(paths.some(path=>path.length===0))return value;
+ if(Array.isArray(value))return value.map(item=>project(item,paths));
+ if(!value||typeof value!=='object')return value;
+ return Object.fromEntries(Object.entries(value).filter(([key])=>paths.some(path=>path[0]===key))
+  .map(([key,child])=>[key,project(child,paths.filter(path=>path[0]===key).map(path=>path.slice(1)))]));
+}
 const db={databaseName:'fixture',listCollections:()=>({toArray:async()=>[{name}]}),
  collection:()=>({estimatedDocumentCount:async()=>1,find:(_, {projection})=>{
-  const document=Object.fromEntries(Object.entries(input.document).filter(([key])=>projection[key]===1));
+  const document=project(input.document,Object.keys(projection).filter(key=>projection[key]===1).map(key=>key.split('.')));
   return {sort(){return this},batchSize(){return this},maxTimeMS(){return this},
    async close(){},async *[Symbol.asyncIterator](){yield document}};
  }})};
@@ -72,6 +83,7 @@ vm.runInNewContext(input.script,{
         backend = json.loads(result.stdout)
         archived = backend['collections']['fee_ticket_roots__pre_hetzner_fixture'][0]
         self.assertNotIn('signedBody', archived)
+        self.assertNotIn('omitted', json.dumps(archived))
         for field in ('rootId', 'utilityTokenId', 'supportedMarketIds'):
             self.assertEqual(archived[field], document[field])
         from preservation import inventory
@@ -82,7 +94,7 @@ vm.runInNewContext(input.script,{
             {'kind': 'complete', 'data': {'rows': 1}}]}
         merged = inventory([source], backend)
         self.assertEqual({a['covenantId'] for a in merged['assets']},
-                         {'44' * 32, '55' * 32, '66' * 32})
+                         {'44' * 32, '55' * 32, '66' * 32, '77' * 32, '88' * 32, '99' * 32})
 
     def test_runtime_capture_records_removed_frozen_containers(self):
         def fake_run(args, **kwargs):
