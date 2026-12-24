@@ -1,5 +1,8 @@
 use super::super::*;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 use tn12_indexer_core::{blake2b_256, KnownTemplate};
 use tn12_indexer_decoder::{registry::DecoderRegistry, TemplateDecoder};
 
@@ -10,6 +13,7 @@ struct Decoder {
         Arc<tokio::sync::Notify>,
         Mutex<std::sync::mpsc::Receiver<()>>,
     )>,
+    calls: Option<Arc<AtomicUsize>>,
 }
 impl TemplateDecoder for Decoder {
     fn template(&self) -> KnownTemplate {
@@ -25,6 +29,9 @@ impl TemplateDecoder for Decoder {
         (self.unsupported && reveal == [0x51]).then_some("test_future_version")
     }
     fn decode_constructor(&self, _: &[u8]) -> anyhow::Result<Value> {
+        if let Some(calls) = &self.calls {
+            calls.fetch_add(1, Ordering::SeqCst);
+        }
         if let Some((started, release)) = &self.gate {
             started.notify_one();
             release
@@ -70,6 +77,7 @@ async fn preparation_holds_no_writer_locks_and_rejects_takeover(pool: PgPool) {
             failure: false,
             unsupported: false,
             gate: Some((started.clone(), Mutex::new(receiver))),
+            calls: None,
         },
     );
     let task =
@@ -117,6 +125,7 @@ async fn missing_parent_bypasses_speculative_parser_error(pool: PgPool) {
             failure: true,
             unsupported: false,
             gate: None,
+            calls: None,
         },
     );
     for cursor in 0..2 {
@@ -148,6 +157,7 @@ async fn opaque_routing_bypasses_speculative_parser_error(pool: PgPool) {
             failure: true,
             unsupported: true,
             gate: None,
+            calls: None,
         },
     );
     writer.persist_tx(&body(1, None)).await.unwrap();
@@ -174,6 +184,7 @@ async fn prepared_classification_matches_scalar_effects_and_undo(pool: PgPool) {
             failure: false,
             unsupported: false,
             gate: None,
+            calls: None,
         },
     );
     let bodies = [body(1, None), body(2, Some(1))];
@@ -199,4 +210,115 @@ async fn prepared_classification_matches_scalar_effects_and_undo(pool: PgPool) {
         .bind(plan).fetch_one(&pool).await.unwrap();
     assert!(undo > 0);
     assert_eq!(receipts, 2);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn matching_revision_reuses_pure_protocol_preparation_after_restart(pool: PgPool) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let writer = writer(
+        &pool,
+        Decoder {
+            failure: false,
+            unsupported: false,
+            gate: None,
+            calls: Some(calls.clone()),
+        },
+    );
+    writer.persist_tx(&body(1, None)).await.unwrap();
+    calls.store(0, Ordering::SeqCst);
+    let (epoch, plan) = identity_plan(&pool, &[body(2, Some(1))]).await;
+
+    assert_eq!(
+        writer
+            .apply_shadow_ingestion_window(epoch, plan, 0)
+            .await
+            .unwrap(),
+        (1, 0)
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "current revision reuses the pure result"
+    );
+    assert!(
+        !PgPersister::new(pool.clone())
+            .apply_shadow_step(epoch, plan, 0)
+            .await
+            .unwrap(),
+        "restart observes the durable cursor rather than reapplying"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn revision_drift_discards_preparation_and_falls_back_without_losing_progress(pool: PgPool) {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (release, receiver) = std::sync::mpsc::channel();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let writer = writer(
+        &pool,
+        Decoder {
+            failure: false,
+            unsupported: false,
+            gate: Some((started.clone(), Mutex::new(receiver))),
+            calls: Some(calls.clone()),
+        },
+    );
+    writer.persist_tx(&body(1, None)).await.unwrap();
+    calls.store(0, Ordering::SeqCst);
+    let (epoch, plan) = identity_plan(&pool, &[body(2, Some(1))]).await;
+    let task =
+        tokio::spawn(async move { writer.apply_shadow_ingestion_window(epoch, plan, 0).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+
+    let before: i64 = sqlx::query_scalar("SELECT revision FROM shadow_v2.control")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut drift = pool.begin().await.unwrap();
+    sqlx::query("SELECT shadow_v2.fence($1,$2)")
+        .bind(epoch)
+        .bind(plan)
+        .execute(&mut *drift)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO blocks(hash,blue_score,daa_score,parent_hashes,timestamp_ms,is_chain_block,indexed_at_ms) VALUES($1,88,0,ARRAY[]::bytea[],1088,true,1088)")
+        .bind(vec![0x88u8; 32])
+        .execute(&mut *drift)
+        .await
+        .unwrap();
+    drift.commit().await.unwrap();
+    let after: i64 = sqlx::query_scalar("SELECT revision FROM shadow_v2.control")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        after > before,
+        "guarded dependency change advances the revision"
+    );
+
+    // The first token releases speculative parsing; the second releases the
+    // reference decode that must run after revalidation rejects it.
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(task.await.unwrap().unwrap(), (1, 0));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "stale pure work is not reused"
+    );
+    let progress: (i64, i64) = sqlx::query_as("SELECT (SELECT cursor FROM shadow_v2.plans WHERE id=$1),(SELECT count(*) FROM shadow_v2.acceptance_events WHERE plan_id=$1)")
+        .bind(plan)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(progress, (1, 1));
+    assert!(
+        !PgPersister::new(pool.clone())
+            .apply_shadow_step(epoch, plan, 0)
+            .await
+            .unwrap(),
+        "restart retains the single committed receipt"
+    );
 }
