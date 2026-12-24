@@ -184,6 +184,10 @@ impl PgPersister {
         sequence: i64,
         reason: &str,
     ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // Scheduler writes must not pin the repair loop behind another worker.
+        sqlx::query("SELECT set_config('lock_timeout','1s',true),set_config('statement_timeout','5s',true)")
+            .execute(&mut *tx).await?;
         let changed = sqlx::query_scalar::<_, bool>(
             "INSERT INTO shadow_v2.identity_repair_schedule AS s(deferred_sequence,txid,block_hash,evidence,evidence_digest,attempts,next_retry_at_ms,last_error,last_attempt_revision) \
              SELECT d.sequence,d.txid,d.block_hash,d.raw_transaction,pg_catalog.sha256(convert_to(d.raw_transaction::text,'UTF8')),1, \
@@ -204,8 +208,9 @@ impl PgPersister {
         .bind(sequence)
         .bind(format!("shadow_repair:retry:{}", reason.chars().take(1800).collect::<String>()))
         .bind(format!("shadow-repair:{}", tn12_indexer_decoder::revision()))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(changed.unwrap_or(false))
     }
 
@@ -214,6 +219,10 @@ impl PgPersister {
         sequence: i64,
         reason: &str,
     ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // Scheduler writes must not pin the repair loop behind another worker.
+        sqlx::query("SELECT set_config('lock_timeout','1s',true),set_config('statement_timeout','5s',true)")
+            .execute(&mut *tx).await?;
         let changed = sqlx::query_scalar::<_, bool>(
             "INSERT INTO shadow_v2.identity_repair_schedule AS s(deferred_sequence,txid,block_hash,evidence,evidence_digest,attempts,next_retry_at_ms,last_error,last_attempt_revision,pruned_at_ms) \
              SELECT d.sequence,d.txid,d.block_hash,d.raw_transaction,pg_catalog.sha256(convert_to(d.raw_transaction::text,'UTF8')),1,9223372036854775807,$2,$3, \
@@ -230,8 +239,9 @@ impl PgPersister {
         .bind(sequence)
         .bind(format!("shadow_repair:pruned_evidence:{}", reason.chars().take(1800).collect::<String>()))
         .bind(format!("shadow-repair:{}", tn12_indexer_decoder::revision()))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(changed.unwrap_or(false))
     }
 
