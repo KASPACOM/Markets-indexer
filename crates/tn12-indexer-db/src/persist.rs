@@ -8,11 +8,13 @@ mod shadow;
 mod shadow_plain;
 #[cfg(test)]
 mod shadow_plain_tests;
+mod shadow_compaction;
 mod shadow_prepare;
 pub mod current_import;
 mod shadow_identity;
 mod shadow_funding;
 pub use shadow_funding::ShadowIdentityRepairReadiness;
+pub use shadow_compaction::{ShadowEvidenceCompactionOptions, ShadowEvidenceCompactionReport};
 pub mod genesis;
 pub mod identity;
 

@@ -204,9 +204,14 @@ accepted step. Each immutable fact is keyed by network, outpoint, creating
 plan/cursor, acceptance block and immutable-step digest; its trigger rechecks
 all of those bindings plus the exact output amount/script/address before insert.
 The fast path consults it only after retained canonical evidence is unavailable,
-and only while the creating acceptance block remains canonical. An absent
-migration leaves the reference path unchanged. Facts are neither payload hints
-nor a deletion permission.
+and only while the creating acceptance block remains canonical. The same lookup
+is also the narrow fallback for relevant funding recovery: if the retained
+parent body is absent, it can fill the input's exact P2PK
+script/amount/address. It does not synthesize a historical transaction or add
+it to a funding-repair proof. Retained evidence always wins; a missing,
+wrong-network, stale/reorged, or conflicting fact leaves the normal
+missing/pruned/error path intact. An absent migration leaves the reference path
+unchanged. Facts are neither payload hints nor a deletion permission.
 
 Deletion still needs an explicit, resumable retirement journal and paired
 reference/filter replay proving unchanged canonical deltas, public coverage,
@@ -214,6 +219,36 @@ deferred evidence, recovery, future relevant-spend behavior and reorg/reacceptan
 handling. The retention floor, verified archive/seed boundary, guard-enabled
 restore test, conflict/missing-evidence tests, and a tested restoration path are
 mandatory gates. This change performs no evidence retirement.
+
+### Bounded unrelated-evidence compactor (isolated only)
+
+`shadow-migrations/005_unrelated_evidence_compaction.sql` supplies a separately
+installed, disabled-by-default compactor; normal ingestion never invokes it.
+Its default Rust entry point is dry-run only and reports a maximum of sixteen
+eligible rows, logical source bytes, compact-receipt bytes, and a logical
+reclaim estimate. Physical database reclamation remains a later vacuum/storage
+observation, not a claim made by that estimate.
+
+An apply requires an explicit transaction-local opt-in in addition to all of
+these checks: no active owner or plan; `source_validated`; a completed plan with
+its existing immutable `archive_digest`; current canonical acceptance; exact
+body digest and all exact authenticated P2PK output facts; no newer canonical
+acceptance; no non-block undo; and no matching pending deferred input, unpruned
+identity schedule, or recorded funding-repair parent. It writes an immutable
+compact recovery receipt before removing only the source step and that step's
+block undo. The receipt preserves network, accepted transaction, plan/cursor,
+block, evidence digest and authenticated outputs. It is not a transaction body
+or a replay substitute.
+
+The append-only guard remains enabled. Retirement is authorized only by a
+private, backend-bound row consumed in the same security-definer transaction;
+a client-set session variable cannot bypass it. A remove or funding-repair plan
+which would reference a compacted receipt fails before admission. Consequently,
+reorg/reacceptance across that boundary requires restoring the separately
+verified external archive first. The database records an archive digest but not
+an archive location, durability proof, or restore implementation: that is the
+remaining representation gap. Keep live application disabled until Agent 1 has
+proved and rehearsed that external restore boundary and paired replay coverage.
 
 ## Rollback
 
