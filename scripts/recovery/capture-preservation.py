@@ -58,6 +58,10 @@ SELECT jsonb_build_object('kind','serving','data',to_jsonb(t)) FROM shadow_v2.se
 
 BACKEND = 'const identityFields=' + json.dumps({key: 1 for key in sorted(ID_KEYS | ID_ARRAY_KEYS | set(NETWORK_KEYS))}) + ';\n' + r'''
 const {MongoClient,BSON}=require('mongodb');
+function networkFields(prefixes){
+ return Object.fromEntries(prefixes.flatMap(prefix=>
+  ['network','networkId','network_id'].map(key=>[prefix+'.'+key,1])));
+}
 (async()=>{
  const client=new MongoClient(process.env.MONGO_URI,{serverSelectionTimeoutMS:10000,socketTimeoutMS:30000});
  const startedAt=new Date().toISOString();
@@ -66,7 +70,8 @@ const {MongoClient,BSON}=require('mongodb');
   const names=(await db.listCollections({},{nameOnly:true}).toArray()).map(x=>x.name).filter(n=>
    /^(fee_ticket_roots|wrapper_lifecycle_jobs|wrapper_market_overrides|kcom_campaign_drafts|kcom_vesting_positions|snapshot_migrations|snapshot_migration_governance_|kcc20_fee_wrapper_deploy_intents|wallet_operation_submissions|app_kcc20_token_actions|app_kcc20_fee_ticket_actions|dev_reset_archive_manifest)/.test(n)).sort();
   const collections={},counts={},deferredCollections={}; let bytes=0;
-  const boundedFields={...identityFields,_id:1,key:1,rootId:1,rootOwner:1,utilityTokenId:1,utilityTokenAmount:1,
+  const boundedFields={...identityFields,...networkFields(['feeSetup','feeSetup.transactions']),
+   _id:1,key:1,rootId:1,rootOwner:1,utilityTokenId:1,utilityTokenAmount:1,
    discountBps:1,enabled:1,supportedMarketIds:1,canonicalCovenantId:1,canonicalTokenId:1,
    wrapperId:1,marketId:1,wrapperAddress:1,status:1,'feeSetup.status':1,
    'feeSetup.transactions.step':1,'feeSetup.transactions.txid':1,
@@ -81,7 +86,10 @@ const {MongoClient,BSON}=require('mongodb');
     deferredCollections[name]='Full historical collection retained in source; requires the full backend backup';continue;
    }
    const archived=name.includes('__pre_hetzner_');
-   const projection=archived?{...identityFields,_id:1,canonicalCovenantId:1,canonicalTokenId:1,wrapperId:1,marketId:1,
+   const projection=archived?{...identityFields,...networkFields([
+    'feeSetup','feeSetup.transactions','feeSetup.transactions.outputHints',
+    'feeSetup.transactions.outputHints.contractOutputs','tokenIdentity']),
+    _id:1,canonicalCovenantId:1,canonicalTokenId:1,wrapperId:1,marketId:1,
     'feeSetup.transactions.outputHints.contractOutputs.covenantIdHex':1,
     'tokenIdentity.canonicalCovenantId':1,'tokenIdentity.canonicalTokenId':1,
     'tokenIdentity.network':1,'tokenIdentity.networkId':1,'tokenIdentity.network_id':1,
