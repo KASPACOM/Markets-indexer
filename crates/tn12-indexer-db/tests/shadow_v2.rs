@@ -883,6 +883,36 @@ async fn bounded_repair_scan_skips_missing_roots_and_waits_for_maturity(pool: Pg
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn repair_schedule_contention_returns_without_changing_canonical_evidence(pool: PgPool) {
+    let (child, _) = pending_plain_funding(&pool).await;
+    let writer = PgPersister::new(pool.clone());
+    let sequence: i64 = sqlx::query_scalar("SELECT sequence FROM indexer_deferred_decodes WHERE txid=$1")
+        .bind(hex::decode(&child.transaction_id).unwrap()).fetch_one(&pool).await.unwrap();
+    assert!(writer.record_shadow_identity_repair_retry(sequence, "initial").await.unwrap());
+    sqlx::query("UPDATE shadow_v2.identity_repair_schedule SET next_retry_at_ms=0")
+        .execute(&pool).await.unwrap();
+    let before = deferred_coverage(&pool).await;
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM shadow_v2.identity_repair_schedule WHERE deferred_sequence=$1 FOR UPDATE")
+        .bind(sequence).fetch_one(&mut *blocker).await.unwrap();
+    for pruned in [false, true] {
+        let attempt = async {
+            if pruned { writer.mark_shadow_identity_repair_pruned(sequence, "fixture").await }
+            else { writer.record_shadow_identity_repair_retry(sequence, "fixture").await }
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(4), attempt)
+            .await.expect("scheduler write must not hang behind a locked row");
+        assert!(format!("{:#}", result.unwrap_err()).contains("lock timeout"));
+    }
+    blocker.rollback().await.unwrap();
+    assert_eq!(deferred_coverage(&pool).await, before);
+    let schedule: (i64, bool) = sqlx::query_as("SELECT attempts,pruned_at_ms IS NULL FROM shadow_v2.identity_repair_schedule WHERE deferred_sequence=$1")
+        .bind(sequence).fetch_one(&pool).await.unwrap();
+    assert_eq!(schedule, (1, true));
+    assert!(writer.record_shadow_identity_repair_retry(sequence, "after_release").await.unwrap());
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn identity_repair_retry_budget_is_finite_and_decoder_revision_rearms_it(pool: PgPool) {
     let (child, _) = pending_plain_funding(&pool).await;
     let writer = PgPersister::new(pool.clone());
