@@ -18,6 +18,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: python3 scripts/ci/verify_import.py
       - run: cargo test --locked -p tn12-indexer-decoder
       - run: cargo test --locked -p tn12-indexer-db --test protocol_identifier
       - run: cargo test --locked -p tn12-indexer-db --test nacho_wide_deployment_payload
