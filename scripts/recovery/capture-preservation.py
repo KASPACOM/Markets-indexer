@@ -81,6 +81,9 @@ const {MongoClient,BSON}=require('mongodb');
    }
    const archived=name.includes('__pre_hetzner_');
    const projection=archived?{...identityFields,_id:1,canonicalCovenantId:1,canonicalTokenId:1,wrapperId:1,marketId:1,
+    'feeSetup.transactions.outputHints.contractOutputs.covenantIdHex':1,
+    'tokenIdentity.canonicalCovenantId':1,'tokenIdentity.canonicalTokenId':1,
+    'tokenIdentity.network':1,'tokenIdentity.networkId':1,'tokenIdentity.network_id':1,
     wrapperAddress:1,status:1,txidHex:1,wrapperDeployTxidHex:1,slug:1,network:1,state:1,
     sourceTicker:1,targetTicker:1,createdAt:1,updatedAt:1}:boundedFields;
    if(archived)deferredCollections[name]='Only identity references captured; full archived documents require backup';

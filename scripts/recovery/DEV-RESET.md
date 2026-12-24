@@ -28,6 +28,9 @@ The merger checks source record counts and retains cross-source discrepancies,
 unknown families and backend identity hints. Its output always has
 `liveImportAllowed: false` and an absent anchor. Indexed active status does not
 prove current spendability. Missing observations do not prove an output was spent.
+`targetNetwork` identifies the requested TN10 scope. `network` remains null while
+any source lacks network provenance. Explicit foreign-network evidence is rejected;
+source identities and per-record observed networks remain in the inventory.
 Backend projections omit signed transaction bodies and historical collections;
 the result explicitly lists deferred collections and is not a backend backup.
 
