@@ -994,11 +994,13 @@ async fn scheduled_repair_batch(
     limit: usize, cursor: &mut i64,
 ) -> Result<()> {
     let writer = PgPersister::for_wrpc(pool.clone(), network.to_owned())?;
-    let candidate = tokio::time::timeout(Duration::from_secs(3), async {
+    let mut in_flight = None;
+    let preview = tokio::time::timeout(Duration::from_secs(3), async {
         let rows = writer.shadow_identity_repair_candidates(*cursor, limit).await?;
         if rows.is_empty() { *cursor = 0; return Ok::<Option<String>, anyhow::Error>(None); }
         for (sequence, txid) in rows {
             *cursor = sequence;
+            in_flight = Some(sequence);
             match writer.inspect_shadow_identity_repair(&txid).await {
                 Ok(Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::Ready(_))) => {
                     // Atomically persist a due claim before admission. A crash
@@ -1018,9 +1020,22 @@ async fn scheduled_repair_batch(
                     writer.record_shadow_identity_repair_retry(sequence, &format!("preview:{error:#}")).await?;
                 }
             }
+            in_flight = None;
         }
         Ok(None)
-    }).await.context("repair preview exceeded three-second budget")??;
+    }).await;
+    let candidate = match preview {
+        Ok(result) => result?,
+        Err(error) => {
+            // The cancelled preview cannot persist its own timeout. Record it
+            // outside that future; an already committed claim stays unchanged
+            // because the due-time predicate prevents double counting.
+            if let Some(sequence) = in_flight {
+                writer.record_shadow_identity_repair_retry(sequence, "preview_timeout").await?;
+            }
+            return Err(error).context("repair preview exceeded three-second budget");
+        }
+    };
     if let Some(txid) = candidate {
         // Admission rechecks evidence, chain anchor and exclusive ownership.
         // Never impose the preview timeout on an admitted repair plan.
