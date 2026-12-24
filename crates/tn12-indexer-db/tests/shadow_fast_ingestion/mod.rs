@@ -23,7 +23,11 @@ async fn retire_plain_step(pool: &PgPool, plan: i64, cursor: i64) {
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE shadow_v2.retention_floor SET plan_id=100,blue_score=100")
+    // Keep the simulated retention boundary at the retired plan's real score.
+    // A following replay plan must still satisfy guard_retention_plan rather
+    // than silently crossing an invented, higher recovery boundary.
+    sqlx::query("UPDATE shadow_v2.retention_floor SET plan_id=$1,blue_score=1")
+        .bind(plan)
         .execute(pool)
         .await
         .unwrap();
