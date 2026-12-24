@@ -144,7 +144,22 @@
   },
   {
     "name": "BOM",
-    "payload": "\ufeff{\"kaspacom\":{\"v\":1,\"protocols\":[\"kaspacom:kcc20\"]}}",
+    "payload": "﻿{\"kaspacom\":{\"v\":1,\"protocols\":[\"kaspacom:kcc20\"]}}",
+    "protocols": null
+  },
+  {
+    "name": "positional envelope object",
+    "payload": "[{\"v\":1,\"protocols\":[\"kaspacom:kcc20\"]}]",
+    "protocols": null
+  },
+  {
+    "name": "positional identifier",
+    "payload": "{\"kaspacom\":[1,[\"kaspacom:kcc20\"]]}",
+    "protocols": null
+  },
+  {
+    "name": "nested positional envelope",
+    "payload": "[[1,[\"kaspacom:kcc20\"]]]",
     "protocols": null
   }
 ]
