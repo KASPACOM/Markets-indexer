@@ -84,6 +84,10 @@ fn schedule_body(
 }
 
 fn current_addresses(outputs: &[CurrentOutput]) -> Result<Vec<RpcAddress>> {
+    current_addresses_bounded(outputs,CURRENT_ADDRESSES)
+}
+
+fn current_addresses_bounded(outputs: &[CurrentOutput], address_limit: usize) -> Result<Vec<RpcAddress>> {
     ensure!(
         !outputs.is_empty() && outputs.len() <= crate::bounded_notification::MAX_CURRENT_UTXOS,
         "current import output count outside limits"
@@ -112,7 +116,7 @@ fn current_addresses(outputs: &[CurrentOutput]) -> Result<Vec<RpcAddress>> {
         );
         addresses.insert(address);
         ensure!(
-            addresses.len() <= CURRENT_ADDRESSES,
+            addresses.len() <= address_limit,
             "current import address limit exceeded"
         );
     }
@@ -317,7 +321,17 @@ impl ShadowSource {
             self.network == "testnet-10" && anchor.network == self.network,
             "current import requires TN10"
         );
-        let addresses = current_addresses(outputs)?;
+        self.verify_current_outputs_bounded(anchor,outputs,CURRENT_ADDRESSES).await
+    }
+
+    /// Explicit offline seed only. Runtime current imports keep 256 addresses.
+    pub async fn verify_offline_seed_outputs(&mut self, anchor: &ChainAnchor, outputs: &[CurrentOutput]) -> Result<Value> {
+        self.verify_current_outputs_bounded(anchor,outputs,crate::bounded_notification::MAX_CURRENT_UTXOS).await
+    }
+
+    async fn verify_current_outputs_bounded(&mut self, anchor: &ChainAnchor, outputs: &[CurrentOutput], address_limit: usize) -> Result<Value> {
+        ensure!(self.network=="testnet-10" && anchor.network==self.network,"current import requires TN10");
+        let addresses = if address_limit==CURRENT_ADDRESSES {current_addresses(outputs)?} else {current_addresses_bounded(outputs,address_limit)?};
         self.bytes = 0;
         let block = self.block(&anchor.block_hash).await?;
         validate_current_floor(&block, anchor)?;
