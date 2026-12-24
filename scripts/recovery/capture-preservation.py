@@ -48,11 +48,11 @@ SELECT jsonb_build_object('kind','order','data',
  'txid',encode(txid,'hex'))) FROM kcc20_owner_orders t WHERE status='open' ORDER BY order_id;
 SELECT jsonb_build_object('kind','migrations','data',jsonb_build_object('version',version::text,
  'checksum',encode(checksum,'hex'),'success',success)) FROM _sqlx_migrations ORDER BY version;
+SELECT jsonb_build_object('kind','identity','data',to_jsonb(t)) FROM shadow_v2.identity t;
 """
 CANONICAL = """
 SELECT jsonb_build_object('kind','control','data',to_jsonb(t)) FROM shadow_v2.control t;
 SELECT jsonb_build_object('kind','serving','data',to_jsonb(t)) FROM shadow_v2.serving t;
-SELECT jsonb_build_object('kind','identity','data',to_jsonb(t)) FROM shadow_v2.identity t;
 """
 
 BACKEND = 'const identityFields=' + json.dumps({key: 1 for key in sorted(ID_KEYS | ID_ARRAY_KEYS | set(NETWORK_KEYS))}) + ';\n' + r'''

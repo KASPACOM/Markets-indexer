@@ -61,7 +61,8 @@ python3 backup-original.py --apply
 The existing handoff owner must yield before operators freeze the original
 services. Preview names every unit that prevents the freeze gate from passing.
 The API is included because it exposes mutation routes. Apply requires inactive
-loaded units, zero service PIDs, provisioning evidence and sufficient disk space.
+loaded units, zero service PIDs, independently stopped or absent producer containers,
+provisioning evidence and sufficient disk space.
 It never stops a service itself.
 
 The physical backup includes the PostgreSQL cluster and serving databases. It
