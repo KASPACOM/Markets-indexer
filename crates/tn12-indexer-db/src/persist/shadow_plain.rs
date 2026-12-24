@@ -306,6 +306,13 @@ async fn authenticated_plain_output_facts(
               AND a.block_hash=f.acceptance_block_hash \
              JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block \
             WHERE f.txid=ANY($1::bytea[]) \
+              AND NOT EXISTS ( \
+                  SELECT 1 FROM shadow_v2.acceptance_events newer \
+                  JOIN blocks newer_block ON newer_block.hash=newer.block_hash \
+                                           AND newer_block.is_chain_block \
+                   WHERE newer.txid=f.txid AND newer.kind='accepted' \
+                     AND (newer.plan_id,newer.cursor)>(a.plan_id,a.cursor) \
+              ) \
             ORDER BY f.txid,f.vout,f.acceptance_plan_id DESC,f.acceptance_cursor DESC \
          ) SELECT txid,vout,amount_sompi,script_pubkey,script_public_key_address,evidence_digest \
              FROM current_facts",
