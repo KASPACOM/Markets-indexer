@@ -102,8 +102,16 @@ pub(super) async fn prepare(
     decoders: &DecoderRegistry,
     replay: bool,
     forced_reason: Option<&str>,
+    prepared_unsupported_reason: Option<Option<&str>>,
 ) -> Result<(Option<String>, Vec<Vec<u8>>)> {
-    let unsupported = forced_reason.map(str::to_owned).or_else(|| unsupported_reason(tx, decoders));
+    // `Some(None)` means the pure decoder scan completed and found no
+    // unsupported reveal. Callers may supply it only after revalidating the
+    // guarded state revision under their writer fence.
+    let unsupported = forced_reason.map(str::to_owned).or_else(|| {
+        prepared_unsupported_reason
+            .map(|reason| reason.map(str::to_owned))
+            .unwrap_or_else(|| unsupported_reason(tx, decoders))
+    });
     // Ordinary traffic with no obligations must not read every input family.
     // Query the pending index first; derive retained families only on deferral.
     if !replay

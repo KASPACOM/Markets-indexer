@@ -6,6 +6,19 @@ impl PgPersister {
     /// Read the durable step under ownership and atomically commit its effects,
     /// trigger-captured preimages and exact progress. A replayed cursor is a no-op.
     pub async fn apply_shadow_step(&self, epoch: i64, plan: i64, cursor: i64) -> Result<bool> {
+        self.apply_shadow_step_inner(epoch, plan, cursor, None).await
+    }
+
+    pub(super) async fn apply_shadow_prepared_step(&self, epoch: i64, plan: i64, cursor: i64) -> Result<bool> {
+        let prepared = self.prepare_shadow_step(plan, cursor).await?;
+        self.apply_shadow_step_inner(epoch, plan, cursor, prepared).await
+    }
+
+    async fn apply_shadow_step_inner(
+        &self, epoch: i64, plan: i64, cursor: i64,
+        mut prepared: Option<shadow_prepare::PreparedStep>,
+    ) -> Result<bool> {
+        let application_started = std::time::Instant::now();
         let mut conn = self.pool.begin().await?;
         Self::set_persist_query_limits(&mut conn).await?;
         let stored: i64 = sqlx::query_scalar("SELECT cursor FROM shadow_v2.fence($1,$2)")
@@ -19,6 +32,11 @@ impl PgPersister {
         }
         anyhow::ensure!(stored == cursor, "shadow step is out of order");
         self.acquire_persist_writer_lock(&mut conn).await?;
+        // `fence` holds this control row through the transaction. This is the
+        // precise public/dependency revision for the application below.
+        let current_revision: i64 = sqlx::query_scalar("SELECT revision FROM shadow_v2.control")
+            .fetch_one(&mut *conn)
+            .await?;
         let step = sqlx::query(
             "SELECT kind,evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=$2",
         )
@@ -27,6 +45,26 @@ impl PgPersister {
         .fetch_one(&mut *conn)
         .await?;
         let evidence: Value = step.get("evidence");
+        if let Some(prepared) = &prepared {
+            anyhow::ensure!(step.get::<String, _>("kind") == "apply" && prepared.evidence == evidence,
+                "prepared shadow evidence changed before application");
+        }
+        let prepared_observed = prepared.is_some();
+        let prepared_revision_current = prepared
+            .as_ref()
+            .is_some_and(|step| step.state_revision == current_revision);
+        if prepared_observed && !prepared_revision_current {
+            tracing::debug!(stage = "protocol_preparation_revalidation", plan, cursor,
+                prepared_revision = prepared.as_ref().map(|step| step.state_revision),
+                current_revision, reused = false,
+                "discarding stale speculative protocol preparation");
+            prepared = None;
+        } else if prepared_revision_current {
+            tracing::debug!(stage = "protocol_preparation_revalidation", plan, cursor,
+                prepared_revision = prepared.as_ref().map(|step| step.state_revision),
+                current_revision, reused = true,
+                "speculative protocol preparation revalidated");
+        }
         match step.get::<String, _>("kind").as_str() {
             "apply" => {
                 let body: RestTransaction = serde_json::from_value(evidence)?;
@@ -46,7 +84,8 @@ impl PgPersister {
                         .execute(&mut *conn)
                         .await?;
                     let result = self
-                        .persist_tx_effects(&mut conn, &body, None, false, None)
+                        .persist_tx_effects_prepared(&mut conn, &body, None, false, None,
+                            prepared.as_mut())
                         .await;
                     match result {
                         Err(error)
@@ -152,6 +191,10 @@ impl PgPersister {
             .execute(&mut *conn)
             .await?;
         conn.commit().await?;
+        tracing::debug!(stage = "fenced_application", plan, cursor,
+            prepared_observed, prepared_revision_current,
+            elapsed_us = application_started.elapsed().as_micros() as u64,
+            "shadow stage timing");
         Ok(true)
     }
 }

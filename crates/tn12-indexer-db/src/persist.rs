@@ -5,16 +5,21 @@
 //! and REST shapes that still omit covenant binding metadata.
 
 mod shadow;
+mod shadow_plain;
+mod shadow_compaction;
+mod shadow_prepare;
 pub mod current_import;
 mod shadow_identity;
 mod shadow_funding;
+pub use shadow_funding::ShadowIdentityRepairReadiness;
+pub use shadow_compaction::{ShadowEvidenceCompactionOptions, ShadowEvidenceCompactionReport};
 pub mod genesis;
 pub mod identity;
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -1847,7 +1852,18 @@ impl PgPersister {
         conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         block_hash: &[u8],
     ) -> Result<RevertStats> {
-        self.revert_block_effects_tx(conn, block_hash, None, true).await
+        // PostgreSQL executes shadow undo capture/restore triggers within the
+        // statements below. This is therefore an operation timer, not an
+        // invented trigger-only measurement.
+        let started = Instant::now();
+        let stats = self.revert_block_effects_tx(conn, block_hash, None, true).await?;
+        tracing::debug!(
+            stage = "canonical_revert_effects_total",
+            block_hash = %hex::encode(block_hash),
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "persist stage timing"
+        );
+        Ok(stats)
     }
 
     async fn revert_block_effects_tx(
@@ -2654,17 +2670,31 @@ impl PgPersister {
 
     async fn persist_tx_effects(
         &self,
+        conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        source_body: &RestTransaction,
+        required_outpoints: Option<&HashSet<(String, i32)>>,
+        replay_deferred: bool,
+        forced_reason: Option<&str>,
+    ) -> Result<(PersistStats, bool, Vec<(Vec<u8>, claim::ClaimedDeployment)>)> {
+        self.persist_tx_effects_prepared(conn, source_body, required_outpoints,
+            replay_deferred, forced_reason, None).await
+    }
+
+    async fn persist_tx_effects_prepared(
+        &self,
         mut conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         source_body: &RestTransaction,
         required_outpoints: Option<&HashSet<(String, i32)>>,
         replay_deferred: bool,
         forced_reason: Option<&str>,
+        mut prepared: Option<&mut shadow_prepare::PreparedStep>,
     ) -> Result<(PersistStats, bool, Vec<(Vec<u8>, claim::ClaimedDeployment)>)> {
         let normalized_tx = source_body.with_normalized_missing_output_indexes();
         let tx = &normalized_tx;
         let mut stats = PersistStats::default();
         let (deferred_reason, deferred_families) = deferred_decode::prepare(
             &mut **conn, tx, &self.decoders, replay_deferred, forced_reason,
+            prepared.as_deref().map(|step| step.unsupported_reason.as_deref()),
         ).await?;
         let opaque=deferred_reason.is_some();
 
@@ -2855,7 +2885,10 @@ impl PgPersister {
                 let mut is_kcom_action = false;
                 if let Some(reveal) = reveal.as_ref() {
                     if let Some(classification) =
-                        (!opaque).then(|| classify_reveal_checked(&self.decoders, &sig_script, reveal)).transpose()?.flatten()
+                        (!opaque).then(|| {
+                            prepared.as_mut().and_then(|p| p.reveals.take(input_index))
+                                .unwrap_or_else(|| classify_reveal_checked(&self.decoders, &sig_script, reveal))
+                        }).transpose()?.flatten()
                     {
                         if is_kcc20_template(&classification.template_name) {
                             refresh_kcc20_markets = true;
