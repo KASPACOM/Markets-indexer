@@ -59,3 +59,7 @@ publish stale balances. An already sealed plan can complete its release normally
 
 Production bootstrap, complete holder discovery, automatic missing-ancestry
 retrieval and general evidence pruning remain separate work.
+
+## Snapshot and KCOM actor admission
+
+Exact recognized snapshot controller/bootstrap openings retain their nested decoded state as the UTXO state and keep the full constructor metadata separately. KCOM outputs retain each actor's flat state and mode name. A shared lineage chooses its vault as the representative, while every shard and settlement keeps its own state. This does not certify dependency closure, spendability or complete balances; bootstrap provenance records those limits. No historical actions are inserted.
