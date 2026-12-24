@@ -61,6 +61,10 @@ jobs:
         run: cargo test --locked -p tn12-indexer-crawl --lib current_
       - name: Source chain membership contract
         run: cargo test --locked -p tn12-indexer-crawl --lib fresh_dev_anchor_requires_source_chain_membership
+      - name: Adaptive source window regressions
+        run: cargo test --locked -p tn12-indexer-crawl --lib adaptive
+      - name: Bounded chain response regressions
+        run: cargo test --locked -p tn12-indexer-crawl --lib chain_frames
       - name: Incomplete current import API contract
         run: cargo test --locked -p tn12-indexer-api current_import_incompleteness_survives_empty_pending_queue_and_recovery
       - name: Record tested revision
