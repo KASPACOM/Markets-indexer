@@ -471,6 +471,89 @@ async fn pending_plain_funding(pool: &PgPool) -> (RestTransaction, Value) {
         .unwrap();
     (child, step)
 }
+
+async fn install_authenticated_plain_output_facts(pool: &PgPool) {
+    sqlx::raw_sql(include_str!("../shadow-migrations/004_authenticated_plain_outputs.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000042') ON CONFLICT DO NOTHING")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn retire_plain_funding_step(pool: &PgPool, plan: i64, cursor: i64, score: i64) {
+    // Test-only simulation of a future retention operation. This does not add,
+    // invoke, or authorize evidence retirement in production.
+    sqlx::raw_sql(include_str!("../../../scripts/hetzner/retention.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.plans SET created_at=clock_timestamp()-interval '8 days'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.retention_floor SET plan_id=$1,blue_score=$2")
+        .bind(plan)
+        .bind(score)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL shadow_v2.retire_unrelated='on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=$2")
+        .bind(plan)
+        .bind(cursor)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn pending_fact_backed_funding(
+    pool: &PgPool,
+    conflicting_amount: Option<u64>,
+) -> (RestTransaction, i64) {
+    let mut root = identity_body(1, None);
+    root.version = 0;
+    root.subnetwork_id = "0100000000000000000000000000000000000000".into();
+    root.accepting_block_hash = Some("01".repeat(32));
+    root.accepting_block_blue_score = Some(1);
+    root.accepting_block_time = Some(1001);
+    root.outputs[0].script_public_key = format!("20{}ac", "71".repeat(32));
+
+    let mut parent = identity_body(2, Some(1));
+    parent.version = 0;
+    parent.subnetwork_id = "00".repeat(20);
+    parent.accepting_block_hash = root.accepting_block_hash.clone();
+    parent.accepting_block_blue_score = root.accepting_block_blue_score;
+    parent.accepting_block_time = root.accepting_block_time;
+    parent.outputs[0].script_public_key = root.outputs[0].script_public_key.clone();
+    parent.inputs[0].previous_outpoint_script = Some(root.outputs[0].script_public_key.clone());
+    parent.inputs[0].signature_script = format!("41{}", "11".repeat(65));
+    parent.inputs[0].sig_op_count = "1".into();
+
+    let mut child = identity_body(3, Some(2));
+    child.accepting_block_hash = root.accepting_block_hash.clone();
+    child.accepting_block_blue_score = root.accepting_block_blue_score;
+    child.accepting_block_time = root.accepting_block_time;
+    child.inputs[0].previous_outpoint_script = None;
+    child.inputs[0].previous_outpoint_amount = conflicting_amount;
+    child.inputs[0].previous_outpoint_address = None;
+
+    let (epoch, plan) = identity_plan(pool, &[root, parent, child.clone()]).await;
+    install_authenticated_plain_output_facts(pool).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    assert_eq!(writer.apply_shadow_plain_batch(epoch, plan, 1).await.unwrap(), 1);
+    writer.apply_shadow_step(epoch, plan, 2).await.unwrap();
+    finish_repair_fixture(pool, epoch, plan).await;
+    (child, plan)
+}
 async fn funding_repair_plan(pool: &PgPool, step: Value) -> (i64, i64) {
     let epoch = sqlx::query_scalar("SELECT shadow_v2.acquire('funding-test')")
         .fetch_one(pool)
@@ -562,6 +645,138 @@ async fn retained_plain_funding_repairs_without_creating_parent_utxos(pool: PgPo
             .await
             .unwrap();
     assert_eq!(status, "reverted");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn authenticated_plain_fact_repairs_relevant_child_after_parent_retirement(pool: PgPool) {
+    let (child, plan) = pending_fact_backed_funding(&pool, None).await;
+    retire_plain_funding_step(&pool, plan, 1, 20).await;
+    let writer = PgPersister::new(pool.clone());
+    let step = writer
+        .prepare_shadow_funding_repair(&child.transaction_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        step["evidence"]["parents"],
+        json!([]),
+        "a fact hydrates input metadata but never synthesizes a parent proof"
+    );
+    let (epoch, repair) = funding_repair_plan(&pool, step).await;
+    writer.apply_shadow_step(epoch, repair, 0).await.unwrap();
+    assert!(writer.has_utxo(&child.transaction_id, 0).await.unwrap());
+    assert!(
+        !writer.has_utxo(&hex::encode([2u8; 32]), 0).await.unwrap(),
+        "fact-backed repair does not materialize the ordinary funding parent"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn reaccepted_authenticated_plain_fact_repairs_relevant_child_after_retirement(pool: PgPool) {
+    let (mut child, original) = pending_fact_backed_funding(&pool, None).await;
+    let mut root: RestTransaction = sqlx::query_scalar(
+        "SELECT evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=0",
+    )
+    .bind(original)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut parent: RestTransaction = sqlx::query_scalar(
+        "SELECT evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=1",
+    )
+    .bind(original)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for body in [&mut root, &mut parent, &mut child] {
+        body.accepting_block_hash = Some("09".repeat(32));
+        body.accepting_block_blue_score = Some(9);
+        body.accepting_block_time = Some(1009);
+    }
+    let writer = PgPersister::new(pool.clone());
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('reaccept-fact-funding')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let reaccepted: i64 = sqlx::query_scalar(
+        "SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,9,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control",
+    )
+    .bind(epoch)
+    .bind(vec![9u8; 32])
+    .bind(json!([
+        {"kind":"remove","evidence":{"hash":"01".repeat(32)}},
+        {"kind":"anchor","evidence":{"hash":"09".repeat(32),"score":9,"time":1009,"daa":9,"parents":[]}},
+        {"kind":"apply","evidence":root},
+        {"kind":"apply","evidence":parent},
+        {"kind":"apply","evidence":child.clone()}
+    ]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    writer.apply_shadow_step(epoch, reaccepted, 0).await.unwrap();
+    writer.apply_shadow_step(epoch, reaccepted, 1).await.unwrap();
+    writer.apply_shadow_step(epoch, reaccepted, 2).await.unwrap();
+    assert_eq!(
+        writer
+            .apply_shadow_plain_batch(epoch, reaccepted, 3)
+            .await
+            .unwrap(),
+        1
+    );
+    writer.apply_shadow_step(epoch, reaccepted, 4).await.unwrap();
+    finish_repair_fixture(&pool, epoch, reaccepted).await;
+    retire_plain_funding_step(&pool, reaccepted, 3, 9).await;
+
+    let step = writer
+        .prepare_shadow_funding_repair(&child.transaction_id)
+        .await
+        .unwrap();
+    assert_eq!(step["evidence"]["parents"], json!([]));
+    let (epoch, repair) = funding_repair_plan(&pool, step).await;
+    writer.apply_shadow_step(epoch, repair, 0).await.unwrap();
+    assert!(writer.has_utxo(&child.transaction_id, 0).await.unwrap());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn authenticated_plain_fact_keeps_wrong_network_parent_pruned(pool: PgPool) {
+    let (child, plan) = pending_fact_backed_funding(&pool, None).await;
+    retire_plain_funding_step(&pool, plan, 1, 20).await;
+    sqlx::query("UPDATE shadow_v2.identity SET network='wrong-network'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        PgPersister::new(pool.clone())
+            .inspect_shadow_identity_repair(&child.transaction_id)
+            .await
+            .unwrap(),
+        Some(
+            tn12_indexer_db::persist::ShadowIdentityRepairReadiness::PrunedEvidence {
+                reason: "canonical_parent_step_retired"
+            }
+        )
+    ));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn authenticated_plain_fact_rejects_conflicting_relevant_input(pool: PgPool) {
+    let (child, plan) = pending_fact_backed_funding(&pool, Some(2)).await;
+    retire_plain_funding_step(&pool, plan, 1, 20).await;
+    let writer = PgPersister::new(pool.clone());
+    assert!(
+        writer
+            .inspect_shadow_identity_repair(&child.transaction_id)
+            .await
+            .is_err(),
+        "an authenticated fact must reject, not overwrite, conflicting source metadata"
+    );
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM indexer_deferred_decodes WHERE txid=$1 AND status='pending'",
+    )
+    .bind(hex::decode(&child.transaction_id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "pending");
 }
 #[sqlx::test(migrations = "./migrations")]
 async fn forged_funding_proof_rolls_back_repair_cursor(pool: PgPool) {
