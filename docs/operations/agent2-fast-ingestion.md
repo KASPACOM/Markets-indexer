@@ -95,11 +95,22 @@ still has serialization cost even when returned JSON is bounded.
 
 ## Measurement and remaining gates
 
-With `RUST_LOG=info`, stage logs report source fetch/preparation, application and
-projection. Debug logs additionally report plain classification and admission.
-Protocol preparation reports fetch and pure classification time separately.
-Fenced application still includes state-dependent decoding and trigger-based undo;
-these are not yet measured independently. Do not present combined timing as separate stage measurements.
+With `RUST_LOG=info`, stage logs report source fetch/preparation,
+`plan_ingestion_total`, and projection. `plan_ingestion_total` is the one
+mode-comparable wall-clock measure: it deliberately includes the filtered
+pre-fence path where one exists plus fenced database work. Debug logs report
+`plain_classification`, `protocol_preparation` (`fetch_us` and pure reveal
+`decode_us`), per-window `ingestion_window_total`, fenced full application,
+and `canonical_revert_effects_total`.
+
+The last timer measures the actual revert operation. PostgreSQL executes undo
+triggers inside its SQL statements, so it is **not** a trigger-only undo
+measurement. Likewise, fenced full application includes state-dependent decode,
+SQL, trigger work, and commit; only pre-fence reveal parsing is currently an
+independent decode measure. Do not subtract or relabel these wall clocks to
+claim a standalone database-application or trigger-undo duration. A deeper
+decoder/application seam plus server-side statement instrumentation is required
+for that attribution.
 
 Use `storage_sample.py` with the isolated target's `SHADOW_DATABASE_URL` for
 database/table/index bytes, cluster WAL and lock waiters. Measure filesystem
@@ -120,6 +131,26 @@ Further implementation remains for state-dependent decoding seams, complete
 decode/application/undo measurements and safe evidence compaction. Existing
 missing-identity deferral and coverage fences are preserved. Independent repair
 scheduling does not establish nonblocking canonical application or live p95.
+
+### Evidence compaction assessment (captured code only)
+
+Do not retire evidence from a live database on the basis of these measurements.
+The captured code preserves raw bodies, accepted receipts, deferred rows,
+acceptance events, cursor/journal state, and shadow undo through reorg and repair
+paths. Safe compaction needs a retained-proof policy that demonstrates all of:
+
+1. a verified seed/archive boundary and history floor for every retained family;
+2. no future spend, reorg, parent-authentication, or funding-repair path can
+   require the candidate evidence;
+3. a durable replacement proof with the exact accepted transaction, block, and
+   evidence identity (not a payload, registration, or TX-sync hint);
+4. matching canonical deltas, public coverage, deferred evidence, and recovery
+   results across filtered and filter-disabled reference replays; and
+5. a fenced, resumable retirement journal with an explicit restore procedure.
+
+None of those live prerequisites is proven by the captured source or synthetic
+tests. Evidence retirement therefore remains disabled; this work performs no
+deletion or database change.
 
 ## Rollback
 
