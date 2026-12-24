@@ -111,9 +111,11 @@ impl IndexerEngine {
             return Ok(Vec::new());
         }
         let mut events = Vec::new();
+        // A per-transaction lazy cache avoids parsing unrelated transactions.
+        let protocol_hints = std::cell::OnceCell::new();
 
         for inp in &tx.inputs {
-            if let Some(ev) = self.handle_input(tx, inp)? {
+            if let Some(ev) = self.handle_input(tx, inp, &protocol_hints)? {
                 events.push(ev);
             }
         }
@@ -131,6 +133,7 @@ impl IndexerEngine {
         &mut self,
         tx: &RestTransaction,
         inp: &RestTxInput,
+        protocol_hints: &std::cell::OnceCell<Vec<String>>,
     ) -> Result<Option<CovenantEvent>> {
         let prev_vout: u32 = inp.previous_outpoint_index.parse().unwrap_or(0);
         let key = (inp.previous_outpoint_hash.clone(), prev_vout);
@@ -150,12 +153,17 @@ impl IndexerEngine {
             self.template_by_script_hash.get(&script_hash).copied();
         let mut entrypoint = None;
 
+        let protocol_hints = protocol_hints.get_or_init(|| {
+            tn12_indexer_decoder::protocol_identifier::read_protocol_identifier(
+                tx.payload.as_deref().unwrap_or_default(),
+            ).unwrap_or_default()
+        });
         if let Some(reveal) = reveal_bytes.as_ref() {
             self.reveal_scripts
                 .insert(tn12_indexer_core::blake2b_256(reveal), reveal.clone());
 
             if resolved_template.is_none() {
-                if let Some(decoder) = self.decoders.find_for_reveal(reveal) {
+                if let Some(decoder) = self.decoders.find_for_reveal_with_protocols(reveal, protocol_hints) {
                     let name: &'static str = decoder.name();
                     self.template_by_script_hash.insert(script_hash, name);
                     if let Ok(args) = decoder.decode_constructor(reveal) {
@@ -165,7 +173,7 @@ impl IndexerEngine {
                 }
             }
 
-            if let Some(decoder) = self.decoders.find_for_reveal(reveal) {
+            if let Some(decoder) = self.decoders.find_for_reveal_with_protocols(reveal, protocol_hints) {
                 entrypoint = decoder.decode_action(&sig_script);
             }
         }
