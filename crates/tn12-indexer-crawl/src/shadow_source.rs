@@ -23,10 +23,15 @@ use tokio_tungstenite::{
 use workflow_rpc::messages::borsh::{BorshReqHeader, BorshServerMessage, ServerMessageKind};
 use workflow_serializer::prelude::Serializable;
 
-const FRAME_BYTES: usize = 8 * 1024 * 1024;
+// Accepted-ID replies can exceed 8 MiB before local prefix truncation.
+const FRAME_BYTES: usize = crate::bounded_notification::SHADOW_CHAIN_FRAME_BYTES;
 const FETCH_BYTES: usize = 64 * 1024 * 1024;
 const FETCH_BLOCKS: usize = 256;
 const CURRENT_ADDRESSES: usize = 256;
+
+#[derive(Debug, thiserror::Error)]
+#[error("shadow window evicted required evidence from the bounded join cache")]
+struct WindowCacheEvicted;
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn validate_current_floor(block: &RpcBlock, anchor: &ChainAnchor) -> Result<()> {
@@ -84,6 +89,10 @@ fn schedule_body(
 }
 
 fn current_addresses(outputs: &[CurrentOutput]) -> Result<Vec<RpcAddress>> {
+    current_addresses_bounded(outputs,CURRENT_ADDRESSES)
+}
+
+fn current_addresses_bounded(outputs: &[CurrentOutput], address_limit: usize) -> Result<Vec<RpcAddress>> {
     ensure!(
         !outputs.is_empty() && outputs.len() <= crate::bounded_notification::MAX_CURRENT_UTXOS,
         "current import output count outside limits"
@@ -112,7 +121,7 @@ fn current_addresses(outputs: &[CurrentOutput]) -> Result<Vec<RpcAddress>> {
         );
         addresses.insert(address);
         ensure!(
-            addresses.len() <= CURRENT_ADDRESSES,
+            addresses.len() <= address_limit,
             "current import address limit exceeded"
         );
     }
@@ -317,7 +326,17 @@ impl ShadowSource {
             self.network == "testnet-10" && anchor.network == self.network,
             "current import requires TN10"
         );
-        let addresses = current_addresses(outputs)?;
+        self.verify_current_outputs_bounded(anchor,outputs,CURRENT_ADDRESSES).await
+    }
+
+    /// Explicit offline seed only. Runtime current imports keep 256 addresses.
+    pub async fn verify_offline_seed_outputs(&mut self, anchor: &ChainAnchor, outputs: &[CurrentOutput]) -> Result<Value> {
+        self.verify_current_outputs_bounded(anchor,outputs,crate::bounded_notification::MAX_CURRENT_UTXOS).await
+    }
+
+    async fn verify_current_outputs_bounded(&mut self, anchor: &ChainAnchor, outputs: &[CurrentOutput], address_limit: usize) -> Result<Value> {
+        ensure!(self.network=="testnet-10" && anchor.network==self.network,"current import requires TN10");
+        let addresses = if address_limit==CURRENT_ADDRESSES {current_addresses(outputs)?} else {current_addresses_bounded(outputs,address_limit)?};
         self.bytes = 0;
         let block = self.block(&anchor.block_hash).await?;
         validate_current_floor(&block, anchor)?;
@@ -344,6 +363,48 @@ impl ShadowSource {
         anchor: &ChainAnchor,
         confirmations: u64,
         batch_blocks: usize,
+    ) -> Result<Option<ShadowPlan>> {
+        self.prepare_with_cache_budget(anchor, confirmations, batch_blocks, JOIN_CACHE_BYTES)
+            .await
+    }
+
+    async fn prepare_with_cache_budget(
+        &mut self,
+        anchor: &ChainAnchor,
+        confirmations: u64,
+        batch_blocks: usize,
+        cache_bytes: usize,
+    ) -> Result<Option<ShadowPlan>> {
+        ensure!(
+            (1..=16).contains(&batch_blocks),
+            "batch blocks must be 1..16"
+        );
+        let mut prefix = batch_blocks;
+        loop {
+            match self
+                .prepare_prefix(anchor, confirmations, prefix, cache_bytes)
+                .await
+            {
+                Err(error) if error.is::<WindowCacheEvicted>() && prefix > 1 => {
+                    let smaller = prefix / 2;
+                    tracing::warn!(
+                        batch_blocks = prefix,
+                        retry_blocks = smaller,
+                        "shadow join cache evicted evidence; retrying smaller canonical prefix"
+                    );
+                    prefix = smaller;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn prepare_prefix(
+        &mut self,
+        anchor: &ChainAnchor,
+        confirmations: u64,
+        batch_blocks: usize,
+        cache_bytes: usize,
     ) -> Result<Option<ShadowPlan>> {
         self.bytes = 0;
         ensure!(anchor.network == self.network, "anchor network mismatch");
@@ -397,7 +458,7 @@ impl ShadowSource {
             accepted_transaction_ids: r.accepted_transaction_ids.into(),
         };
         let prefix: Prefix = self.network.parse::<NetworkId>()?.into();
-        let mut cache = DurableJoin::new(JOIN_CACHE_BYTES)?;
+        let mut cache = DurableJoin::new(cache_bytes)?;
         let mut queue = VecDeque::new();
         let mut scheduled = BTreeSet::new();
         let anchor_hash: RpcHash = anchor.block_hash.parse()?;
@@ -447,6 +508,9 @@ impl ShadowSource {
                 }
             }
             cache.remember_block(&block, prefix)?;
+            if cache.has_evicted() {
+                return Err(WindowCacheEvicted.into());
+            }
             if queue.is_empty() {
                 break;
             }
@@ -481,6 +545,9 @@ impl ShadowSource {
 mod tests {
     use super::*;
     use workflow_rpc::messages::borsh::BorshServerMessageHeader;
+
+    include!("shadow_source_window_tests.rs");
+    include!("shadow_source_frame_tests.rs");
 
     fn hash(n: u8) -> RpcHash {
         hex::encode([n; 32]).parse().unwrap()
@@ -634,6 +701,18 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("address limit"));
+    }
+
+    #[test]
+    fn current_source_offline_admission_alone_accepts_more_than_256_addresses() {
+        let outputs=(0..623u64).map(|n| {
+            let mut output=current_fixture(8).0;output.vout=n as u32;
+            let mut payload=[0u8;32];payload[..8].copy_from_slice(&n.to_le_bytes());
+            output.address=RpcAddress::new(Prefix::Testnet,kaspa_addresses::Version::ScriptHash,&payload).to_string();output
+        }).collect::<Vec<_>>();
+        assert!(current_addresses(&outputs).is_err());
+        assert_eq!(current_addresses_bounded(&outputs,crate::bounded_notification::MAX_CURRENT_UTXOS).unwrap().len(),623);
+        assert!(current_addresses_bounded(&vec![current_fixture(8).0;4097],4096).is_err());
     }
 
     #[test]

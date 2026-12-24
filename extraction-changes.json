@@ -10,16 +10,17 @@
   "scripts/shadow-v2/test_archive.py": "4e6afc52159573c8b87fb5531dd0955e38bfcc367c7648b7d4eaff1ed0a85def",
   "scripts/shadow-v2/test_coordination.py": "16f8001f578605a3aed3ef764d1761199bff854091a18e725f65dc05e5d6f935",
   "scripts/shadow-v2/test_snapshot.py": "2660de19db6936c9a27bfe23e3f4d7ba8dc60c6fca44a3d02733ed5db358ff4e",
-  "crates/tn12-indexer-cli/src/shadow_main.rs": "de17c72a2ef12c4660f46ff56cfcf8982cabff00af3d53f7f2d325777eee91a2",
-  "crates/tn12-indexer-crawl/src/shadow_source.rs": "ef092c153615dcbd95d7fe246d1b0d8b041af839ab69421fe2552acf44278773",
-  "crates/tn12-indexer-db/src/shadow.rs": "4aebc5ceb22f0ce50375bbe2785f80c23091f4533251cce90b0ce54209e50046",
+  "crates/tn12-indexer-cli/src/shadow_main.rs": "c65c6d0e9c243720cbada2bc4e3d2e15a6c33f30e2011e3c6ac7de74dd30b18a",
+  "crates/tn12-indexer-crawl/src/shadow_source.rs": "a7cc344e47222945c762df1cb0548ffe7c44b5529fb95da6a9f880ef046e9e41",
+  "crates/tn12-indexer-db/src/shadow.rs": "db2708136edfc72842b4c41dd67f9b7aaab020e1f8010686c72885bb7983cd73",
   "crates/tn12-indexer-db/tests/shadow_v2.rs": "7e03b9f22a4c26b2c2d270231a6394dac97d80e34a54a6b79c6709ef4faf76d7",
   "crates/tn12-indexer-api/src/main.rs": "9e128f46d6c410bf3fd998f62fb727a5d43cccd506106785ff1ffab0974e578f",
   "crates/tn12-indexer-db/src/persist.rs": "2a04c6d7661a851051475e90b7688e45943c2861f07788678564474ffb0f1f46",
   "crates/tn12-indexer-db/src/persist/shadow.rs": "a75c841fb042644e403b5cf214fe6bf1b88c571f3f903505893abc82d70430df",
   "crates/tn12-indexer-db/shadow-migrations/001_coordination.sql": "5e0c3e3fab3c91d9374c62854c1b4e91072e3320f4304b3cafab704dca9b6ec4",
-  "crates/tn12-indexer-crawl/src/bounded_notification.rs": "740d042481368de459362fb28042d4de9c9e850b18d230d2c14c99585fc67a61",
+  "crates/tn12-indexer-crawl/src/bounded_notification.rs": "cec6cd3881cdfab3d1d42985e7b4ffe53a9737d44483ffad72c1ece8fcba5d3d",
   "crates/tn12-indexer-db/src/repo.rs": "ebb16c990681c6190e980a3881657f280fc35cabbe6d0072122459e63415b114",
   "crates/tn12-indexer-decoder/src/kcc20_standard.rs": "1b3397dec71ff4ad636eab479b2df9e525655389becb61dcce0ae64178ef6866",
-  "crates/tn12-indexer-db/src/queries/kcc20_token_summaries.sql": "9c3c87a2f9c4e1e5b74faea7bf26e89db38f65c6319462d4c75652e0c178833c"
+  "crates/tn12-indexer-db/src/queries/kcc20_token_summaries.sql": "9c3c87a2f9c4e1e5b74faea7bf26e89db38f65c6319462d4c75652e0c178833c",
+  "crates/tn12-indexer-crawl/src/durable_join.rs": "7c2a98aee3891a623e4f58b27f589284b79299fa979eb0b471a87067cccd9f50"
 }

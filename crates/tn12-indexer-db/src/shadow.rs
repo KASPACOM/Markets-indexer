@@ -4,6 +4,8 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::time::Duration;
 
 pub const MIGRATION: &str = include_str!("../shadow-migrations/001_coordination.sql");
+/// Applied only by explicit offline-seed admission, never ordinary startup.
+pub const OFFLINE_CURRENT_SEED_MIGRATION: &str = include_str!("../shadow-migrations/003_offline_current_seed.sql");
 
 pub async fn initialize(url: &str, network: &str, instance_id: &str) -> Result<()> {
     ensure!(

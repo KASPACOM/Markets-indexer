@@ -38,6 +38,7 @@ pub struct DurableJoin {
     next_order: u64,
     used: usize,
     limit: usize,
+    evicted: bool,
 }
 
 impl DurableJoin {
@@ -53,11 +54,18 @@ impl DurableJoin {
             next_order: 0,
             used: 0,
             limit,
+            evicted: false,
         })
     }
 
     pub fn charged_bytes(&self) -> usize {
         self.used
+    }
+
+    /// Preparation must shrink its window if FIFO pressure removed evidence.
+    /// Missing source bodies and invalid parent links are separate failures.
+    pub fn has_evicted(&self) -> bool {
+        self.evicted
     }
 
     pub fn coordinates(&self, hash: &str) -> Option<&BlockCoordinates> {
@@ -153,6 +161,7 @@ impl DurableJoin {
             "one body exceeds join cache budget; retain receipt for repair"
         );
         while self.used > self.limit - cost {
+            self.evicted = true;
             match self
                 .order
                 .pop_first()
@@ -339,6 +348,7 @@ mod tests {
         let event = vec![group(vec![first.transaction_id.clone()])];
         cache.remember_transaction(first.clone()).unwrap();
         let charged = cache.charged_bytes();
+        assert!(!cache.has_evicted());
         for _ in 0..100 {
             cache.remember_transaction(first.clone()).unwrap();
         }
@@ -348,6 +358,7 @@ mod tests {
             assert!(cache.charged_bytes() <= 32768);
         }
         assert!(cache.resolve(&event).unwrap().is_none());
+        assert!(cache.has_evicted());
     }
     #[test]
     fn spare_string_and_vector_capacity_counts_before_cache_mutation() {

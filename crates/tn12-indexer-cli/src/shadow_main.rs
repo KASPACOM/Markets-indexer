@@ -1,5 +1,6 @@
 //! Isolated V2 runtime. No source URL or database defaults can target V1.
 use anyhow::{ensure, Context, Result};
+mod offline_seed;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -52,6 +53,17 @@ enum Command {
         #[arg(long)]
         expected_digest: Option<String>,
         /// Apply the verified plan. Without this flag, no database changes occur.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// One bounded full current seed into an EMPTY fresh DEV dataset at its floor.
+    ImportOfflineSeed {
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long,env="SHADOW_WRPC_URL")]
+        wrpc_url: String,
+        #[arg(long)]
+        expected_digest: Option<String>,
         #[arg(long)]
         apply: bool,
     },
@@ -214,6 +226,9 @@ async fn main() -> Result<()> {
                 .bind(plan).bind(archive_digest).execute(&mut *tx).await?;
             tx.commit().await?;
             apply_plan(&cli.database_url, &pool, &cli.network, epoch, plan, None).await?;
+        }
+        Command::ImportOfflineSeed {manifest,wrpc_url,expected_digest,apply} => {
+            offline_seed::import(&cli.database_url,&pool,&cli.network,&cli.instance_id,&manifest,&wrpc_url,expected_digest.as_deref(),apply).await?;
         }
         Command::ImportCurrent {
             manifest,
@@ -467,7 +482,7 @@ async fn import_current(
     Ok(())
 }
 
-/// Called only while the caller holds shadow_v2.fence for this exact plan.
+/// Caller holds exact control ownership, through a fence or sealed-resume lock.
 async fn verify_current_plan(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     network: &str,
@@ -484,6 +499,9 @@ async fn verify_current_plan(
         count == 1 && base == target,
         "current import requires one step at an unchanged checkpoint"
     );
+    if evidence["format"] == tn12_indexer_db::persist::current_import::OFFLINE_SEED_FORMAT {
+        return offline_seed::verify_stored(tx,network,plan,&evidence,&base,target_score,endpoint).await;
+    }
     let endpoint = endpoint.context("current import resume requires live node verification")?;
     let instance: String = sqlx::query_scalar("SELECT instance_id::text FROM shadow_v2.identity")
         .fetch_one(&mut **tx)
@@ -633,7 +651,18 @@ async fn apply_plan(
             .bind(plan)
             .fetch_one(pool)
             .await?;
-    // A crash after seal needs no reapplication. Acquire preserves the seal.
+    // Offline seeds must revalidate their full stored evidence even after seal.
+    if status == "sealed" {
+        let offline:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shadow_v2.steps WHERE plan_id=$1 AND kind='current' AND evidence->>'format'='tn10-offline-current-seed/1')").bind(plan).fetch_one(pool).await?;
+        if offline {
+            let mut tx=pool.begin().await?;
+            let owned:bool=sqlx::query_scalar("SELECT epoch=$1 AND active_plan=$2 AND owner_id IS NOT NULL FROM shadow_v2.control FOR UPDATE").bind(epoch).bind(plan).fetch_one(&mut *tx).await?;
+            ensure!(owned,"offline seed resume lost ownership");
+            verify_current_plan(&mut tx,network,plan,endpoint).await?;
+            tx.commit().await?;
+        }
+    }
+    // Ordinary sealed plans retain their existing resume behavior.
     if status != "sealed" {
         // A resumed current import cannot rely on its old node observation.
         let mut verification = pool.begin().await?;
@@ -744,6 +773,15 @@ async fn project(pool: &PgPool) -> Result<()> {
 #[cfg(test)]
 mod current_import_tests {
     use super::*;
+
+    #[test]
+    fn offline_current_seed_is_a_separate_preview_first_command() {
+        let cli=Cli::try_parse_from(["tn10-shadow-indexer","--database-url","postgres://unused/test","--instance-id","fixture","import-offline-seed","--manifest","seed.json","--wrpc-url","ws://localhost:17110"]).unwrap();
+        assert!(matches!(cli.command,Command::ImportOfflineSeed {apply:false,expected_digest:None,..}));
+        let offline=serde_json::json!({"format":"tn10-offline-current-seed/1","network":"testnet-10","instanceId":"fixture","floorHash":"11".repeat(32),"outputs":[]});
+        assert!(parse_current_manifest(&serde_json::to_vec(&offline).unwrap(),"testnet-10","fixture",None,false).is_err());
+    }
+
 
     #[test]
     fn import_current_defaults_to_preview() {
