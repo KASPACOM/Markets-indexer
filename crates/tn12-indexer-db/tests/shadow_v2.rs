@@ -894,10 +894,10 @@ async fn identity_repair_retry_is_bounded_and_preserves_incomplete_coverage(pool
     .await
     .unwrap();
 
-    writer
+    assert!(writer
         .record_shadow_identity_repair_retry(sequence, "fixture_dependency")
         .await
-        .unwrap();
+        .unwrap());
     let scheduled: (String, i64, bool, String) = sqlx::query_as(
         "SELECT status,attempts,next_retry_at_ms>(extract(epoch FROM clock_timestamp())*1000)::bigint,last_error \
          FROM indexer_deferred_decodes WHERE sequence=$1",
@@ -920,6 +920,10 @@ async fn identity_repair_retry_is_bounded_and_preserves_incomplete_coverage(pool
         .await
         .unwrap()
         .is_empty());
+    assert!(!writer
+        .record_shadow_identity_repair_retry(sequence, "competing_scheduler")
+        .await
+        .unwrap());
 
     sqlx::query("UPDATE indexer_deferred_decodes SET last_attempt_revision='older-decoder'")
         .execute(&pool)
@@ -993,10 +997,10 @@ async fn parent_retired_before_admission_does_not_create_active_repair(pool: PgP
             reason: "canonical_parent_step_retired"
         })
     ));
-    writer
+    assert!(writer
         .mark_shadow_identity_repair_pruned(sequence, "canonical_parent_step_retired")
         .await
-        .unwrap();
+        .unwrap());
     let marked: (String, i64, i64, String) = sqlx::query_as(
         "SELECT status,attempts,next_retry_at_ms,last_error FROM indexer_deferred_decodes WHERE sequence=$1",
     )
@@ -1016,6 +1020,10 @@ async fn parent_retired_before_admission_does_not_create_active_repair(pool: PgP
         .await
         .unwrap()
         .is_empty());
+    assert!(!writer
+        .mark_shadow_identity_repair_pruned(sequence, "competing_scheduler")
+        .await
+        .unwrap());
     assert!(writer
         .prepare_shadow_funding_repair(&child.transaction_id)
         .await
