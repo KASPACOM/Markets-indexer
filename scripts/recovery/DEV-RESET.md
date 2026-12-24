@@ -115,6 +115,31 @@ does not supply the space needed for an extracted restore. If an SSH connection
 is interrupted, inspect the source backup process before retrying; do not kill
 unrelated PostgreSQL sessions or delete its diagnostic directory.
 
+## Isolated streamed extraction
+
+On the separately selected restore host, `extract-original-backup.py` consumes
+one gzip tar stream from stdin. Supply the completed transfer receipt's exact
+`--expected-bytes` and `--expected-sha256`, plus a new `--destination` path.
+Pin the download to its recorded S3 version or ETag and require the complete
+pipeline to succeed. The helper does not fetch objects or configure AWS access.
+
+The destination must not exist, even as an empty directory or symlink. The
+extractor refuses traversal, links, special files, duplicate paths and extra
+tablespaces. It bounds compressed and expanded bytes to 1 TiB and retains
+200 GiB free space. Every file is written with mode 0600 within a new mode 0700
+root. This avoids keeping an archive copy beside the restored data. On failure,
+keep the partial directory for inspection and choose a different new destination
+for a later attempt. No partial data is deleted automatically.
+
+The extraction receipt is emitted only after full-stream checksum/size checks
+and PostgreSQL 16/backup-manifest presence checks. It explicitly reports
+`pgVerifyBackupPassed:false`, `databaseStarted:false`, and `restoreVerified:false`.
+Next run PostgreSQL 16 `pg_verifybackup`, validate the preserved installation
+inventory, set ownership on only the new scratch directory, and rehearse isolated
+startup/recovery with original-version binaries and no application producers.
+Only that separate evidence can establish recovery. Never use this helper on
+original PGDATA or treat its extraction receipt as seed or spendability proof.
+
 ## Validation
 
 ```sh
