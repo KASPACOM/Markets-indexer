@@ -130,6 +130,9 @@ class PreservationTests(unittest.TestCase):
                 preservation.inventory([source([row])], {'collections': {}})
 
     def test_output_is_private_and_never_overwrites(self):
+        import os
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
         with tempfile.TemporaryDirectory() as temporary:
             target = pathlib.Path(temporary) / 'bundle.json'
             preservation.write_private(target, {'x': 1})

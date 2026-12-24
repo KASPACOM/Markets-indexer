@@ -2,6 +2,7 @@ import importlib.util
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -32,6 +33,8 @@ class CaptureTests(unittest.TestCase):
             self.assertLessEqual(target.with_suffix('.json.partial').stat().st_size, 100)
 
     def test_successful_capture_is_private_and_append_only(self):
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / 'source.json'
             capture.capture([sys.executable, '-c', 'print("{}")'], target)
