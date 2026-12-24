@@ -340,7 +340,12 @@ impl PgPersister {
         let mut representatives: BTreeMap<&str, usize> = BTreeMap::new();
         for (i, output) in outputs.iter().enumerate() {
             let entry = representatives.entry(&output.covenant_id).or_insert(i);
-            if rank(&decoded[i]) > rank(&decoded[*entry]) {
+            // Native mint state also authenticates mutable mint capability;
+            // a holder authenticates immutable metadata only.
+            let priority = |d: &DecodedCurrentOutput| {
+                (rank(d), d.template == "KCC20" && d.state["isMintAuthority"] == true)
+            };
+            if priority(&decoded[i]) > priority(&decoded[*entry]) {
                 *entry = i;
             }
         }
