@@ -1,6 +1,46 @@
 mod prepared;
 use super::*;
 
+async fn install_authenticated_plain_output_facts(pool: &PgPool) {
+    sqlx::raw_sql(include_str!("../../shadow-migrations/004_authenticated_plain_outputs.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO shadow_v2.identity(network,instance_id) VALUES('testnet-10','00000000-0000-0000-0000-000000000042') ON CONFLICT DO NOTHING")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn retire_plain_step(pool: &PgPool, plan: i64, cursor: i64) {
+    // Test-only simulation of a future retention operation. This code does not
+    // add, invoke, or authorize evidence retirement in production.
+    sqlx::raw_sql(include_str!("../../../../scripts/hetzner/retention.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.plans SET created_at=clock_timestamp()-interval '8 days'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.retention_floor SET plan_id=100,blue_score=100")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL shadow_v2.retire_unrelated='on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=$2")
+        .bind(plan)
+        .bind(cursor)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
 fn chain(count: u8) -> Vec<RestTransaction> {
     (1..=count)
         .map(|id| {
@@ -216,6 +256,7 @@ async fn missing_parent_and_forged_prevout_hint_cannot_enter_fast_path(pool: PgP
     bodies[1].inputs[0].previous_outpoint_script =
         Some(bodies[1].outputs[0].script_public_key.clone());
     let (epoch, plan) = identity_plan(&pool, &bodies).await;
+    install_authenticated_plain_output_facts(&pool).await;
     let writer = PgPersister::new(pool.clone());
     writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
     assert_eq!(
@@ -234,10 +275,91 @@ async fn missing_parent_and_forged_prevout_hint_cannot_enter_fast_path(pool: PgP
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn authenticated_fact_allows_plain_replay_only_after_retained_evidence_is_missing(pool: PgPool) {
+    let mut bodies = chain(3);
+    bodies[1].inputs[0].previous_outpoint_script = Some(bodies[1].outputs[0].script_public_key.clone());
+    let (epoch, plan) = identity_plan(&pool, &bodies).await;
+    install_authenticated_plain_output_facts(&pool).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    assert_eq!(writer.apply_shadow_plain_batch(epoch, plan, 1).await.unwrap(), 2);
+    let fact_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shadow_v2.authenticated_plain_outputs WHERE txid=$1",
+    )
+    .bind(vec![2u8; 32])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(fact_count, 1, "only fenced accepted P2PK output facts are retained");
+    let before = state(&pool).await;
+    finish_repair_fixture(&pool, epoch, plan).await;
+    retire_plain_step(&pool, plan, 1).await;
+
+    let mut child = chain(4).pop().unwrap();
+    child.inputs[0].previous_outpoint_hash = hex::encode([2u8; 32]);
+    child.inputs[0].previous_outpoint_script = None;
+    child.inputs[0].previous_outpoint_amount = None;
+    child.inputs[0].previous_outpoint_address = None;
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('plain-fact-replay')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let replay: i64 = sqlx::query_scalar(
+        "SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,21,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control",
+    )
+    .bind(epoch)
+    .bind(vec![21u8; 32])
+    .bind(json!([{"kind":"apply","evidence":child}]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(writer.apply_shadow_plain_batch(epoch, replay, 0).await.unwrap(), 1);
+    assert_eq!(state(&pool).await, before, "fact-backed plain replay has no public delta");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn authenticated_fact_rejects_conflicting_or_missing_parent_proof(pool: PgPool) {
+    let mut bodies = chain(2);
+    bodies[1].inputs[0].previous_outpoint_script = Some(bodies[1].outputs[0].script_public_key.clone());
+    let (epoch, plan) = identity_plan(&pool, &bodies).await;
+    install_authenticated_plain_output_facts(&pool).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    assert_eq!(writer.apply_shadow_plain_batch(epoch, plan, 1).await.unwrap(), 1);
+    finish_repair_fixture(&pool, epoch, plan).await;
+    retire_plain_step(&pool, plan, 1).await;
+
+    let mut conflict = chain(3).pop().unwrap();
+    conflict.inputs[0].previous_outpoint_hash = hex::encode([2u8; 32]);
+    conflict.inputs[0].previous_outpoint_amount = Some(2);
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('plain-fact-conflict')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let conflict_plan: i64 = sqlx::query_scalar(
+        "SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,21,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control",
+    )
+    .bind(epoch)
+    .bind(vec![21u8; 32])
+    .bind(json!([{"kind":"apply","evidence":conflict}]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(writer.apply_shadow_plain_batch(epoch, conflict_plan, 0).await.unwrap(), 0);
+    let cursor: i64 = sqlx::query_scalar("SELECT cursor FROM shadow_v2.plans WHERE id=$1")
+        .bind(conflict_plan)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cursor, 0, "a fact never overrides conflicting source metadata");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn unknown_script_and_unmarked_protocol_output_take_full_path(pool: PgPool) {
     let mut bodies = chain(3);
     bodies[2].outputs[0].script_public_key = format!("aa20{}87", "72".repeat(32));
     let (epoch, plan) = identity_plan(&pool, &bodies).await;
+    install_authenticated_plain_output_facts(&pool).await;
     let writer = PgPersister::new(pool.clone());
     writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
     assert_eq!(
@@ -254,6 +376,14 @@ async fn unknown_script_and_unmarked_protocol_output_take_full_path(pool: PgPool
             .unwrap(),
         0
     );
+    let facts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shadow_v2.authenticated_plain_outputs WHERE txid=$1",
+    )
+    .bind(vec![2u8; 32])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(facts, 1, "ordinary funding facts must not admit a relevant child");
     writer.apply_shadow_step(epoch, plan, 2).await.unwrap();
     let present: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM covenant_utxos WHERE txid=$1)")
@@ -299,6 +429,7 @@ async fn failed_batch_commit_rolls_back_receipts_and_progress(pool: PgPool) {
 async fn reorg_invalidates_parent_proof_and_preserves_receipts(pool: PgPool) {
     let bodies = chain(3);
     let (epoch, plan) = identity_plan(&pool, &bodies).await;
+    install_authenticated_plain_output_facts(&pool).await;
     let writer = PgPersister::new(pool.clone());
     writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
     assert_eq!(
@@ -346,4 +477,57 @@ async fn reorg_invalidates_parent_proof_and_preserves_receipts(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(receipts, 4);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn reaccepted_plain_output_facts_are_bound_to_the_new_canonical_block(pool: PgPool) {
+    let bodies = chain(2);
+    let (epoch, plan) = identity_plan(&pool, &bodies).await;
+    install_authenticated_plain_output_facts(&pool).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    assert_eq!(writer.apply_shadow_plain_batch(epoch, plan, 1).await.unwrap(), 1);
+    finish_repair_fixture(&pool, epoch, plan).await;
+
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('plain-fact-reaccept')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut root = chain(1).pop().unwrap();
+    root.accepting_block_hash = Some("09".repeat(32));
+    root.accepting_block_blue_score = Some(9);
+    root.accepting_block_time = Some(1009);
+    let mut parent = chain(2).pop().unwrap();
+    parent.accepting_block_hash = Some("09".repeat(32));
+    parent.accepting_block_blue_score = Some(9);
+    parent.accepting_block_time = Some(1009);
+    let reaccept: i64 = sqlx::query_scalar(
+        "SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,9,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control",
+    )
+    .bind(epoch)
+    .bind(vec![9u8; 32])
+    .bind(json!([
+        {"kind":"remove","evidence":{"hash":"01".repeat(32)}},
+        {"kind":"anchor","evidence":{"hash":"09".repeat(32),"score":9,"time":1009,"daa":9,"parents":[]}},
+        {"kind":"apply","evidence":root},
+        {"kind":"apply","evidence":parent}
+    ]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    writer.apply_shadow_step(epoch, reaccept, 0).await.unwrap();
+    writer.apply_shadow_step(epoch, reaccept, 1).await.unwrap();
+    writer.apply_shadow_step(epoch, reaccept, 2).await.unwrap();
+    assert_eq!(writer.apply_shadow_plain_batch(epoch, reaccept, 3).await.unwrap(), 1);
+    let current_blocks: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT f.acceptance_block_hash FROM shadow_v2.authenticated_plain_outputs f \
+         JOIN shadow_v2.acceptance_events a ON a.plan_id=f.acceptance_plan_id AND a.cursor=f.acceptance_cursor \
+         JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block \
+         WHERE f.txid=$1 ORDER BY f.acceptance_plan_id",
+    )
+    .bind(vec![2u8; 32])
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(current_blocks, vec![vec![9u8; 32]], "stale reorg facts are never current");
 }
