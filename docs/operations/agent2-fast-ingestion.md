@@ -99,15 +99,26 @@ With `RUST_LOG=info`, stage logs report source fetch/preparation,
 `plan_ingestion_total`, and projection. `plan_ingestion_total` is the one
 mode-comparable wall-clock measure: it deliberately includes the filtered
 pre-fence path where one exists plus fenced database work. Debug logs report
-`plain_classification`, `protocol_preparation` (`fetch_us` and pure reveal
-`decode_us`), per-window `ingestion_window_total`, fenced full application,
+`plain_classification`, `protocol_preparation` (immutable evidence fetch plus
+pure reveal/unsupported scan `decode_us`),
+`protocol_preparation_revalidation`, per-window `ingestion_window_total`,
+fenced full application,
 and `canonical_revert_effects_total`.
+
+Preparation captures the active plan cursor and guarded public-state revision
+in the same read statement. Under the writer fence, exact step evidence and
+that revision are rechecked before pure results are reused; revision drift
+discards them and runs the reference scalar decode. This does **not** move
+state-dependent identity, pending-dependency, input/output, SQL, trigger, or
+undo work outside the writer transaction. It only isolates immutable decoder
+work and never treats speculation as a state snapshot.
 
 The last timer measures the actual revert operation. PostgreSQL executes undo
 triggers inside its SQL statements, so it is **not** a trigger-only undo
 measurement. Likewise, fenced full application includes state-dependent decode,
 SQL, trigger work, and commit; only pre-fence reveal parsing is currently an
-independent decode measure. Do not subtract or relabel these wall clocks to
+independent decode measure (together with the pure unsupported-reveal scan).
+Do not subtract or relabel these wall clocks to
 claim a standalone database-application or trigger-undo duration. A deeper
 decoder/application seam plus server-side statement instrumentation is required
 for that attribution.

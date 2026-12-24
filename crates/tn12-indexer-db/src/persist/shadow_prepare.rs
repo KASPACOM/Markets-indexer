@@ -31,6 +31,11 @@ impl PreparedReveals {
 
 pub(super) struct PreparedStep {
     pub(super) evidence: Value,
+    // This is a snapshot of every guarded public-table delta, not a claim that
+    // the prepared classification is itself stateful. Reuse is allowed only
+    // when the writer fence sees this exact revision again.
+    pub(super) state_revision: i64,
+    pub(super) unsupported_reason: Option<String>,
     pub(super) reveals: PreparedReveals,
 }
 
@@ -41,24 +46,33 @@ impl PgPersister {
         Self::set_persist_query_limits(&mut read).await?;
         // Oversized, missing, non-apply and malformed steps retain scalar handling.
         // Neither the control row nor the advisory writer lock is acquired here.
-        let evidence: Option<Value> = sqlx::query_scalar(
-            "SELECT evidence FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=$2 AND kind='apply' AND octet_length(evidence::text)<=$3",
+        // The plan/cursor/revision snapshot is one statement. The writer
+        // rechecks both exact evidence and this revision before using any
+        // observation. Revision drift takes the scalar path.
+        let prepared: Option<(Value, i64)> = sqlx::query_as(
+            "SELECT s.evidence,c.revision \
+             FROM shadow_v2.control c \
+             JOIN shadow_v2.plans p ON p.id=c.active_plan \
+             JOIN shadow_v2.steps s ON s.plan_id=p.id AND s.ordinal=$2 \
+             WHERE c.active_plan=$1 AND p.status='applying' AND p.cursor=$2 \
+               AND s.kind='apply' AND octet_length(s.evidence::text)<=$3",
         ).bind(plan).bind(cursor).bind(MAX_PREPARE_BYTES)
             .fetch_optional(&mut *read).await?;
         read.rollback().await?;
-        let Some(evidence) = evidence else { return Ok(None) };
+        let Some((evidence, state_revision)) = prepared else { return Ok(None) };
         let Ok(body) = serde_json::from_value::<RestTransaction>(evidence.clone()) else { return Ok(None) };
         if body.inputs.len() > MAX_PREPARE_INPUTS { return Ok(None) }
         let fetch_us = started.elapsed().as_micros() as u64;
         let decoders = self.decoders.clone();
-        let (reveals, decode_us) = tokio::task::spawn_blocking(move || {
+        let (reveals, unsupported_reason, decode_us) = tokio::task::spawn_blocking(move || {
             let decode_started = std::time::Instant::now();
             let reveals = PreparedReveals::new(&body, &decoders);
-            (reveals, decode_started.elapsed().as_micros() as u64)
+            let unsupported_reason = deferred_decode::unsupported_reason(&body, &decoders);
+            (reveals, unsupported_reason, decode_started.elapsed().as_micros() as u64)
         }).await.context("prepare shadow reveal task")?;
         tracing::debug!(stage = "protocol_preparation", plan, cursor,
-            inputs = reveals.inputs.len(), fetch_us, decode_us, elapsed_us = started.elapsed().as_micros() as u64,
+            inputs = reveals.inputs.len(), state_revision, fetch_us, decode_us, elapsed_us = started.elapsed().as_micros() as u64,
             "shadow stage timing");
-        Ok(Some(PreparedStep { evidence, reveals }))
+        Ok(Some(PreparedStep { evidence, state_revision, unsupported_reason, reveals }))
     }
 }
