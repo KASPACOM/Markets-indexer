@@ -1103,10 +1103,16 @@ fn offline_manifest_budget_is_explicit_and_ordinary_decode_stays_small() {
         parse_offline_evidence(&evidence, "mainnet", "00000000-0000-0000-0000-000000000001")
             .is_err()
     );
-    assert!(
-        parse_offline_seed(&vec![b' '; OFFLINE_SEED_BYTES + 1], "testnet-10", "fixture").is_err()
+    assert_eq!(
+        parse_offline_seed(&vec![b' '; OFFLINE_SEED_BYTES + 1], "testnet-10", "fixture")
+            .err().expect("oversized manifest must fail before parsing").to_string(),
+        "offline seed manifest exceeds 128 MiB"
     );
-    assert!(decode_offline_seed_outputs(&vec![argent_holder(); OFFLINE_SEED_OUTPUTS + 1]).is_err());
+    assert_eq!(
+        decode_offline_seed_outputs(&vec![argent_holder(); OFFLINE_SEED_OUTPUTS + 1])
+            .err().expect("output count must fail before duplicate validation").to_string(),
+        "offline seed requires 1..4096 outputs"
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
