@@ -215,5 +215,33 @@ class BackupGateTests(unittest.TestCase):
             backup.inspect()
         self.assertEqual(command.call_args.args[0][:3], ['docker', '--host', 'unix:///var/run/docker.sock'])
 
+    def test_stream_source_keeps_json_off_archive_and_does_not_claim_a_checksum(self):
+        from unittest.mock import MagicMock
+        output = MagicMock()
+        output.buffer = io.BytesIO()
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root)
+            (target / 'provision.json').write_text('{}')
+            with patch.object(backup, 'ROOT', target), patch('sys.argv', ['backup', '--apply', '--stream-stdout']), \
+                    patch.object(backup, 'docker_epoch', return_value={}), \
+                    patch.object(backup, 'inspect', side_effect=[self.frozen(), self.frozen()]), \
+                    patch.object(backup, 'audit_interval', return_value={'eventCount': 3}), \
+                    patch.object(backup.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 300 * 1024**3})()), \
+                    patch.object(backup.subprocess, 'check_output', return_value=str(600 * 1024**3)), \
+                    patch.object(backup.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as command, \
+                    patch.object(backup.sys, 'stdout', output), patch.object(backup.sys, 'stderr', io.StringIO()):
+                self.assertEqual(backup.main(), 0)
+            output.write.assert_not_called()
+            self.assertIs(command.call_args.kwargs['stdout'], output.buffer)
+            directory = target / 'original-cluster-backup'
+            self.assertFalse((directory / 'base.tar.gz').exists())
+            self.assertFalse((directory / 'base.tar.gz.partial').exists())
+            receipt = json.loads((directory / 'backup.json').read_text())
+            self.assertEqual(receipt['transport'], 'stdout')
+            self.assertNotIn('sha256', receipt)
+            self.assertTrue(receipt['archiveChecksumPendingAtReceiver'])
+            self.assertFalse(receipt['offMachineCopyVerified'])
+            self.assertFalse(receipt['restoreVerified'])
+
 if __name__ == '__main__':
     unittest.main()
