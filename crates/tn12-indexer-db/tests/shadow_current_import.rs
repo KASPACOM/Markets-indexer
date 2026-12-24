@@ -670,6 +670,9 @@ fn current_fee_role_states_keep_exact_decoder_shape() {
         include_str!("../../tn12-indexer-decoder/fixtures/kcc20-orderbook-fee-holder-v1/KCC20OrderbookFeeHolderV1.placeholder.json"),
         include_str!("../../tn12-indexer-decoder/fixtures/kcc20-orderbook-fee-root-v1/KCC20OrderbookFeeRootV1.placeholder.json"),
         include_str!("../../tn12-indexer-decoder/fixtures/kcc20-fee-escrow-v1/KCC20FeeEscrowV1.placeholder.json"),
+        include_str!("../../tn12-indexer-decoder/fixtures/kcc20-orderbook-fee-ask-v1/KCC20OrderbookFeeAskV1.placeholder.json"),
+        include_str!("../../tn12-indexer-decoder/fixtures/kcc20-orderbook-fee-bid-v1/KCC20OrderbookFeeBidV1.placeholder.json"),
+        include_str!("../../tn12-indexer-decoder/fixtures/kcc20-fee-recipient-v1/KCC20FeeRecipientV1.placeholder.json"),
     ] {
         let artifact: Value = serde_json::from_str(artifact).unwrap();
         let script: Vec<u8> = serde_json::from_value(artifact["bytecode"].clone()).unwrap();
@@ -680,4 +683,240 @@ fn current_fee_role_states_keep_exact_decoder_shape() {
         let decoded=tn12_indexer_db::persist::current_import::decode_outputs(&[output]).unwrap();
         assert_eq!(decoded[0].state,expected);
     }
+}
+
+fn argent_holder() -> CurrentOutput {
+    let artifact: Value = serde_json::from_str(include_str!(
+        "../../../wallet-lab/vendor/token-profiles/ArgentKCC20.reference.json"
+    ))
+    .unwrap();
+    let reveal: Vec<u8> = serde_json::from_value(artifact["script"].clone()).unwrap();
+    let state = json!({
+        "amount":"37", "owner":"61".repeat(32), "ownerScheme":0,
+        "borrowScheme":0, "borrowGuard":"00".repeat(32),
+        "extensionCommitment":"63".repeat(32)
+    });
+    output_for_script(
+        kcc20_standard::script_for_state_value_with_reveal(&state, &reveal).unwrap(),
+        0x61,
+        0x71,
+    )
+}
+
+#[test]
+fn current_argent_output_uses_its_profile_without_native_enrichment() {
+    let output = argent_holder();
+    let reveal = hex::decode(&output.redeem_script_hex).unwrap();
+    let expected =
+        serde_json::to_value(kcc20_standard::decode_reveal_state(&reveal).unwrap()).unwrap();
+    let decoded = tn12_indexer_db::persist::current_import::decode_outputs(&[output]).unwrap();
+    assert_eq!(decoded[0].template, "KCC20");
+    assert_eq!(decoded[0].state, expected);
+    assert_eq!(decoded[0].state["amount"], "37");
+    assert_eq!(decoded[0].constructor["state"], expected);
+    assert_eq!(
+        decoded[0].constructor["profileId"],
+        "argent-reference-kcc20-v1"
+    );
+    assert_eq!(decoded[0].constructor["decimals"], 0);
+    for field in [
+        "name",
+        "ticker",
+        "mintPolicy",
+        "isMintAuthority",
+        "mintAuthorityExtension",
+    ] {
+        assert!(decoded[0].state.get(field).is_none());
+        assert!(decoded[0].constructor.get(field).is_none());
+    }
+}
+
+#[test]
+fn current_argent_output_rejects_a_native_extension() {
+    let mut output = argent_holder();
+    output.extension = native_holder().0.extension;
+    let error = tn12_indexer_db::persist::current_import::decode_outputs(&[output])
+        .err()
+        .unwrap();
+    assert!(error
+        .to_string()
+        .contains("extension supplied for a non-native contract"));
+}
+
+#[test]
+fn current_native_output_still_requires_an_authenticated_extension() {
+    let mut output = native_holder().0;
+    assert!(tn12_indexer_db::persist::current_import::decode_outputs(&[output.clone()]).is_ok());
+    output.extension = None;
+    let error = tn12_indexer_db::persist::current_import::decode_outputs(&[output])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("needs its extension opening"));
+    let mut output = native_holder().0;
+    output.extension.as_mut().unwrap()["name"] = json!("Forged name");
+    assert!(tn12_indexer_db::persist::current_import::decode_outputs(&[output]).is_err());
+}
+
+fn current_fee_fixture(artifact: &str, family: u8, txid: u8) -> CurrentOutput {
+    let artifact: Value = serde_json::from_str(artifact).unwrap();
+    output_for_script(
+        serde_json::from_value(artifact["bytecode"].clone()).unwrap(),
+        family,
+        txid,
+    )
+}
+
+fn current_wrapper_fixture(artifact: &str, txid: u8) -> CurrentOutput {
+    let mut output = current_fee_fixture(artifact, 0x62, txid);
+    let reveal = hex::decode(&output.redeem_script_hex).unwrap();
+    let registry = tn12_indexer_decoder::default_registry();
+    let state = registry
+        .find_for_reveal(&reveal)
+        .unwrap()
+        .decode_constructor(&reveal)
+        .unwrap();
+    output.covenant_id = state["authenticatedMarketId"].as_str().unwrap().to_owned();
+    output
+}
+
+#[test]
+fn current_wrapper_versions_require_their_exact_market_binding() {
+    for artifact in [
+        include_str!("../../tn12-indexer-decoder/fixtures/kcc20-wrapper-fee-v2/KCC20WrapperFeeV2.placeholder.json"),
+        include_str!("../../tn12-indexer-decoder/fixtures/kcc20-wrapper-fee-argent-v2/KCC20WrapperFeeArgentV2.placeholder.json"),
+    ] {
+        let mut output = current_wrapper_fixture(artifact, 0x72);
+        let decoded = tn12_indexer_db::persist::current_import::decode_outputs(&[output.clone()]).unwrap();
+        assert_eq!(decoded[0].state["authenticatedMarketId"], output.covenant_id);
+        let registry = tn12_indexer_decoder::default_registry();
+        let reveal = hex::decode(&output.redeem_script_hex).unwrap();
+        assert_eq!(decoded[0].state, registry.find_for_reveal(&reveal).unwrap().decode_constructor(&reveal).unwrap());
+        output.covenant_id = "ff".repeat(32);
+        let error = tn12_indexer_db::persist::current_import::decode_outputs(&[output]).err().unwrap();
+        assert!(error.to_string().contains("current wrapper market binding mismatch"));
+    }
+}
+
+#[test]
+fn current_import_keeps_snapshot_and_output_count_limits() {
+    let output = current_fee_fixture(include_str!(
+        "../../tn12-indexer-decoder/fixtures/kcc20-snapshot-controller/KCC20SnapshotController.placeholder.json"
+    ), 0x63, 0x73);
+    let error = tn12_indexer_db::persist::current_import::decode_outputs(&[output])
+        .err()
+        .unwrap();
+    assert!(error
+        .to_string()
+        .contains("current import does not support this contract template"));
+    let outputs = vec![argent_holder(); 257];
+    let error = tn12_indexer_db::persist::current_import::decode_outputs(&outputs)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("1..256 outputs"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn current_import_prefers_a_fee_root_over_orders_and_holders(pool: PgPool) {
+    initialize(&pool).await;
+    let outputs = vec![
+        current_fee_fixture(include_str!("../../tn12-indexer-decoder/fixtures/kcc20-orderbook-fee-ask-v1/KCC20OrderbookFeeAskV1.placeholder.json"), 0x64, 0x74),
+        current_fee_fixture(include_str!("../../tn12-indexer-decoder/fixtures/kcc20-orderbook-fee-bid-v1/KCC20OrderbookFeeBidV1.placeholder.json"), 0x64, 0x75),
+        current_fee_fixture(include_str!("../../tn12-indexer-decoder/fixtures/kcc20-orderbook-fee-holder-v1/KCC20OrderbookFeeHolderV1.placeholder.json"), 0x64, 0x76),
+        current_fee_fixture(include_str!("../../tn12-indexer-decoder/fixtures/kcc20-orderbook-fee-root-v1/KCC20OrderbookFeeRootV1.placeholder.json"), 0x64, 0x77),
+    ];
+    let (writer, epoch, plan) = begin(&pool, outputs.clone(), anchor()).await;
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    let template: String =
+        sqlx::query_scalar("SELECT template_name FROM covenants WHERE covenant_id=$1")
+            .bind(vec![0x64u8; 32])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(template, "KCC20OrderbookFeeRootV1");
+    let decoded = tn12_indexer_db::persist::current_import::decode_outputs(&outputs).unwrap();
+    for (output, decoded) in outputs.iter().zip(decoded) {
+        let state: Value =
+            sqlx::query_scalar("SELECT state FROM covenant_utxos WHERE txid=$1 AND vout=$2")
+                .bind(hex::decode(&output.txid).unwrap())
+                .bind(output.vout as i32)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(state, decoded.state);
+    }
+    let view = snapshot(&pool).await;
+    assert!(view["actions"].is_null());
+    assert!(view["acceptances"].is_null());
+    assert_eq!(
+        view["control"]["seed_manifest"]["current_imports_incomplete"],
+        true
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn current_argent_wrapper_remains_the_family_representative(pool: PgPool) {
+    initialize(&pool).await;
+    let wrapper = current_wrapper_fixture(include_str!(
+        "../../tn12-indexer-decoder/fixtures/kcc20-wrapper-fee-argent-v2/KCC20WrapperFeeArgentV2.placeholder.json"
+    ), 0x78);
+    let mut recipient = current_fee_fixture(include_str!(
+        "../../tn12-indexer-decoder/fixtures/kcc20-fee-recipient-v1/KCC20FeeRecipientV1.placeholder.json"
+    ), 0x65, 0x79);
+    recipient.covenant_id = wrapper.covenant_id.clone();
+    let (writer, epoch, plan) = begin(&pool, vec![recipient, wrapper.clone()], anchor()).await;
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    let summary = repo::covenant_by_script_hash(&pool, &wrapper.covenant_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let public = serde_json::to_value(summary).unwrap();
+    assert_eq!(public["template"], "KCC20WrapperFeeArgentV2");
+    assert_eq!(public["activeUtxos"], 2);
+    assert!(public["genesisTxidHex"].is_null());
+    assert!(public["createdAtMs"].is_null());
+    assert_eq!(
+        public["constructor"]["currentStateBootstrap"]["genesisKnown"],
+        false
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn current_argent_balance_has_no_native_or_genesis_claims(pool: PgPool) {
+    initialize(&pool).await;
+    let output = argent_holder();
+    let (writer, epoch, plan) = begin(&pool, vec![output.clone()], anchor()).await;
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    let summary = repo::covenant_by_script_hash(&pool, &output.covenant_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let public = serde_json::to_value(summary).unwrap();
+    assert_eq!(
+        public["constructor"]["profileId"],
+        "argent-reference-kcc20-v1"
+    );
+    assert_eq!(public["constructor"]["decimals"], 0);
+    assert!(public["constructor"].get("name").is_none());
+    assert!(public["constructor"]
+        .get("mintAuthorityExtension")
+        .is_none());
+    assert!(public["genesisTxidHex"].is_null());
+    assert_eq!(
+        public["constructor"]["currentStateBootstrap"]["historyComplete"],
+        false
+    );
+    let balances = repo::kcc20_holders(&pool, &output.covenant_id, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(balances.len(), 1);
+    assert_eq!(balances[0].owner_identifier, "61".repeat(32));
+    assert_eq!(balances[0].amount, "37");
+    assert!(!balances[0].is_minter);
+    let view = snapshot(&pool).await;
+    assert!(view["actions"].is_null());
+    assert!(view["acceptances"].is_null());
+    assert_eq!(
+        view["control"]["seed_manifest"]["current_imports_incomplete"],
+        true
+    );
 }
