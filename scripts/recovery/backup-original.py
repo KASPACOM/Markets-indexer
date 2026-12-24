@@ -200,7 +200,7 @@ def main():
     partial = directory / 'base.tar.gz.partial'
     command = DOCKER + ['exec', '-u', 'postgres', 'markets-postgres', 'pg_basebackup',
                '-U', 'markets_admin', '--pgdata=-', '--format=tar', '--wal-method=fetch',
-               '--checkpoint=spread', '--compress=gzip', '--manifest-checksums=SHA256']
+               '--checkpoint=spread', '--compress=gzip:1', '--manifest-checksums=SHA256']
     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with (directory / 'backup.stderr').open('xb') as errors:
         if args.stream_stdout:
