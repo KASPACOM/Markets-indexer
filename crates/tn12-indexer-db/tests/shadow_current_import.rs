@@ -798,16 +798,13 @@ fn current_wrapper_versions_require_their_exact_market_binding() {
 }
 
 #[test]
-fn current_import_keeps_snapshot_and_output_count_limits() {
+fn current_import_admits_snapshot_and_keeps_ordinary_output_limit() {
     let output = current_fee_fixture(include_str!(
         "../../tn12-indexer-decoder/fixtures/kcc20-snapshot-controller/KCC20SnapshotController.placeholder.json"
     ), 0x63, 0x73);
-    let error = tn12_indexer_db::persist::current_import::decode_outputs(&[output])
-        .err()
-        .unwrap();
-    assert!(error
-        .to_string()
-        .contains("current import does not support this contract template"));
+    let decoded = tn12_indexer_db::persist::current_import::decode_outputs(&[output]).unwrap();
+    assert_eq!(decoded[0].template, "KCC20SnapshotController");
+    assert!(decoded[0].state.get("state").is_none());
     let outputs = vec![argent_holder(); 257];
     let error = tn12_indexer_db::persist::current_import::decode_outputs(&outputs)
         .err()
@@ -931,16 +928,53 @@ fn exact_snapshot_opening_keeps_flat_actor_state() {
     }
 }
 
+fn campaign_actor_reveal(abi: &Value, name: &str) -> Vec<u8> {
+    let contract = &abi["contracts"][name];
+    let mut reveal: Vec<u8> = contract["compiled"]["bytecode"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_u64().unwrap() as u8)
+        .collect();
+    let span = &contract["compiled"]["state_span"];
+    let start = span["offset"].as_u64().unwrap() as usize;
+    let len = span["len"].as_u64().unwrap() as usize;
+    let mut offset = start;
+    for field in contract["runtime_state"]["fields"].as_array().unwrap() {
+        let field_len = usize::from(reveal[offset]);
+        let actor = match field["name"].as_str().unwrap() {
+            "gen__kcom_claim_shard_template" => Some("KCOMClaimShard"),
+            "gen__kcom_settlement_template" => Some("KCOMSettlement"),
+            "gen__kcom_factory_template" => Some("KCOMFactory"),
+            "gen__kcom_vault_template" => Some("KCOMVault"),
+            "gen__kcom_claim_commitment_template" => Some("KCOMClaimCommitment"),
+            "gen__kcom_entitlement_template" => Some("KCOMEntitlement"),
+            _ => None,
+        };
+        if let Some(actor) = actor {
+            let hash: Vec<u8> = abi["contracts"][actor]["compiled"]["template_hash"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_u64().unwrap() as u8)
+                .collect();
+            assert_eq!(field_len, hash.len(), "{name} {actor} commitment width");
+            reveal[offset + 1..offset + 1 + field_len].copy_from_slice(&hash);
+        }
+        offset += 1 + field_len;
+    }
+    assert_eq!(offset, start + len, "{name} state span");
+    reveal
+}
+
 fn campaign_actor(name: &str, txid: u8) -> CurrentOutput {
     let abi: Value = serde_json::from_str(include_str!(
         "../../../wallet-lab/vendor/kcom-claim-capabilities/campaign-entitlements/program-abi.json"
     ))
     .unwrap();
-    let script: Vec<u8> =
-        serde_json::from_value(abi["contracts"][name]["compiled"]["bytecode"].clone()).unwrap();
+    let script = campaign_actor_reveal(&abi, name);
     output_for_script(script, 0x52, txid)
 }
-
 
 #[sqlx::test(migrations = "./migrations")]
 async fn current_import_keeps_shared_kcom_lineage_actor_states(pool: PgPool) {
@@ -954,22 +988,284 @@ async fn current_import_keeps_shared_kcom_lineage_actor_states(pool: PgPool) {
         campaign_actor("KCOMVault", 0x66),
     ];
     let decoded = tn12_indexer_db::persist::current_import::decode_outputs(&outputs).unwrap();
-    assert_eq!(decoded.iter().filter(|d| d.template == "KCOMClaimShard").count(), 4);
+    assert_eq!(
+        decoded
+            .iter()
+            .filter(|d| d.template == "KCOMClaimShard")
+            .count(),
+        4
+    );
     let (writer, epoch, plan) = begin(&pool, outputs.clone(), anchor()).await;
     assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
-    let (template, constructor): (String, Value) = sqlx::query_as(
-        "SELECT template_name,constructor_args FROM covenants")
-        .fetch_one(&pool).await.unwrap();
+    let (template, constructor): (String, Value) =
+        sqlx::query_as("SELECT template_name,constructor_args FROM covenants")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(template, "KCOMVault");
-    assert_eq!(constructor["currentStateBootstrap"]["dependencyClosureVerified"], false);
+    assert_eq!(
+        constructor["currentStateBootstrap"]["dependencyClosureVerified"],
+        false
+    );
     for (output, expected) in outputs.iter().zip(decoded) {
-        let state: Value = sqlx::query_scalar(
-            "SELECT state FROM covenant_utxos WHERE txid=$1 AND vout=$2")
-            .bind(hex::decode(&output.txid).unwrap()).bind(output.vout as i32)
-            .fetch_one(&pool).await.unwrap();
+        let state: Value =
+            sqlx::query_scalar("SELECT state FROM covenant_utxos WHERE txid=$1 AND vout=$2")
+                .bind(hex::decode(&output.txid).unwrap())
+                .bind(output.vout as i32)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(state, expected.state);
     }
     let actions: i64 = sqlx::query_scalar("SELECT count(*) FROM covenant_actions")
-        .fetch_one(&pool).await.unwrap();
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(actions, 0);
+}
+
+fn offline_evidence(outputs: Vec<CurrentOutput>, padding: usize) -> Value {
+    use tn12_indexer_db::persist::current_import::{
+        OfflineCurrentSeed, OfflineSeedEvidence, OFFLINE_SEED_FORMAT,
+    };
+    let manifest = OfflineCurrentSeed {
+        format: OFFLINE_SEED_FORMAT.into(),
+        network: "testnet-10".into(),
+        instance_id: "00000000-0000-0000-0000-000000000001".into(),
+        floor_hash: "a1".repeat(32),
+        outputs,
+    };
+    let mut text = serde_json::to_string(&manifest).unwrap();
+    text.push_str(&" ".repeat(padding));
+    let digest = hex::encode(blake2b_256(text.as_bytes()));
+    serde_json::to_value(OfflineSeedEvidence {
+        format: OFFLINE_SEED_FORMAT.into(),
+        manifest_text: text,
+        file_digest: digest,
+        anchor: anchor(),
+        checkpoint: json!({"hash":"a1".repeat(32),"score":10}),
+    })
+    .unwrap()
+}
+
+async fn offline_begin(pool: &PgPool, evidence: Value) -> (PgPersister, i64, i64) {
+    sqlx::raw_sql(shadow::OFFLINE_CURRENT_SEED_MIGRATION)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT shadow_v2.install_guards()")
+        .execute(pool)
+        .await
+        .unwrap();
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('offline-seed-test')")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_offline_current_seed($1,$2)")
+        .bind(epoch)
+        .bind(evidence)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    (
+        PgPersister::new(pool.clone()).with_bounded_writer_lock_wait(),
+        epoch,
+        plan,
+    )
+}
+
+#[test]
+fn offline_manifest_budget_is_explicit_and_ordinary_decode_stays_small() {
+    use tn12_indexer_db::persist::current_import::*;
+    let mut outputs = Vec::new();
+    for vout in 0..623 {
+        let mut output = argent_holder();
+        output.vout = vout;
+        outputs.push(output);
+    }
+    assert!(decode_outputs(&outputs).is_err());
+    assert_eq!(decode_offline_seed_outputs(&outputs).unwrap().len(), 623);
+    let evidence = offline_evidence(outputs, 0);
+    let (manifest, _) = parse_offline_evidence(
+        &evidence,
+        "testnet-10",
+        "00000000-0000-0000-0000-000000000001",
+    )
+    .unwrap();
+    assert_eq!(manifest.outputs.len(), 623);
+    let mut wrong = evidence.clone();
+    wrong["fileDigest"] = json!("00".repeat(32));
+    assert!(
+        parse_offline_evidence(&wrong, "testnet-10", "00000000-0000-0000-0000-000000000001")
+            .is_err()
+    );
+    assert!(
+        parse_offline_evidence(&evidence, "mainnet", "00000000-0000-0000-0000-000000000001")
+            .is_err()
+    );
+    assert!(
+        parse_offline_seed(&vec![b' '; OFFLINE_SEED_BYTES + 1], "testnet-10", "fixture").is_err()
+    );
+    assert!(decode_offline_seed_outputs(&vec![argent_holder(); OFFLINE_SEED_OUTPUTS + 1]).is_err());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn offline_seed_commits_whole_623_output_family_atomically(pool: PgPool) {
+    initialize(&pool).await;
+    let mut outputs = Vec::new();
+    for vout in 0..623 {
+        let mut output = argent_holder();
+        output.vout = vout;
+        outputs.push(output);
+    }
+    let evidence = offline_evidence(outputs, 0);
+    let retained = evidence.clone();
+    let (writer, epoch, plan) = offline_begin(&pool, evidence).await;
+    assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM covenant_utxos")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 623);
+    assert!(!writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
+    let stored: Value = sqlx::query_scalar("SELECT evidence FROM shadow_v2.steps WHERE plan_id=$1")
+        .bind(plan)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, retained);
+    assert!(
+        sqlx::query("UPDATE shadow_v2.steps SET evidence='{}' WHERE plan_id=$1")
+            .bind(plan)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE shadow_v2.plans SET offline_current_seed=false WHERE id=$1")
+            .bind(plan)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    let view = snapshot(&pool).await;
+    assert!(view["actions"].is_null());
+    assert!(view["acceptances"].is_null());
+    assert_eq!(
+        view["control"]["seed_manifest"]["current_imports_incomplete"],
+        true
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn offline_step_budget_does_not_change_ordinary_plan_or_step_limits(pool: PgPool) {
+    initialize(&pool).await;
+    let evidence = offline_evidence(vec![argent_holder()], 9 * 1024 * 1024);
+    assert!(serde_json::to_vec(&evidence).unwrap().len() > 8 * 1024 * 1024);
+    let (writer, epoch, plan) = offline_begin(&pool, evidence.clone()).await;
+    assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
+    // Ordinary direct plan/step rows still meet their original CHECK constraints.
+    let ordinary:i64=sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],1,0) RETURNING id").bind(vec![0xa1u8;32]).fetch_one(&pool).await.unwrap();
+    assert!(sqlx::query("INSERT INTO shadow_v2.steps(plan_id,ordinal,kind,evidence) VALUES($1,0,'anchor',jsonb_build_object('padding',repeat('x',8388609)))").bind(ordinary).execute(&pool).await.is_err());
+    assert!(sqlx::query("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],1,67108865)").bind(vec![0xa1u8;32]).execute(&pool).await.is_err());
+    assert!(sqlx::query(
+        "INSERT INTO shadow_v2.steps(plan_id,ordinal,kind,evidence) VALUES($1,0,'current',$2)"
+    )
+    .bind(ordinary)
+    .bind(evidence)
+    .execute(&pool)
+    .await
+    .is_err());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn offline_seed_late_failure_rolls_back_effects_undo_and_cursor(pool: PgPool) {
+    initialize(&pool).await;
+    let (writer, epoch, plan) =
+        offline_begin(&pool, offline_evidence(vec![argent_holder()], 0)).await;
+    sqlx::raw_sql("CREATE FUNCTION reject_offline_fixture() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture late seed write'; END $$; CREATE TRIGGER reject_offline_fixture BEFORE INSERT ON covenant_utxos FOR EACH ROW EXECUTE FUNCTION reject_offline_fixture();").execute(&pool).await.unwrap();
+    let before = snapshot(&pool).await;
+    assert!(writer.apply_shadow_step(epoch, plan, 0).await.is_err());
+    assert_eq!(snapshot(&pool).await, before);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn offline_seed_rejects_prior_acceptance_and_moved_floor(pool: PgPool) {
+    initialize(&pool).await;
+    sqlx::raw_sql(shadow::OFFLINE_CURRENT_SEED_MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('offline-rejection')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=11")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("SELECT shadow_v2.begin_offline_current_seed($1,$2)")
+            .bind(epoch)
+            .bind(offline_evidence(vec![argent_holder()], 0))
+            .execute(&mut *tx)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    let prior:i64=sqlx::query_scalar("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes) VALUES($1,$1,10,ARRAY['ingestor','projection'],0,0) RETURNING id").bind(vec![0xa1u8;32]).fetch_one(&pool).await.unwrap();
+    sqlx::query("INSERT INTO shadow_v2.acceptance_events(plan_id,cursor,kind,txid,block_hash) VALUES($1,0,'accepted',$2,$3)").bind(prior).bind(vec![0x11u8;32]).bind(vec![0xa1u8;32]).execute(&pool).await.unwrap();
+    let before = snapshot(&pool).await;
+    assert!(
+        sqlx::query("SELECT shadow_v2.begin_offline_current_seed($1,$2)")
+            .bind(epoch)
+            .bind(offline_evidence(vec![argent_holder()], 0))
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert_eq!(snapshot(&pool).await, before);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn offline_sql_admission_requires_exact_format_identity_floor_and_one_step(pool: PgPool) {
+    initialize(&pool).await;
+    sqlx::raw_sql(shadow::OFFLINE_CURRENT_SEED_MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('offline-format-test')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for (field, wrong) in [
+        ("format", "tn10-current-import/1"),
+        ("network", "mainnet"),
+        ("instanceId", "00000000-0000-0000-0000-000000000002"),
+        (
+            "floorHash",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ),
+    ] {
+        let mut evidence = offline_evidence(vec![argent_holder()], 0);
+        let mut manifest: Value =
+            serde_json::from_str(evidence["manifestText"].as_str().unwrap()).unwrap();
+        manifest[field] = json!(wrong);
+        let text = serde_json::to_string(&manifest).unwrap();
+        evidence["fileDigest"] = json!(hex::encode(blake2b_256(text.as_bytes())));
+        evidence["manifestText"] = json!(text);
+        let before = snapshot(&pool).await;
+        assert!(
+            sqlx::query("SELECT shadow_v2.begin_offline_current_seed($1,$2)")
+                .bind(epoch)
+                .bind(evidence)
+                .execute(&pool)
+                .await
+                .is_err(),
+            "{field}"
+        );
+        assert_eq!(snapshot(&pool).await, before);
+    }
+    assert!(sqlx::query("INSERT INTO shadow_v2.plans(base_hash,target_hash,target_score,required_consumers,step_count,evidence_bytes,offline_current_seed) VALUES($1,$1,10,ARRAY['ingestor','projection'],2,0,true)").bind(vec![0xa1u8;32]).execute(&pool).await.is_err());
 }

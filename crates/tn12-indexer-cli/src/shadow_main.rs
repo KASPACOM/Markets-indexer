@@ -482,7 +482,7 @@ async fn import_current(
     Ok(())
 }
 
-/// Called only while the caller holds shadow_v2.fence for this exact plan.
+/// Caller holds exact control ownership, through a fence or sealed-resume lock.
 async fn verify_current_plan(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     network: &str,
@@ -773,6 +773,15 @@ async fn project(pool: &PgPool) -> Result<()> {
 #[cfg(test)]
 mod current_import_tests {
     use super::*;
+
+    #[test]
+    fn offline_current_seed_is_a_separate_preview_first_command() {
+        let cli=Cli::try_parse_from(["tn10-shadow-indexer","--database-url","postgres://unused/test","--instance-id","fixture","import-offline-seed","--manifest","seed.json","--wrpc-url","ws://localhost:17110"]).unwrap();
+        assert!(matches!(cli.command,Command::ImportOfflineSeed {apply:false,expected_digest:None,..}));
+        let offline=serde_json::json!({"format":"tn10-offline-current-seed/1","network":"testnet-10","instanceId":"fixture","floorHash":"11".repeat(32),"outputs":[]});
+        assert!(parse_current_manifest(&serde_json::to_vec(&offline).unwrap(),"testnet-10","fixture",None,false).is_err());
+    }
+
 
     #[test]
     fn import_current_defaults_to_preview() {
