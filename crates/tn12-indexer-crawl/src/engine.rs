@@ -111,9 +111,8 @@ impl IndexerEngine {
             return Ok(Vec::new());
         }
         let mut events = Vec::new();
-        let protocol_hints = tn12_indexer_decoder::protocol_identifier::read_protocol_identifier(
-            tx.payload.as_deref().unwrap_or_default(),
-        ).unwrap_or_default();
+        // A per-transaction lazy cache avoids parsing unrelated transactions.
+        let protocol_hints = std::cell::OnceCell::new();
 
         for inp in &tx.inputs {
             if let Some(ev) = self.handle_input(tx, inp, &protocol_hints)? {
@@ -134,7 +133,7 @@ impl IndexerEngine {
         &mut self,
         tx: &RestTransaction,
         inp: &RestTxInput,
-        protocol_hints: &[String],
+        protocol_hints: &std::cell::OnceCell<Vec<String>>,
     ) -> Result<Option<CovenantEvent>> {
         let prev_vout: u32 = inp.previous_outpoint_index.parse().unwrap_or(0);
         let key = (inp.previous_outpoint_hash.clone(), prev_vout);
@@ -154,6 +153,11 @@ impl IndexerEngine {
             self.template_by_script_hash.get(&script_hash).copied();
         let mut entrypoint = None;
 
+        let protocol_hints = protocol_hints.get_or_init(|| {
+            tn12_indexer_decoder::protocol_identifier::read_protocol_identifier(
+                tx.payload.as_deref().unwrap_or_default(),
+            ).unwrap_or_default()
+        });
         if let Some(reveal) = reveal_bytes.as_ref() {
             self.reveal_scripts
                 .insert(tn12_indexer_core::blake2b_256(reveal), reveal.clone());

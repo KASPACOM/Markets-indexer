@@ -22,6 +22,6 @@
   "crates/tn12-indexer-db/src/repo.rs": "ebb16c990681c6190e980a3881657f280fc35cabbe6d0072122459e63415b114",
   "crates/tn12-indexer-decoder/src/kcc20_standard.rs": "1b3397dec71ff4ad636eab479b2df9e525655389becb61dcce0ae64178ef6866",
   "crates/tn12-indexer-db/src/queries/kcc20_token_summaries.sql": "9c3c87a2f9c4e1e5b74faea7bf26e89db38f65c6319462d4c75652e0c178833c",
-  "crates/tn12-indexer-crawl/src/engine.rs": "2cf27826ea4f308dd87ac7f047cf5777b659c678af212b95e5624f2d42ceadbb",
+  "crates/tn12-indexer-crawl/src/engine.rs": "12e66144f12e945374cf3a70a02714bfe8c872aa6fe9cdd70e2af1ec04b887e7",
   "crates/tn12-indexer-decoder/src/lib.rs": "2b88e153b3ce54afea705cb601dc25c7bb6d7f77c8b0091d30302ebcdf349ef5"
 }
