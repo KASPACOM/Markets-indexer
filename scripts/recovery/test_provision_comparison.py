@@ -15,7 +15,7 @@ SPEC.loader.exec_module(provision)
 class ProvisionTests(unittest.TestCase):
     def test_existing_directory_aborts_before_any_docker_command(self):
         with tempfile.TemporaryDirectory() as root, patch.object(provision, 'ROOT', Path(root)), patch.object(provision, 'run') as run:
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, 'target exists;.*never overwrite'):
                 provision.preflight()
             run.assert_not_called()
 
