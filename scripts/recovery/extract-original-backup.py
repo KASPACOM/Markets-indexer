@@ -21,14 +21,13 @@ MAX_MEMBERS = 200_000
 
 
 class PlainBackupMember(tarfile.TarInfo):
-    @classmethod
-    def frombuf(cls, buf, encoding, errors):
-        member = super().frombuf(buf, encoding, errors)
-        # Native PostgreSQL tar backups need ordinary files/directories only.
-        # Reject extensions before tarfile reads/materializes their payloads.
-        if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+    def _proc_member(self, archive):
+        # Reject extensions at the dispatch point before tarfile reads their
+        # payloads. Recent Python releases bypass public frombuf overrides.
+        # Regression fixtures exercise this hook against the hosted runtime.
+        if self.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
             raise ValueError('archive extensions, links and special files are forbidden')
-        return member
+        return super()._proc_member(archive)
 
 
 class CheckedStream:
