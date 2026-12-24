@@ -2,7 +2,7 @@
 use serde_json::{json, Value};
 use sqlx::{ConnectOptions, PgPool};
 use tn12_indexer_core::RestTransaction;
-use tn12_indexer_db::{shadow, Persister, PgPersister};
+use tn12_indexer_db::{shadow, Persister, PgPersister, ShadowEvidenceCompactionOptions};
 
 async fn state(pool: &PgPool) -> Value {
     sqlx::query_scalar("SELECT jsonb_build_object('utxos',COALESCE((SELECT jsonb_agg(to_jsonb(u) ORDER BY txid,vout) FROM covenant_utxos u),'[]'::jsonb),'covenants',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY covenant_id) FROM covenants c),'[]'::jsonb))")
@@ -483,6 +483,49 @@ async fn install_authenticated_plain_output_facts(pool: &PgPool) {
         .unwrap();
 }
 
+async fn install_unrelated_evidence_compaction(pool: &PgPool) {
+    install_authenticated_plain_output_facts(pool).await;
+    sqlx::raw_sql(include_str!("../shadow-migrations/005_unrelated_evidence_compaction.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn completed_archived_plain_parent(pool: &PgPool) -> (RestTransaction, i64) {
+    let mut root = identity_body(1, None);
+    root.version = 0;
+    root.subnetwork_id = "0100000000000000000000000000000000000000".into();
+    root.accepting_block_hash = Some("01".repeat(32));
+    root.accepting_block_blue_score = Some(1);
+    root.accepting_block_time = Some(1001);
+    root.outputs[0].script_public_key = format!("20{}ac", "71".repeat(32));
+
+    let mut parent = identity_body(2, Some(1));
+    parent.version = 0;
+    parent.subnetwork_id = "00".repeat(20);
+    parent.accepting_block_hash = root.accepting_block_hash.clone();
+    parent.accepting_block_blue_score = root.accepting_block_blue_score;
+    parent.accepting_block_time = root.accepting_block_time;
+    parent.outputs[0].script_public_key = root.outputs[0].script_public_key.clone();
+    parent.inputs[0].previous_outpoint_script = Some(root.outputs[0].script_public_key.clone());
+    parent.inputs[0].signature_script = format!("41{}", "11".repeat(65));
+    parent.inputs[0].sig_op_count = "1".into();
+
+    let (epoch, plan) = identity_plan(pool, &[root, parent.clone()]).await;
+    install_unrelated_evidence_compaction(pool).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    assert_eq!(writer.apply_shadow_plain_batch(epoch, plan, 1).await.unwrap(), 1);
+    finish_repair_fixture(pool, epoch, plan).await;
+    sqlx::query("UPDATE shadow_v2.plans SET archive_digest=$1 WHERE id=$2")
+        .bind(vec![0x44; 32])
+        .bind(plan)
+        .execute(pool)
+        .await
+        .unwrap();
+    (parent, plan)
+}
+
 async fn retire_plain_funding_step(pool: &PgPool, plan: i64, cursor: i64, score: i64) {
     // Test-only simulation of a future retention operation. This does not add,
     // invoke, or authorize evidence retirement in production.
@@ -779,6 +822,103 @@ async fn authenticated_plain_fact_rejects_conflicting_relevant_input(pool: PgPoo
     .await
     .unwrap();
     assert_eq!(status, "pending");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn unrelated_compaction_preserves_future_fact_repair_and_child_undo(pool: PgPool) {
+    let (parent, plan) = completed_archived_plain_parent(&pool).await;
+    let writer = PgPersister::new(pool.clone());
+    let before_state = state(&pool).await;
+    let before_deferred: i64 = sqlx::query_scalar("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'").fetch_one(&pool).await.unwrap();
+    let dry_run = writer.compact_shadow_unrelated_evidence(ShadowEvidenceCompactionOptions::default()).await.unwrap();
+    assert_eq!(dry_run.status, "dry_run");
+    assert_eq!((dry_run.eligible, dry_run.retired), (1, 0));
+    assert!(dry_run.logical_bytes > dry_run.archive_bytes);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=1").bind(plan).fetch_one(&pool).await.unwrap(), 1);
+    assert!(sqlx::query_scalar::<_,Value>("SELECT shadow_v2.compact_unrelated_evidence(1,true)").fetch_one(&pool).await.is_err(), "apply is disabled without the Rust entry point opt-in");
+
+    let mut reader = pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *reader).await.unwrap();
+    let reader_before: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=1").bind(plan).fetch_one(&mut *reader).await.unwrap();
+    assert_eq!(reader_before, 1);
+    let applied = writer.compact_shadow_unrelated_evidence(ShadowEvidenceCompactionOptions { limit: 1, apply: true }).await.unwrap();
+    assert_eq!((applied.status.as_str(), applied.retired), ("retired", 1));
+    let reader_after: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=1").bind(plan).fetch_one(&mut *reader).await.unwrap();
+    assert_eq!(reader_after, 1, "a concurrent reader sees one complete snapshot");
+    reader.commit().await.unwrap();
+
+    let receipt: String = sqlx::query_scalar("SELECT recovery_record->>'transactionId' FROM shadow_v2.unrelated_evidence_compactions WHERE plan_id=$1 AND ordinal=1").bind(plan).fetch_one(&pool).await.unwrap();
+    assert_eq!(receipt, parent.transaction_id);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=1").bind(plan).fetch_one(&pool).await.unwrap(), 0);
+    assert_eq!(state(&pool).await, before_state);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'").fetch_one(&pool).await.unwrap(), before_deferred);
+
+    let mut child = identity_body(3, Some(2));
+    child.accepting_block_hash = Some("03".repeat(32));
+    child.accepting_block_blue_score = Some(3);
+    child.accepting_block_time = Some(1003);
+    child.inputs[0].previous_outpoint_script = None;
+    child.inputs[0].previous_outpoint_amount = None;
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('future-fact-spend')").fetch_one(&pool).await.unwrap();
+    let child_plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,3,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control")
+        .bind(epoch).bind(vec![3u8;32]).bind(json!([{"kind":"apply","evidence":child.clone()}])).fetch_one(&pool).await.unwrap();
+    writer.apply_shadow_step(epoch, child_plan, 0).await.unwrap();
+    finish_repair_fixture(&pool, epoch, child_plan).await;
+    let repair = writer.prepare_shadow_funding_repair(&child.transaction_id).await.unwrap();
+    assert_eq!(repair["evidence"]["parents"], json!([]));
+    let (epoch, repair_plan) = funding_repair_plan(&pool, repair).await;
+    writer.apply_shadow_step(epoch, repair_plan, 0).await.unwrap();
+    finish_repair_fixture(&pool, epoch, repair_plan).await;
+    assert!(writer.has_utxo(&child.transaction_id, 0).await.unwrap());
+
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('future-fact-child-undo')").fetch_one(&pool).await.unwrap();
+    let undo_plan: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,4,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control")
+        .bind(epoch).bind(vec![4u8;32]).bind(json!([{"kind":"remove","evidence":{"hash":child.accepting_block_hash}}])).fetch_one(&pool).await.unwrap();
+    writer.apply_shadow_step(epoch, undo_plan, 0).await.unwrap();
+    assert!(!writer.has_utxo(&child.transaction_id, 0).await.unwrap(), "ordinary child undo remains available");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn unrelated_compaction_rejects_missing_facts_and_pending_recovery(pool: PgPool) {
+    let mut no_fact = identity_body(7, None);
+    no_fact.version = 0;
+    no_fact.subnetwork_id = "0100000000000000000000000000000000000000".into();
+    no_fact.outputs[0].script_public_key = format!("20{}ac", "71".repeat(32));
+    let (epoch, plan) = identity_plan(&pool, &[no_fact]).await;
+    install_unrelated_evidence_compaction(&pool).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    finish_repair_fixture(&pool, epoch, plan).await;
+    sqlx::query("UPDATE shadow_v2.plans SET archive_digest=$1 WHERE id=$2").bind(vec![0x55;32]).bind(plan).execute(&pool).await.unwrap();
+    assert_eq!(writer.compact_shadow_unrelated_evidence(ShadowEvidenceCompactionOptions::default()).await.unwrap().eligible, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn unrelated_compaction_rejects_pending_recovery_and_active_plan(pool: PgPool) {
+    let (child, plan) = pending_fact_backed_funding(&pool, None).await;
+    sqlx::raw_sql(include_str!("../shadow-migrations/005_unrelated_evidence_compaction.sql")).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE shadow_v2.plans SET archive_digest=$1 WHERE id=$2").bind(vec![0x66;32]).bind(plan).execute(&pool).await.unwrap();
+    let writer = PgPersister::new(pool.clone());
+    assert_eq!(writer.compact_shadow_unrelated_evidence(ShadowEvidenceCompactionOptions::default()).await.unwrap().eligible, 0, "pending child retains parent evidence");
+    assert!(writer.prepare_shadow_funding_repair(&child.transaction_id).await.is_ok());
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('active-compaction-plan')").fetch_one(&pool).await.unwrap();
+    let active: i64 = sqlx::query_scalar("SELECT shadow_v2.begin_plan($1,checkpoint_hash,checkpoint_hash,checkpoint_score,ARRAY['ingestor','projection'],$2) FROM shadow_v2.control")
+        .bind(epoch).bind(json!([{"kind":"funding_repair","evidence":{"body":{},"parents":[{"transaction_id":child.transaction_id}]}}])).fetch_one(&pool).await.unwrap();
+    let report = writer.compact_shadow_unrelated_evidence(ShadowEvidenceCompactionOptions::default()).await.unwrap();
+    assert_eq!(report.status, "busy");
+    assert_eq!(sqlx::query_scalar::<_,Option<i64>>("SELECT active_plan FROM shadow_v2.control").fetch_one(&pool).await.unwrap(), Some(active));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn unrelated_compaction_blocks_compacted_reorg(pool: PgPool) {
+    let (parent, _) = completed_archived_plain_parent(&pool).await;
+    let writer = PgPersister::new(pool.clone());
+    writer.compact_shadow_unrelated_evidence(ShadowEvidenceCompactionOptions { limit: 1, apply: true }).await.unwrap();
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('compacted-reorg')").fetch_one(&pool).await.unwrap();
+    let reorg = sqlx::query_scalar::<_,i64>("SELECT shadow_v2.begin_plan($1,checkpoint_hash,$2,4,ARRAY['ingestor','projection'],$3) FROM shadow_v2.control")
+        .bind(epoch).bind(vec![4u8;32]).bind(json!([{"kind":"remove","evidence":{"hash":parent.accepting_block_hash}}])).fetch_one(&pool).await;
+    assert!(reorg.is_err(), "reorg/reacceptance must restore the external archive first");
+    assert_eq!(writer.compact_shadow_unrelated_evidence(ShadowEvidenceCompactionOptions::default()).await.unwrap().status, "busy");
 }
 #[sqlx::test(migrations = "./migrations")]
 async fn forged_funding_proof_rolls_back_repair_cursor(pool: PgPool) {
