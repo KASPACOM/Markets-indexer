@@ -1,7 +1,8 @@
 //! Explicit one-transaction seed into an empty fresh DEV dataset. No scheduler.
 use super::*;
 use tn12_indexer_db::persist::current_import::{
-    parse_offline_evidence, parse_offline_seed, validate_offline_seed_target, OfflineSeedEvidence,
+    parse_offline_evidence, parse_offline_seed, record_offline_seed_source_validation,
+    validate_offline_seed_target, OfflineSeedEvidence,
     OFFLINE_EVIDENCE_BYTES, OFFLINE_SEED_BYTES, OFFLINE_SEED_FORMAT,
 };
 
@@ -76,7 +77,9 @@ pub(super) async fn import(
         .bind(format!("offline-current-seed-{}", std::process::id()))
         .fetch_one(&mut *tx)
         .await?;
-    validate_offline_seed_target(&mut tx, &manifest.floor_hash).await?;
+    record_offline_seed_source_validation(
+        &mut tx, epoch, &manifest.floor_hash, floor_score, floor_time,
+    ).await?;
     let install: bool = sqlx::query_scalar(
         "SELECT to_regprocedure('shadow_v2.begin_offline_current_seed(bigint,jsonb)') IS NULL",
     )
