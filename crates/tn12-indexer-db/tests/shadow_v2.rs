@@ -744,7 +744,7 @@ async fn repair_interpretation_failure_preserves_pending_and_allows_next_live_pl
     );
     let retry: (String, i64, bool, bool) = sqlx::query_as("SELECT status,attempts,next_retry_at_ms>(extract(epoch FROM clock_timestamp())*1000)::bigint,decoded_at_ms IS NULL FROM indexer_deferred_decodes WHERE txid=$1")
         .bind(hex::decode(&child.transaction_id).unwrap()).fetch_one(&pool).await.unwrap();
-    assert_eq!(retry, ("pending".into(), 1, false, true));
+    assert_eq!(retry, ("pending".into(), 1, true, true));
     let actions: i64 = sqlx::query_scalar("SELECT count(*) FROM covenant_actions WHERE txid=$1")
         .bind(hex::decode(&child.transaction_id).unwrap())
         .fetch_one(&pool)
@@ -876,6 +876,62 @@ async fn bounded_repair_scan_skips_missing_roots_and_waits_for_maturity(pool: Pg
         "malformed evidence must not be classified as an ineligible candidate"
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn identity_repair_retry_is_bounded_and_preserves_incomplete_coverage(pool: PgPool) {
+    let (child, _) = pending_plain_funding(&pool).await;
+    let writer = PgPersister::new(pool.clone());
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=2000")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = tn12_indexer_db::deferred_decode::summary(&pool).await.unwrap();
+    let sequence: i64 = sqlx::query_scalar(
+        "SELECT sequence FROM indexer_deferred_decodes WHERE txid=$1",
+    )
+    .bind(hex::decode(&child.transaction_id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    writer
+        .record_shadow_identity_repair_retry(sequence, "fixture_dependency")
+        .await
+        .unwrap();
+    let scheduled: (String, i64, bool, String) = sqlx::query_as(
+        "SELECT status,attempts,next_retry_at_ms>(extract(epoch FROM clock_timestamp())*1000)::bigint,last_error \
+         FROM indexer_deferred_decodes WHERE sequence=$1",
+    )
+    .bind(sequence)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(scheduled.0, "pending");
+    assert_eq!(scheduled.1, 1);
+    assert!(scheduled.2, "retry must be scheduled in the future");
+    assert_eq!(scheduled.3, "shadow_repair:retry:fixture_dependency");
+    let after = tn12_indexer_db::deferred_decode::summary(&pool).await.unwrap();
+    assert_eq!(before.generation, after.generation);
+    assert_eq!(before.oldest_pending_at_ms, after.oldest_pending_at_ms);
+    assert_eq!(before.retained_bytes, after.retained_bytes);
+    assert_eq!(after.pending, 1, "scheduling cannot claim verified state");
+    assert!(writer
+        .shadow_identity_repair_candidates(0, 1)
+        .await
+        .unwrap()
+        .is_empty());
+
+    sqlx::query("UPDATE indexer_deferred_decodes SET last_attempt_revision='older-decoder'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let retried = writer
+        .shadow_identity_repair_candidates(0, 1)
+        .await
+        .unwrap();
+    assert_eq!(retried, vec![(sequence, child.transaction_id)]);
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn missing_p2sh_identity_is_not_a_funding_repair(pool: PgPool) {
     let (epoch, plan) = identity_plan(&pool, &[identity_body(2, Some(1))]).await;
@@ -916,7 +972,51 @@ async fn parent_retired_before_admission_does_not_create_active_repair(pool: PgP
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert!(PgPersister::new(pool.clone())
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=2000")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let writer = PgPersister::new(pool.clone());
+    let sequence: i64 = sqlx::query_scalar(
+        "SELECT sequence FROM indexer_deferred_decodes WHERE txid=$1",
+    )
+    .bind(hex::decode(&child.transaction_id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        writer
+            .inspect_shadow_identity_repair(&child.transaction_id)
+            .await
+            .unwrap(),
+        Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::PrunedEvidence {
+            reason: "canonical_parent_step_retired"
+        })
+    ));
+    writer
+        .mark_shadow_identity_repair_pruned(sequence, "canonical_parent_step_retired")
+        .await
+        .unwrap();
+    let marked: (String, i64, i64, String) = sqlx::query_as(
+        "SELECT status,attempts,next_retry_at_ms,last_error FROM indexer_deferred_decodes WHERE sequence=$1",
+    )
+    .bind(sequence)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(marked.0, "pending");
+    assert_eq!(marked.1, 1);
+    assert_eq!(marked.2, i64::MAX);
+    assert_eq!(
+        marked.3,
+        "shadow_repair:pruned_evidence:canonical_parent_step_retired"
+    );
+    assert!(writer
+        .shadow_identity_repair_candidates(0, 1)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(writer
         .prepare_shadow_funding_repair(&child.transaction_id)
         .await
         .is_err());
