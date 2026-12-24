@@ -9,6 +9,11 @@ async fn state(pool: &PgPool) -> Value {
         .fetch_one(pool).await.unwrap()
 }
 
+async fn deferred_coverage(pool: &PgPool) -> Value {
+    sqlx::query_scalar("SELECT COALESCE(jsonb_agg(to_jsonb(d) ORDER BY sequence),'[]'::jsonb) FROM indexer_deferred_decodes d")
+        .fetch_one(pool).await.unwrap()
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn shadow_effects_match_v1_and_removal_keeps_acceptance_evidence(pool: PgPool) {
     let fixture: Vec<RestTransaction> =
@@ -885,32 +890,53 @@ async fn identity_repair_retry_is_bounded_and_preserves_incomplete_coverage(pool
         .execute(&pool)
         .await
         .unwrap();
-    let before = tn12_indexer_db::deferred_decode::summary(&pool).await.unwrap();
-    let sequence: i64 = sqlx::query_scalar(
-        "SELECT sequence FROM indexer_deferred_decodes WHERE txid=$1",
-    )
-    .bind(hex::decode(&child.transaction_id).unwrap())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let guard_count: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_trigger tr JOIN pg_class cl ON cl.oid=tr.tgrelid JOIN pg_namespace ns ON ns.oid=cl.relnamespace WHERE ns.nspname='public' AND cl.relname='indexer_deferred_decodes' AND tr.tgname IN ('shadow_v2_guard','shadow_v2_write','shadow_v2_truncate') AND tr.tgenabled='O'")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        guard_count, 3,
+        "exercise scheduling with real public guards enabled"
+    );
+    let before_state = state(&pool).await;
+    let before_coverage = deferred_coverage(&pool).await;
+    let before = tn12_indexer_db::deferred_decode::summary(&pool)
+        .await
+        .unwrap();
+    let sequence: i64 =
+        sqlx::query_scalar("SELECT sequence FROM indexer_deferred_decodes WHERE txid=$1")
+            .bind(hex::decode(&child.transaction_id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
 
     assert!(writer
         .record_shadow_identity_repair_retry(sequence, "fixture_dependency")
         .await
         .unwrap());
-    let scheduled: (String, i64, bool, String) = sqlx::query_as(
-        "SELECT status,attempts,next_retry_at_ms>(extract(epoch FROM clock_timestamp())*1000)::bigint,last_error \
-         FROM indexer_deferred_decodes WHERE sequence=$1",
+    let scheduled: (i64, bool, String, bool) = sqlx::query_as(
+        "SELECT attempts,next_retry_at_ms>(extract(epoch FROM clock_timestamp())*1000)::bigint,last_error,pruned_at_ms IS NULL \
+         FROM shadow_v2.identity_repair_schedule WHERE deferred_sequence=$1",
     )
     .bind(sequence)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(scheduled.0, "pending");
-    assert_eq!(scheduled.1, 1);
-    assert!(scheduled.2, "retry must be scheduled in the future");
-    assert_eq!(scheduled.3, "shadow_repair:retry:fixture_dependency");
-    let after = tn12_indexer_db::deferred_decode::summary(&pool).await.unwrap();
+    assert_eq!(scheduled.0, 1);
+    assert!(scheduled.1, "retry must be scheduled in the future");
+    assert_eq!(scheduled.2, "shadow_repair:retry:fixture_dependency");
+    assert!(scheduled.3);
+    let after = tn12_indexer_db::deferred_decode::summary(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        state(&pool).await,
+        before_state,
+        "schedule must not change canonical deltas"
+    );
+    assert_eq!(
+        deferred_coverage(&pool).await,
+        before_coverage,
+        "schedule must not change deferred coverage"
+    );
     assert_eq!(before.generation, after.generation);
     assert_eq!(before.oldest_pending_at_ms, after.oldest_pending_at_ms);
     assert_eq!(before.retained_bytes, after.retained_bytes);
@@ -925,7 +951,8 @@ async fn identity_repair_retry_is_bounded_and_preserves_incomplete_coverage(pool
         .await
         .unwrap());
 
-    sqlx::query("UPDATE indexer_deferred_decodes SET last_attempt_revision='older-decoder'")
+    sqlx::query("UPDATE shadow_v2.identity_repair_schedule SET last_attempt_revision='older-decoder' WHERE deferred_sequence=$1")
+        .bind(sequence)
         .execute(&pool)
         .await
         .unwrap();
@@ -981,39 +1008,52 @@ async fn parent_retired_before_admission_does_not_create_active_repair(pool: PgP
         .await
         .unwrap();
     let writer = PgPersister::new(pool.clone());
-    let sequence: i64 = sqlx::query_scalar(
-        "SELECT sequence FROM indexer_deferred_decodes WHERE txid=$1",
-    )
-    .bind(hex::decode(&child.transaction_id).unwrap())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let sequence: i64 =
+        sqlx::query_scalar("SELECT sequence FROM indexer_deferred_decodes WHERE txid=$1")
+            .bind(hex::decode(&child.transaction_id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(matches!(
         writer
             .inspect_shadow_identity_repair(&child.transaction_id)
             .await
             .unwrap(),
-        Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::PrunedEvidence {
-            reason: "canonical_parent_step_retired"
-        })
+        Some(
+            tn12_indexer_db::persist::ShadowIdentityRepairReadiness::PrunedEvidence {
+                reason: "canonical_parent_step_retired"
+            }
+        )
     ));
+    let before_state = state(&pool).await;
+    let before_coverage = deferred_coverage(&pool).await;
     assert!(writer
         .mark_shadow_identity_repair_pruned(sequence, "canonical_parent_step_retired")
         .await
         .unwrap());
-    let marked: (String, i64, i64, String) = sqlx::query_as(
-        "SELECT status,attempts,next_retry_at_ms,last_error FROM indexer_deferred_decodes WHERE sequence=$1",
+    let marked: (i64, i64, String, bool) = sqlx::query_as(
+        "SELECT attempts,next_retry_at_ms,last_error,pruned_at_ms IS NOT NULL FROM shadow_v2.identity_repair_schedule WHERE deferred_sequence=$1",
     )
     .bind(sequence)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(marked.0, "pending");
-    assert_eq!(marked.1, 1);
-    assert_eq!(marked.2, i64::MAX);
+    assert_eq!(marked.0, 1);
+    assert_eq!(marked.1, i64::MAX);
     assert_eq!(
-        marked.3,
+        marked.2,
         "shadow_repair:pruned_evidence:canonical_parent_step_retired"
+    );
+    assert!(marked.3);
+    assert_eq!(
+        state(&pool).await,
+        before_state,
+        "parking must not change canonical deltas"
+    );
+    assert_eq!(
+        deferred_coverage(&pool).await,
+        before_coverage,
+        "parking must not change deferred coverage"
     );
     assert!(writer
         .shadow_identity_repair_candidates(0, 1)
@@ -1033,6 +1073,82 @@ async fn parent_retired_before_admission_does_not_create_active_repair(pool: PgP
         .await
         .unwrap();
     assert!(active.is_none());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn newer_retained_parent_evidence_beats_an_old_retired_acceptance(pool: PgPool) {
+    let (child, _) = pending_plain_funding(&pool).await;
+    let parent_txid = hex::decode(&child.inputs[0].previous_outpoint_hash).unwrap();
+    let (old_plan, old_cursor, parent): (i64, i64, Value) = sqlx::query_as(
+        "SELECT a.plan_id,a.cursor,s.evidence FROM shadow_v2.acceptance_events a \
+         JOIN shadow_v2.steps s ON s.plan_id=a.plan_id AND s.ordinal=a.cursor \
+         WHERE a.txid=$1 AND a.kind='accepted' AND s.kind='apply' \
+         ORDER BY a.plan_id,a.cursor LIMIT 1",
+    )
+    .bind(&parent_txid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // A later canonical reacceptance retains an authoritative parent body.
+    let epoch: i64 = sqlx::query_scalar("SELECT shadow_v2.acquire('reaccepted-parent')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let plan: i64 = sqlx::query_scalar(
+        "SELECT shadow_v2.begin_plan($1,checkpoint_hash,checkpoint_hash,checkpoint_score,ARRAY['ingestor','projection'],$2) FROM shadow_v2.control",
+    )
+    .bind(epoch)
+    .bind(json!([{"kind":"apply","evidence":parent}]))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let writer = PgPersister::new(pool.clone());
+    writer.apply_shadow_step(epoch, plan, 0).await.unwrap();
+    finish_repair_fixture(&pool, epoch, plan).await;
+
+    sqlx::raw_sql(include_str!("../../../scripts/hetzner/retention.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.plans SET created_at=clock_timestamp()-interval '8 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shadow_v2.retention_floor SET plan_id=100,blue_score=100")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL shadow_v2.retire_unrelated='on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM shadow_v2.undo WHERE plan_id=$1 AND cursor=$2")
+        .bind(old_plan)
+        .bind(old_cursor)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=$2")
+        .bind(old_plan)
+        .bind(old_cursor)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("UPDATE shadow_v2.control SET checkpoint_score=2000")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        writer
+            .inspect_shadow_identity_repair(&child.transaction_id)
+            .await
+            .unwrap(),
+        Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::Ready(_))
+    ));
 }
 
 #[path = "shadow_fast_ingestion/mod.rs"]

@@ -30,17 +30,32 @@ async fn retained_parent(conn: &mut sqlx::PgConnection, id: &str) -> Result<Opti
 /// An immutable acceptance receipt with no remaining matching step is distinct
 /// from a parent that has simply not arrived yet. Retention is optional in
 /// isolated deployments, so its schema is probed rather than assumed.
-async fn parent_evidence_pruned(conn: &mut sqlx::PgConnection, body: &RestTransaction) -> Result<bool> {
+async fn parent_evidence_pruned(
+    conn: &mut sqlx::PgConnection,
+    body: &RestTransaction,
+) -> Result<bool> {
     for input in &body.inputs {
         if !body.needs_input_identity(input) {
             continue;
         }
+        // Reacceptance may retain a newer canonical body after an older plan's
+        // step was retired. That is recoverable evidence, never a permanent
+        // parking condition.
+        if retained_parent(conn, &input.previous_outpoint_hash)
+            .await?
+            .is_some()
+        {
+            continue;
+        }
         let pruned: bool = sqlx::query_scalar(
-            "SELECT to_regclass('shadow_v2.retention_floor') IS NOT NULL AND EXISTS( \
-             SELECT 1 FROM shadow_v2.acceptance_events a \
-             JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block \
-             LEFT JOIN shadow_v2.steps s ON s.plan_id=a.plan_id AND s.ordinal=a.cursor \
-             WHERE a.txid=$1 AND a.kind='accepted' AND s.plan_id IS NULL)",
+            "SELECT to_regclass('shadow_v2.retention_floor') IS NOT NULL \
+             AND EXISTS(SELECT 1 FROM shadow_v2.acceptance_events a \
+                 JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block \
+                 WHERE a.txid=$1 AND a.kind='accepted') \
+             AND NOT EXISTS(SELECT 1 FROM shadow_v2.acceptance_events a \
+                 JOIN shadow_v2.steps s ON s.plan_id=a.plan_id AND s.ordinal=a.cursor \
+                 JOIN blocks b ON b.hash=a.block_hash AND b.is_chain_block \
+                 WHERE a.txid=$1 AND a.kind='accepted' AND s.kind='apply')",
         )
         .bind(hex::decode(&input.previous_outpoint_hash)?)
         .fetch_one(&mut *conn)
@@ -146,7 +161,7 @@ impl PgPersister {
             (1..=32).contains(&limit),
             "repair candidate limit must be 1..32"
         );
-        Ok(sqlx::query_as("SELECT sequence,encode(txid,'hex') FROM indexer_deferred_decodes WHERE status='pending' AND reason LIKE 'identity_dependency:%' AND COALESCE(last_error,'') NOT LIKE 'shadow_repair:pruned_evidence:%' AND (next_retry_at_ms<=(extract(epoch FROM clock_timestamp())*1000)::bigint OR last_attempt_revision IS DISTINCT FROM $3) AND sequence>$1 AND blue_score<=(SELECT checkpoint_score-1000 FROM shadow_v2.control WHERE active_plan IS NULL) ORDER BY sequence LIMIT $2")
+        Ok(sqlx::query_as("SELECT d.sequence,encode(d.txid,'hex') FROM indexer_deferred_decodes d LEFT JOIN shadow_v2.identity_repair_schedule s ON s.deferred_sequence=d.sequence AND s.txid=d.txid AND s.block_hash=d.block_hash AND s.evidence_digest=pg_catalog.sha256(convert_to(d.raw_transaction::text,'UTF8')) AND s.evidence=d.raw_transaction WHERE d.status='pending' AND d.reason LIKE 'identity_dependency:%' AND s.pruned_at_ms IS NULL AND (s.next_retry_at_ms IS NULL OR s.next_retry_at_ms<=(extract(epoch FROM clock_timestamp())*1000)::bigint OR s.last_attempt_revision IS DISTINCT FROM $3) AND d.sequence>$1 AND d.blue_score<=(SELECT checkpoint_score-1000 FROM shadow_v2.control WHERE active_plan IS NULL) ORDER BY d.sequence LIMIT $2")
             .bind(after).bind(i64::try_from(limit)?).bind(format!("shadow-repair:{}", tn12_indexer_decoder::revision())).fetch_all(&self.pool).await?)
     }
 
@@ -155,22 +170,28 @@ impl PgPersister {
         sequence: i64,
         reason: &str,
     ) -> Result<bool> {
-        let changed = sqlx::query(
-            "UPDATE indexer_deferred_decodes SET attempts=attempts+1, \
-             next_retry_at_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint + \
-                 LEAST(3600000::bigint,60000::bigint*(1::bigint << LEAST(attempts,6)::int)), \
-             last_error=$2,last_attempt_revision=$3 \
-             WHERE sequence=$1 AND status='pending' AND reason LIKE 'identity_dependency:%' \
-             AND (next_retry_at_ms<=(extract(epoch FROM clock_timestamp())*1000)::bigint \
-                  OR last_attempt_revision IS DISTINCT FROM $3)",
+        let changed = sqlx::query_scalar::<_, bool>(
+            "INSERT INTO shadow_v2.identity_repair_schedule AS s(deferred_sequence,txid,block_hash,evidence,attempts,next_retry_at_ms,last_error,last_attempt_revision) \
+             SELECT d.sequence,d.txid,d.block_hash,d.raw_transaction,1, \
+                (extract(epoch FROM clock_timestamp())*1000)::bigint + 60000, $2,$3 \
+             FROM indexer_deferred_decodes d WHERE d.sequence=$1 AND d.status='pending' \
+                AND d.reason LIKE 'identity_dependency:%' \
+             ON CONFLICT(deferred_sequence,txid,block_hash,evidence_digest) DO UPDATE SET \
+                attempts=s.attempts+1, \
+                next_retry_at_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint + \
+                    LEAST(3600000::bigint,60000::bigint*(1::bigint << LEAST(s.attempts,6)::int)), \
+                last_error=EXCLUDED.last_error,last_attempt_revision=EXCLUDED.last_attempt_revision \
+             WHERE s.evidence=EXCLUDED.evidence AND s.pruned_at_ms IS NULL \
+                AND (s.next_retry_at_ms<=(extract(epoch FROM clock_timestamp())*1000)::bigint \
+                     OR s.last_attempt_revision IS DISTINCT FROM EXCLUDED.last_attempt_revision) \
+             RETURNING true",
         )
         .bind(sequence)
         .bind(format!("shadow_repair:retry:{}", reason.chars().take(1800).collect::<String>()))
         .bind(format!("shadow-repair:{}", tn12_indexer_decoder::revision()))
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(changed == 1)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(changed.unwrap_or(false))
     }
 
     pub async fn mark_shadow_identity_repair_pruned(
@@ -178,26 +199,34 @@ impl PgPersister {
         sequence: i64,
         reason: &str,
     ) -> Result<bool> {
-        let changed = sqlx::query(
-            "UPDATE indexer_deferred_decodes SET attempts=attempts+1, \
-             next_retry_at_ms=9223372036854775807,last_error=$2,last_attempt_revision=$3 \
-             WHERE sequence=$1 AND status='pending' AND reason LIKE 'identity_dependency:%' \
-             AND COALESCE(last_error,'') NOT LIKE 'shadow_repair:pruned_evidence:%'",
+        let changed = sqlx::query_scalar::<_, bool>(
+            "INSERT INTO shadow_v2.identity_repair_schedule AS s(deferred_sequence,txid,block_hash,evidence,attempts,next_retry_at_ms,last_error,last_attempt_revision,pruned_at_ms) \
+             SELECT d.sequence,d.txid,d.block_hash,d.raw_transaction,1,9223372036854775807,$2,$3, \
+                (extract(epoch FROM clock_timestamp())*1000)::bigint \
+             FROM indexer_deferred_decodes d WHERE d.sequence=$1 AND d.status='pending' \
+                AND d.reason LIKE 'identity_dependency:%' \
+             ON CONFLICT(deferred_sequence,txid,block_hash,evidence_digest) DO UPDATE SET \
+                attempts=s.attempts+1,next_retry_at_ms=EXCLUDED.next_retry_at_ms, \
+                last_error=EXCLUDED.last_error,last_attempt_revision=EXCLUDED.last_attempt_revision, \
+                pruned_at_ms=EXCLUDED.pruned_at_ms \
+             WHERE s.evidence=EXCLUDED.evidence AND s.pruned_at_ms IS NULL \
+             RETURNING true",
         )
         .bind(sequence)
         .bind(format!("shadow_repair:pruned_evidence:{}", reason.chars().take(1800).collect::<String>()))
         .bind(format!("shadow-repair:{}", tn12_indexer_decoder::revision()))
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(changed == 1)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(changed.unwrap_or(false))
     }
 
     /// Preview only. Caller must install the immutable proof in a new V2 plan.
     pub async fn prepare_shadow_funding_repair(&self, txid: &str) -> Result<Value> {
         match self.inspect_shadow_identity_repair(txid).await? {
             Some(ShadowIdentityRepairReadiness::Ready(step)) => Ok(step),
-            _ => anyhow::bail!("transaction is not currently eligible for retained-evidence repair"),
+            _ => {
+                anyhow::bail!("transaction is not currently eligible for retained-evidence repair")
+            }
         }
     }
 
@@ -240,7 +269,8 @@ impl PgPersister {
             &families,
             Some(sequence),
         )
-        .await? {
+        .await?
+        {
             tx.rollback().await?;
             return Ok(Some(ShadowIdentityRepairReadiness::Retry {
                 reason: "earlier_deferred_dependency",

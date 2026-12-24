@@ -278,7 +278,7 @@ async fn main() -> Result<()> {
                         {
                             last_repair = std::time::Instant::now();
                             let repaired = tokio::select! {
-                                result=repair_pending_batch(&cli.database_url,&pool,&cli.network,&wrpc_url,repair_candidates,&mut repair_cursor)=>result,
+                                result=repair_pending_batch(&pool,&cli.network,repair_candidates,&mut repair_cursor)=>result,
                                 _=tokio::signal::ctrl_c()=>break,
                             };
                             if let Err(error) = repaired {
@@ -898,56 +898,60 @@ mod current_import_tests {
 }
 
 async fn repair_pending_batch(
-    url: &str,
     pool: &PgPool,
     network: &str,
-    endpoint: &str,
     limit: usize,
     cursor: &mut i64,
 ) -> Result<()> {
-    // Candidate scanning never owns recovery. Missing evidence is skipped, but
-    // SQL/integrity errors cannot become a successful or resolved transaction.
+    // Run only records durable, nonsemantic scheduling. Explicit RepairFunding
+    // owns canonical-plan admission; this loop must never write public state.
     let writer = PgPersister::for_wrpc(pool.clone(), network.to_owned())?;
-    let candidate = tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(3), async {
         let rows = writer
             .shadow_identity_repair_candidates(*cursor, limit)
             .await?;
         if rows.is_empty() {
             *cursor = 0;
-            return Ok::<Option<(i64, String)>, anyhow::Error>(None);
+            return Ok::<(), anyhow::Error>(());
         }
         for (sequence, txid) in rows {
             *cursor = sequence;
             match writer.inspect_shadow_identity_repair(&txid).await? {
                 Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::Ready(_)) => {
-                    return Ok(Some((sequence, txid)));
+                    writer
+                        .record_shadow_identity_repair_retry(
+                            sequence,
+                            "ready_for_independent_worker",
+                        )
+                        .await?;
                 }
                 Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::Retry { reason }) => {
-                    writer.record_shadow_identity_repair_retry(sequence, reason).await?;
+                    writer
+                        .record_shadow_identity_repair_retry(sequence, reason)
+                        .await?;
                 }
-                Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::PrunedEvidence { reason }) => {
-                    if writer.mark_shadow_identity_repair_pruned(sequence, reason).await? {
-                        tracing::warn!(sequence, txid, reason, "identity repair retained but parent evidence was pruned");
+                Some(tn12_indexer_db::persist::ShadowIdentityRepairReadiness::PrunedEvidence {
+                    reason,
+                }) => {
+                    if writer
+                        .mark_shadow_identity_repair_pruned(sequence, reason)
+                        .await?
+                    {
+                        tracing::warn!(
+                            sequence,
+                            txid,
+                            reason,
+                            "identity repair retained but parent evidence was pruned"
+                        );
                     }
                 }
                 None => {}
             }
         }
-        Ok(None)
+        Ok(())
     })
     .await
     .context("repair preview exceeded three-second budget")??;
-    if let Some((sequence, txid)) = candidate {
-        // Never cancel an admitted plan merely because the preview budget expired.
-        // SQL statement and projection pass limits bound execution; durable progress
-        // is resumed after process death. Reconcile live intake before another repair.
-        if let Err(error) = repair_funding(url, pool, network, endpoint, &txid).await {
-            writer
-                .record_shadow_identity_repair_retry(sequence, &format!("{error:#}"))
-                .await?;
-            return Err(error);
-        }
-    }
     Ok(())
 }
 

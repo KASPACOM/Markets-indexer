@@ -8,7 +8,9 @@ bundle before live comparison. Keep that reference image unchanged.
 
 Build the candidate from the combined code/test head, recording its commit and
 image digest. Decoder identity remains the existing `decoder-compatibility.txt`
-pin. No schema migration is introduced by this increment.
+pin. Existing shadow databases need the additive
+`shadow-migrations/003_identity_repair_schedule.sql` upgrade; it changes only
+`shadow_v2` coordination state, never public canonical tables.
 
 Set `SHADOW_RELEVANCE_FILTER=true` only on the candidate. Unset it or set it to
 `false` on the reference. The default is disabled. Normal recognition remains
@@ -83,9 +85,11 @@ and 1.5x peak runs; cleanup/repair/API contention; and 24-hour live operation.
 No live throughput or p95 claim follows from these synthetic tests.
 
 Further implementation remains for the remaining state-dependent decoding seams,
-independently scheduled repair with persisted backoff/pruned-evidence status, and safe evidence
-compaction. Existing missing-identity deferral and coverage fences are preserved.
-This increment does not claim to implement that entire scheduling/retention work.
+an independent repair worker, and safe evidence compaction. `Run` records only
+shadow-local repair scheduling; `RepairFunding` remains the explicit canonical
+plan entrypoint. Existing missing-identity deferral and coverage fences are
+preserved. This increment does not claim to implement the worker or the entire
+scheduling/retention work.
 
 ## Rollback
 
