@@ -62,6 +62,8 @@ def available_bytes(path):
 
 def checked_path(name):
     path = PurePosixPath(name)
+    if len(name.encode('utf-8')) > 4096 or len(path.parts) > 128:
+        raise ValueError('archive path exceeds bounded depth or length')
     if path.is_absolute() or '..' in path.parts or '\\' in name:
         raise ValueError('unsafe archive path')
     if not path.parts:
@@ -69,6 +71,25 @@ def checked_path(name):
     if path.parts[0] == 'pg_tblspc' and len(path.parts) > 1:
         raise ValueError('extra tablespaces require a separate restore procedure')
     return path
+
+
+def require_space(path, reserve_bytes, extra=0):
+    # Include metadata/allocation headroom rather than counting file bytes only.
+    if available_bytes(path) < reserve_bytes + extra + CHUNK:
+        raise ValueError('extraction would consume reserved free space')
+
+
+def make_directories(root, relative, reserve_bytes):
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.exists():
+            if current.is_symlink() or not current.is_dir():
+                raise ValueError('archive parent is not an ordinary directory')
+            continue
+        require_space(root, reserve_bytes)
+        current.mkdir(mode=0o700)
+        require_space(root, reserve_bytes)
 
 
 def extract(source, destination, expected_bytes, expected_sha256,
@@ -81,6 +102,7 @@ def extract(source, destination, expected_bytes, expected_sha256,
         raise ValueError('invalid extraction capacity limits')
     destination = Path(destination)
     # Refuse every pre-existing path, including an empty directory or symlink.
+    require_space(destination.parent, reserve_bytes)
     destination.mkdir(mode=0o700)
     stream = CheckedStream(source, expected_bytes)
     seen = set()
@@ -97,14 +119,13 @@ def extract(source, destination, expected_bytes, expected_sha256,
                 raise ValueError('archive links and special files are forbidden')
             target = destination.joinpath(*relative.parts)
             if member.isdir():
-                target.mkdir(mode=0o700, parents=True, exist_ok=True)
+                make_directories(destination, relative, reserve_bytes)
                 continue
             expanded += member.size
             if member.size < 0 or expanded > max_bytes:
                 raise ValueError('expanded archive exceeds capacity budget')
-            if available_bytes(destination) < reserve_bytes + member.size:
-                raise ValueError('extraction would consume reserved free space')
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            require_space(destination, reserve_bytes, member.size)
+            make_directories(destination, relative.parent, reserve_bytes)
             contents = archive.extractfile(member)
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, 'wb') as output:
@@ -113,13 +134,13 @@ def extract(source, destination, expected_bytes, expected_sha256,
                     block = contents.read(min(CHUNK, remaining))
                     if not block:
                         raise ValueError('archive member ended before its recorded size')
-                    if available_bytes(destination) < reserve_bytes + len(block):
-                        raise ValueError('extraction reached reserved free space')
+                    require_space(destination, reserve_bytes, len(block))
                     output.write(block)
                     remaining -= len(block)
                 output.flush()
                 os.fsync(output.fileno())
     stream.finish(expected_sha256)
+    require_space(destination, reserve_bytes)
     version = destination / 'PG_VERSION'
     if version.stat().st_size > 64 or version.read_text().strip() != '16':
         raise ValueError('original restore requires PostgreSQL 16')
