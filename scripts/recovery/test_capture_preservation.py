@@ -122,5 +122,30 @@ vm.runInNewContext(input.script,{
         self.assertNotIn('private-value', result.getvalue())
 
 
+    def test_serving_network_identity_survives_capture_into_merger(self):
+        from preservation import inventory
+        with tempfile.TemporaryDirectory() as root:
+            destination = Path(root) / 'capture'
+            def fake_capture(args, path, input_text=None, **kwargs):
+                if path.suffix == '.jsonl':
+                    database = path.stem
+                    rows = [
+                        {'kind': 'observation', 'data': {'database': database,
+                         'observedAt': '2026-12-24T00:00:00Z', 'repeatableRead': True}},
+                        {'kind': 'counts', 'data': {'activeOutputs': 0, 'tokenSummaries': 0, 'openOrders': 0}}]
+                    if "'kind','identity'" in input_text:
+                        rows.append({'kind': 'identity', 'data': {'network':
+                            'mainnet' if database == 'markets_serving_a' else 'testnet-10'}})
+                    path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+                else:
+                    path.write_text(json.dumps({'collections': {}} if path.name == 'backend.json' else {}))
+            with patch.object(capture, 'capture', side_effect=fake_capture), \
+                    patch('sys.argv', ['capture', '--output', str(destination)]), contextlib.redirect_stdout(io.StringIO()):
+                capture.main()
+            sources = [{'source': p.stem, 'rows': [json.loads(l) for l in p.read_text().splitlines()]}
+                       for p in destination.glob('*.jsonl')]
+            with self.assertRaisesRegex(ValueError, 'network'):
+                inventory(sources, {'collections': {}})
+
 if __name__ == '__main__':
     unittest.main()
