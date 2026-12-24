@@ -20,6 +20,17 @@ RESERVE_BYTES = 200 * 1024**3
 MAX_MEMBERS = 200_000
 
 
+class PlainBackupMember(tarfile.TarInfo):
+    @classmethod
+    def frombuf(cls, buf, encoding, errors):
+        member = super().frombuf(buf, encoding, errors)
+        # Native PostgreSQL tar backups need ordinary files/directories only.
+        # Reject extensions before tarfile reads/materializes their payloads.
+        if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+            raise ValueError('archive extensions, links and special files are forbidden')
+        return member
+
+
 class CheckedStream:
     def __init__(self, source, expected_bytes):
         self.source = source
@@ -74,7 +85,7 @@ def extract(source, destination, expected_bytes, expected_sha256,
     stream = CheckedStream(source, expected_bytes)
     seen = set()
     expanded = 0
-    with tarfile.open(fileobj=stream, mode='r|gz') as archive:
+    with tarfile.open(fileobj=stream, mode='r|gz', tarinfo=PlainBackupMember) as archive:
         for member in archive:
             if len(seen) >= MAX_MEMBERS:
                 raise ValueError('archive member limit exceeded')
