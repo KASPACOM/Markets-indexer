@@ -88,7 +88,7 @@ class BackupGateTests(unittest.TestCase):
                 patch.object(backup.time, 'monotonic_ns', return_value=110_000_000_000), \
                 patch.object(backup, 'interval_events', return_value=(list(events), 20_000_000_000)):
             result = backup.audit_interval(self.frozen(), after or self.frozen(), epoch,
-                                           10_000_000_000, 100_000_000_000)
+                                           10_000_000_000, 100_000_000_000, 15_000_000_000, 105_000_000_000)
             return result
 
     def test_event_subscription_establishes_before_deadline_without_filters(self):
@@ -144,6 +144,12 @@ class BackupGateTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, reason):
                     backup.interval_events(5_000_000_000)
 
+    def test_receipt_certifies_capture_not_later_observation_tail(self):
+        receipt = self.audit()
+        self.assertEqual(receipt['sinceNs'], 10_000_000_000)
+        self.assertEqual(receipt['untilNs'], 15_000_000_000)
+        self.assertEqual(receipt['eventObservationUntilNs'], 20_000_000_000)
+
     def test_removed_producer_cannot_hide_brief_activation(self):
         for action in ('create', 'start', 'die', 'destroy'):
             with self.subTest(action=action), self.assertRaisesRegex(RuntimeError, 'lifecycle activity'):
@@ -181,7 +187,7 @@ class BackupGateTests(unittest.TestCase):
         with patch.object(backup.time, 'time_ns', return_value=5), \
                 patch.object(backup.time, 'monotonic_ns', return_value=100):
             with self.assertRaisesRegex(RuntimeError, 'clock discontinuity'):
-                backup.audit_interval(self.frozen(), self.frozen(), {}, 10, 90)
+                backup.audit_interval(self.frozen(), self.frozen(), {}, 10, 90, 5, 100)
 
     def test_lifecycle_rejection_retains_partial_without_receipt(self):
         with tempfile.TemporaryDirectory() as root:
@@ -219,18 +225,32 @@ class BackupGateTests(unittest.TestCase):
         from unittest.mock import MagicMock
         output = MagicMock()
         output.buffer = io.BytesIO()
+        phases = []
+        def observe():
+            phases.append('inspect')
+            return self.frozen()
+        def capture(*args, **kwargs):
+            phases.append('capture')
+            return subprocess.CompletedProcess([], 0)
+        def wall_clock():
+            phases.append('clock')
+            return 100 if phases.count('clock') == 1 else 200
         with tempfile.TemporaryDirectory() as root:
             target = Path(root)
             (target / 'provision.json').write_text('{}')
             with patch.object(backup, 'ROOT', target), patch('sys.argv', ['backup', '--apply', '--stream-stdout']), \
                     patch.object(backup, 'docker_epoch', return_value={}), \
-                    patch.object(backup, 'inspect', side_effect=[self.frozen(), self.frozen()]), \
-                    patch.object(backup, 'audit_interval', return_value={'eventCount': 3}), \
+                    patch.object(backup, 'inspect', side_effect=observe), \
+                    patch.object(backup, 'audit_interval', return_value={'eventCount': 3}) as audit, \
+                    patch.object(backup.time, 'time_ns', side_effect=wall_clock), \
+                    patch.object(backup.time, 'monotonic_ns', side_effect=[1000, 1100]), \
                     patch.object(backup.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 300 * 1024**3})()), \
                     patch.object(backup.subprocess, 'check_output', return_value=str(600 * 1024**3)), \
-                    patch.object(backup.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as command, \
+                    patch.object(backup.subprocess, 'run', side_effect=capture) as command, \
                     patch.object(backup.sys, 'stdout', output), patch.object(backup.sys, 'stderr', io.StringIO()):
                 self.assertEqual(backup.main(), 0)
+            self.assertEqual(phases, ['inspect', 'clock', 'capture', 'clock', 'inspect'])
+            self.assertEqual(audit.call_args.args[3:], (100, 1000, 200, 1100))
             output.write.assert_not_called()
             self.assertIs(command.call_args.kwargs['stdout'], output.buffer)
             directory = target / 'original-cluster-backup'

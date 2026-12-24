@@ -3,8 +3,9 @@
 set -euo pipefail
 fixture_dir=$(mktemp -d)
 fixture_container="agent1-restore-fixture-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
+restore_container="${fixture_container}-restored"
 fixture_image='postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37'
-trap 'docker rm -fv "$fixture_container" >/dev/null 2>&1 || true' EXIT
+trap 'docker rm -fv "$restore_container" "$fixture_container" >/dev/null 2>&1 || true' EXIT
 docker run -d --name "$fixture_container" --network none \
   -e POSTGRES_HOST_AUTH_METHOD=trust "$fixture_image"
 for attempt in $(seq 1 30); do
@@ -32,3 +33,13 @@ print('Synthetic PostgreSQL archive extracted and checksummed; recovery remains 
 PY
 docker run --rm --network none -v "$fixture_dir/pgdata:/backup:ro" \
   --entrypoint pg_verifybackup "$fixture_image" /backup
+docker run -d --name "$restore_container" --network none \
+  -v "$fixture_dir/pgdata:/var/lib/postgresql/data" "$fixture_image"
+for attempt in $(seq 1 30); do
+  if docker exec "$restore_container" pg_isready -U postgres; then break; fi
+  sleep 2
+done
+restored_value=$(docker exec "$restore_container" psql -U postgres -XqAt -v ON_ERROR_STOP=1 \
+  -c 'SELECT sentinel FROM restore_fixture;')
+test "$restored_value" = 42
+printf '%s\n' 'Disposable PostgreSQL fixture restored and queried; original installation remains untested.'
