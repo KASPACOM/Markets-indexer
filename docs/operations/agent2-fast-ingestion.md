@@ -204,9 +204,14 @@ accepted step. Each immutable fact is keyed by network, outpoint, creating
 plan/cursor, acceptance block and immutable-step digest; its trigger rechecks
 all of those bindings plus the exact output amount/script/address before insert.
 The fast path consults it only after retained canonical evidence is unavailable,
-and only while the creating acceptance block remains canonical. An absent
-migration leaves the reference path unchanged. Facts are neither payload hints
-nor a deletion permission.
+and only while the creating acceptance block remains canonical. The same lookup
+is also the narrow fallback for relevant funding recovery: if the retained
+parent body is absent, it can fill the input's exact P2PK
+script/amount/address. It does not synthesize a historical transaction or add
+it to a funding-repair proof. Retained evidence always wins; a missing,
+wrong-network, stale/reorged, or conflicting fact leaves the normal
+missing/pruned/error path intact. An absent migration leaves the reference path
+unchanged. Facts are neither payload hints nor a deletion permission.
 
 Deletion still needs an explicit, resumable retirement journal and paired
 reference/filter replay proving unchanged canonical deltas, public coverage,
