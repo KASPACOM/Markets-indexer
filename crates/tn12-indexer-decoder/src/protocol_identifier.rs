@@ -7,6 +7,7 @@ pub const MAX_HINT_PAYLOAD_BYTES: usize = 65_536;
 
 #[derive(Deserialize)]
 struct Envelope {
+    #[serde(deserialize_with = "object_only")]
     kaspacom: Identifier,
 }
 
@@ -14,6 +15,23 @@ struct Envelope {
 struct Identifier {
     v: f64,
     protocols: Vec<String>,
+}
+
+// Derived struct visitors also accept positional sequences. Require a map at
+// each reserved object boundary while retaining duplicate-field rejection.
+fn object_only<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where D: serde::Deserializer<'de>, T: Deserialize<'de> {
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
 }
 
 /// Decode payload hex without changing claim parsing or protocol validation.
@@ -30,7 +48,9 @@ pub fn read_protocol_identifier_bytes(payload: &[u8]) -> Option<Vec<String>> {
     }
     // Derived structs reject duplicate reserved fields. Unknown sibling metadata
     // is ignored, including the existing tn10/tn12 deployment claims.
-    let envelope: Envelope = serde_json::from_slice(payload).ok()?;
+    let mut deserializer = serde_json::Deserializer::from_slice(payload);
+    let envelope: Envelope = object_only(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
     let hint = envelope.kaspacom;
     if hint.v != 1.0 || hint.protocols.is_empty() || hint.protocols.len() > 16 {
         return None;
