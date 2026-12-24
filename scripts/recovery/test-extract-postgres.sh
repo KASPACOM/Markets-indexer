@@ -17,7 +17,7 @@ docker exec "$fixture_container" psql -U postgres -v ON_ERROR_STOP=1 \
 python3 scripts/recovery/test_capture_postgres.py "$fixture_container"
 docker exec -u postgres "$fixture_container" pg_basebackup -U postgres \
   --pgdata=- --format=tar --wal-method=fetch --checkpoint=fast \
-  --compress=gzip --manifest-checksums=SHA256 > "$fixture_dir/base.tar.gz"
+  --compress=gzip:1 --manifest-checksums=SHA256 > "$fixture_dir/base.tar.gz"
 python3 - "$fixture_dir" <<'PY'
 import hashlib, importlib.util, pathlib, sys
 spec = importlib.util.spec_from_file_location('extract_original', 'scripts/recovery/extract-original-backup.py')

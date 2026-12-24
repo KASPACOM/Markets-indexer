@@ -253,6 +253,7 @@ class BackupGateTests(unittest.TestCase):
             self.assertEqual(audit.call_args.args[3:], (100, 1000, 200, 1100))
             output.write.assert_not_called()
             self.assertIs(command.call_args.kwargs['stdout'], output.buffer)
+            self.assertIn('--compress=gzip:1', command.call_args.args[0])
             directory = target / 'original-cluster-backup'
             self.assertFalse((directory / 'base.tar.gz').exists())
             self.assertFalse((directory / 'base.tar.gz.partial').exists())
