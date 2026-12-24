@@ -151,19 +151,19 @@ async fn opaque_routing_bypasses_speculative_parser_error(pool: PgPool) {
         },
     );
     writer.persist_tx(&body(1, None)).await.unwrap();
-    let tx = body(2, Some(1));
+    // The failed parent is durably deferred before preparing its child.
+    writer.persist_tx(&body(2, Some(1))).await.unwrap();
+    let tx = body(3, Some(2));
     let (epoch, plan) = identity_plan(&pool, &[tx.clone()]).await;
     writer
         .apply_shadow_ingestion_window(epoch, plan, 0)
         .await
         .unwrap();
-    let raw: Value = sqlx::query_scalar(
-        "SELECT raw_transaction FROM indexer_deferred_decodes WHERE status='pending'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (raw, reason): (Value, String) = sqlx::query_as(
+        "SELECT raw_transaction,reason FROM indexer_deferred_decodes WHERE status='pending' AND txid=$1",
+    ).bind(hex::decode(&tx.transaction_id).unwrap()).fetch_one(&pool).await.unwrap();
     assert_eq!(raw, serde_json::to_value(tx).unwrap());
+    assert_eq!(reason, "pending_decoder_dependency");
 }
 
 #[sqlx::test(migrations = "./migrations")]
