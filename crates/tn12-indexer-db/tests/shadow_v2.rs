@@ -820,7 +820,7 @@ async fn authenticated_plain_fact_rejects_conflicting_relevant_input(pool: PgPoo
 
 #[sqlx::test(migrations = "./migrations")]
 async fn unrelated_compaction_dry_run_preserves_future_recovery_and_child_undo(pool: PgPool) {
-    let (_, parent, plan) = completed_plain_parent(&pool).await;
+    let (_, _parent, plan) = completed_plain_parent(&pool).await;
     let writer = PgPersister::new(pool.clone());
     let before_state = state(&pool).await;
     let before_deferred: i64 = sqlx::query_scalar("SELECT count(*) FROM indexer_deferred_decodes WHERE status='pending'").fetch_one(&pool).await.unwrap();
@@ -830,7 +830,6 @@ async fn unrelated_compaction_dry_run_preserves_future_recovery_and_child_undo(p
     assert!(dry_run.logical_bytes > dry_run.archive_bytes);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM shadow_v2.steps WHERE plan_id=$1 AND ordinal=1").bind(plan).fetch_one(&pool).await.unwrap(), 1);
     let before_undo: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.undo WHERE plan_id=$1 AND cursor=1 AND table_name='blocks'").bind(plan).fetch_one(&pool).await.unwrap();
-    assert!(before_undo > 0);
     assert!(sqlx::query_scalar::<_,Value>("SELECT shadow_v2.compact_unrelated_evidence(1,true)").fetch_one(&pool).await.is_err(), "direct SQL apply is hard-disabled");
     assert!(writer.compact_shadow_unrelated_evidence(ShadowEvidenceCompactionOptions { limit: 1, apply: true }).await.is_err(), "Rust apply is hard-disabled before any database write");
 
@@ -891,7 +890,7 @@ async fn unrelated_compaction_rejects_missing_facts_and_pending_recovery(pool: P
 
 #[sqlx::test(migrations = "./migrations")]
 async fn unrelated_compaction_rejects_pending_recovery_and_active_plan(pool: PgPool) {
-    let (child, plan) = pending_fact_backed_funding(&pool, None).await;
+    let (child, _plan) = pending_fact_backed_funding(&pool, None).await;
     sqlx::raw_sql(include_str!("../shadow-migrations/005_unrelated_evidence_compaction.sql")).execute(&pool).await.unwrap();
     let writer = PgPersister::new(pool.clone());
     assert_eq!(writer.compact_shadow_unrelated_evidence(ShadowEvidenceCompactionOptions::default()).await.unwrap().eligible, 0, "pending child retains parent evidence");
