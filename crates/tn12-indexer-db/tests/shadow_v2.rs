@@ -27,6 +27,7 @@ async fn shadow_effects_match_v1_and_removal_keeps_acceptance_evidence(pool: PgP
     let writer = PgPersister::new(pool.clone()).with_bounded_writer_lock_wait();
     writer.persist_tx(&body).await.unwrap();
     let expected = state(&pool).await;
+    let expected_coverage = deferred_coverage(&pool).await;
     let hash = hex::decode(body.accepting_block_hash.as_ref().unwrap()).unwrap();
     writer.revert_block(&hash).await.unwrap();
     sqlx::raw_sql(shadow::MIGRATION)
@@ -57,6 +58,11 @@ async fn shadow_effects_match_v1_and_removal_keeps_acceptance_evidence(pool: PgP
     assert!(writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
     assert!(!writer.apply_shadow_step(epoch, plan, 0).await.unwrap());
     assert_eq!(state(&pool).await, expected);
+    assert_eq!(
+        deferred_coverage(&pool).await,
+        expected_coverage,
+        "guarded scalar shadow application must preserve deferred coverage"
+    );
     let undo: i64 = sqlx::query_scalar("SELECT count(*) FROM shadow_v2.undo WHERE plan_id=$1")
         .bind(plan)
         .fetch_one(&pool)
