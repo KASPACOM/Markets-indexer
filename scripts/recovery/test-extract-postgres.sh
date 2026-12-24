@@ -14,6 +14,7 @@ for attempt in $(seq 1 30); do
 done
 docker exec "$fixture_container" psql -U postgres -v ON_ERROR_STOP=1 \
   -c 'CREATE TABLE restore_fixture AS SELECT 42 AS sentinel;'
+python3 scripts/recovery/test_capture_postgres.py "$fixture_container"
 docker exec -u postgres "$fixture_container" pg_basebackup -U postgres \
   --pgdata=- --format=tar --wal-method=fetch --checkpoint=fast \
   --compress=gzip --manifest-checksums=SHA256 > "$fixture_dir/base.tar.gz"

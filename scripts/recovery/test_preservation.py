@@ -123,6 +123,35 @@ class PreservationTests(unittest.TestCase):
         market = next(a for a in result['assets'] if a['covenantId'] == '55' * 32)
         self.assertEqual(market['backendReferences'][0]['pointer'], '/supportedMarketIds/0')
 
+    def test_summary_only_wrapper_is_retained_as_unverified_dependency(self):
+        for field, value in [('wrapperId', '88' * 32), ('wrapper_id', '\\x' + '88' * 32)]:
+            with self.subTest(field=field):
+                row = {'kind': 'token', 'data': {'tokenId': '77' * 32, field: value}}
+                result = preservation.inventory([source([row])], {'collections': {}})
+                assets = {a['covenantId']: a for a in result['assets']}
+                self.assertEqual(set(assets), {'77' * 32, '88' * 32})
+                token, wrapper = assets['77' * 32], assets['88' * 32]
+                self.assertEqual(token['dependencyReferences'], wrapper['referencedBy'])
+                self.assertEqual(wrapper['referencedBy'][0]['pointer'], '/' + field)
+                self.assertEqual(wrapper['outputs'], [])
+                self.assertEqual(wrapper['backendReferences'], [])
+                self.assertFalse(wrapper['referencedBy'][0]['verified'])
+                self.assertFalse(wrapper['dependencyClosureVerified'])
+                self.assertFalse(result['coverage']['currentStateComplete'])
+
+    def test_malformed_or_conflicting_wrapper_aliases_fail_closed(self):
+        for fields in [{'wrapperId': 'bad'}, {'wrapper_id': '\\x' + '88' * 31},
+                       {'wrapperId': True}, {'wrapperId': '88' * 32, 'wrapper_id': '\\x' + '99' * 32}]:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                preservation.inventory([source([{'kind': 'token', 'data': {
+                    'tokenId': '77' * 32, **fields}}])], {'collections': {}})
+
+    def test_null_summary_wrapper_does_not_invent_dependency(self):
+        result = preservation.inventory([source([{'kind': 'token', 'data': {
+            'tokenId': '77' * 32, 'wrapperId': None, 'wrapper_id': None}}])], {'collections': {}})
+        self.assertEqual(len(result['assets']), 1)
+        self.assertEqual(result['assets'][0]['dependencyReferences'], [])
+
     def test_unknown_family_and_order_are_preserved(self):
         order = {'kind': 'order', 'data': {'tokenId': '77' * 32, 'status': 'open', 'txid': '88' * 32, 'vout': 1}}
         result = preservation.inventory([source([output(), order])], {'collections': {}})
