@@ -1,4 +1,8 @@
 -- Explicit isolated offline seed only. Ordinary plan/step limits stay unchanged.
+-- Historical fresh-DEV installations may predate ordinary current-step support.
+ALTER TABLE shadow_v2.steps DROP CONSTRAINT steps_kind_check;
+ALTER TABLE shadow_v2.steps ADD CONSTRAINT steps_kind_check
+    CHECK (kind IN ('apply','remove','anchor','funding_repair','current'));
 ALTER TABLE shadow_v2.plans ADD COLUMN offline_current_seed boolean NOT NULL DEFAULT false;
 ALTER TABLE shadow_v2.steps ADD COLUMN offline_current_seed boolean NOT NULL DEFAULT false;
 ALTER TABLE shadow_v2.plans DROP CONSTRAINT plans_evidence_bytes_check;
